@@ -13,7 +13,8 @@ macOS uses kqueue. `zig build test-io` exercises the actual native backend;
 The build generates libc and OpenSSL bindings with Zig's `translate-c` build
 step; no checked-in generated bindings or additional Zig packages are required.
 OpenSSL headers and libraries must be available when building TLS or the E2E
-client.
+client. The static/shared client libraries also require OpenSSL because their
+plain and TLS transports share one ABI.
 
 ### Steps
 **1. Clone the repository.**
@@ -32,6 +33,8 @@ zig build
 zig build -Doptimize=ReleaseFast
 # Build and install the TLS-enabled server variant.
 zig build -Dtls-enabled=true
+# Build versioned static/shared client libraries and the C header.
+zig build client
 ```
 Debug and ReleaseSafe builds retain the debug allocator and leak checks.
 

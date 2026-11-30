@@ -46,17 +46,35 @@ jobs:
       - name: Build TLS release
         if: runner.os == 'macOS'
         run: |
-          OPENSSL_DIR="$(brew --prefix openssl)" zig build -Dtls-enabled=true -Doptimize=ReleaseFast
+          OPENSSL_DIR="$(brew --prefix openssl)"
+          [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
+          export OPENSSL_DIR
+          zig build -Dtls-enabled=true -Doptimize=ReleaseFast
 
       - name: Create release archives
         shell: bash
         run: |
           set -euo pipefail
           staging="${RUNNER_TEMP}/zcached-${{ github.ref_name }}-${{ matrix.os }}"
-          mkdir -p "$staging"
+          mkdir -p "$staging/include" "$staging/lib" "$staging/examples"
           cp zig-out/bin/zcached "$staging/"
           cp zig-out/bin/zcached_tls "$staging/"
+          cp zig-out/include/zcached.h "$staging/include/"
+          cp zig-out/lib/libzcached-0.1.0.a "$staging/lib/"
+          cp -a zig-out/lib/libzcached*.so* "$staging/lib/" 2>/dev/null || true
+          cp -a zig-out/lib/libzcached*.dylib "$staging/lib/" 2>/dev/null || true
+          cp examples/capi.c "$staging/examples/"
           cp README.md LICENSE zcached.conf.zon "$staging/"
+          openssl_library_flags=()
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            OPENSSL_DIR="$(brew --prefix openssl)"
+            [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
+            openssl_library_flags=(-L"$OPENSSL_DIR/lib")
+          fi
+          cc -std=c11 -I"$staging/include" "${openssl_library_flags[@]}" \
+            "$staging/examples/capi.c" "$staging/lib/libzcached-0.1.0.a" \
+            -lssl -lcrypto -o "$staging/capi-smoke"
+          rm "$staging/capi-smoke"
 
           archive="zcached-${{ github.ref_name }}-${{ matrix.os }}.tar.gz"
           tar -C "$staging" -czf "$archive" .

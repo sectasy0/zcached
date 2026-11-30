@@ -6,6 +6,8 @@
     .dependencies = .{},
     .paths = .{
         "src",
+        "include",
+        "examples",
         "build.zig",
         "build.zig.zon",
         "zcached.conf.example",

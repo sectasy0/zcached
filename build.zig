@@ -29,6 +29,11 @@ pub fn build(b: *std.Build) void {
     openssl_headers.linkSystemLibrary("ssl", .{});
     openssl_headers.linkSystemLibrary("crypto", .{});
     const openssl = openssl_headers.createModule();
+    const client_headers = b.addTranslateC(.{
+        .root_source_file = b.path("include/zcached.h"),
+        .target = target,
+        .optimize = optimize,
+    }).createModule();
 
     const options = b.addOptions();
     options.addOption(bool, "tls_enabled", false);
@@ -109,7 +114,92 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "runtime_io", .module = runtime_io }},
         }),
     });
-
+    const client = b.addModule("client", .{
+        .root_source_file = b.path("src/client.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    client.addImport("openssl", openssl);
+    client.linkSystemLibrary("ssl", .{});
+    client.linkSystemLibrary("crypto", .{});
+    const client_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
+    const client_static = b.addLibrary(.{
+        .name = "zcached",
+        .linkage = .static,
+        .version = client_version,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/capi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "client", .module = client },
+                .{ .name = "runtime_io", .module = runtime_io },
+            },
+        }),
+    });
+    const client_shared = b.addLibrary(.{
+        .name = "zcached",
+        .linkage = .dynamic,
+        .version = client_version,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/capi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "client", .module = client },
+                .{ .name = "runtime_io", .module = runtime_io },
+            },
+        }),
+    });
+    const install_client_static = b.addInstallArtifact(client_static, .{
+        .dest_sub_path = "libzcached-0.1.0.a",
+    });
+    const install_client_shared = b.addInstallArtifact(client_shared, .{});
+    const install_client_header = b.addInstallFile(b.path("include/zcached.h"), "include/zcached.h");
+    const client_step = b.step("client", "Build and install static and shared zcached client libraries");
+    client_step.dependOn(&install_client_static.step);
+    client_step.dependOn(&install_client_shared.step);
+    client_step.dependOn(&install_client_header.step);
+    const client_tests = b.addTest(.{
+        .name = "zcached-client-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/client/client.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "client", .module = client },
+                .{ .name = "runtime_io", .module = runtime_io },
+            },
+        }),
+    });
+    const capi_tests = b.addTest(.{
+        .name = "zcached-capi-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/client/capi.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "capi", .module = client_headers }},
+        }),
+    });
+    capi_tests.root_module.linkLibrary(client_static);
+    const client_integration = b.addExecutable(.{
+        .name = "zcached-client-integration",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/client/integration.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "client", .module = client },
+                .{ .name = "runtime_io", .module = runtime_io },
+                .{ .name = "capi", .module = client_headers },
+            },
+        }),
+    });
+    client_integration.root_module.linkLibrary(client_static);
     for ([_]*std.Build.Module{ exe.root_module, e2e.root_module, unit_tests.root_module, server }) |module| {
         module.addOptions("build_options", options);
     }
@@ -134,6 +224,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     b.installArtifact(e2e);
     b.installArtifact(unit_tests);
+    b.getInstallStep().dependOn(&install_client_static.step);
+    b.getInstallStep().dependOn(&install_client_shared.step);
+    b.getInstallStep().dependOn(&install_client_header.step);
 
     const run_cmd = b.addRunArtifact(exe);
     const run_e2e = b.addRunArtifact(e2e);
@@ -181,6 +274,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     zcached_cli.root_module.addImport("auth", zcached_auth);
+    zcached_cli.root_module.addImport("client", client);
     b.installArtifact(zcached_cli);
     const cli_tests = b.addTest(.{
         .name = "zcached-cli-tests",
@@ -200,6 +294,11 @@ pub fn build(b: *std.Build) void {
     run_e2e.step.dependOn(&install_exe.step);
     run_e2e.step.dependOn(&install_exe_tls.step);
     e2e_step.dependOn(&run_e2e.step);
+    const run_client_e2e = b.addRunArtifact(client_integration);
+    run_client_e2e.addArtifactArg(exe);
+    run_client_e2e.addArtifactArg(exe_tls);
+    run_client_e2e.step.dependOn(b.getInstallStep());
+    b.step("e2e-client", "Run Zig and C client integration tests").dependOn(&run_client_e2e.step);
 
     // Preserve terminal test output instead of using the build runner's test protocol.
     const run_unit_tests = std.Build.Step.Run.create(b, "run zcached-tests");
@@ -215,8 +314,19 @@ pub fn build(b: *std.Build) void {
     const run_cli_tests = std.Build.Step.Run.create(b, "run zcached-cli-tests");
     run_cli_tests.addArtifactArg(cli_tests);
     run_cli_tests.stdio = .inherit;
-    const test_step = b.step("test", "Run server, CLI, native I/O, benchmark, and profiler tests");
+    const run_client_tests = std.Build.Step.Run.create(b, "run zcached-client-tests");
+    run_client_tests.addArtifactArg(client_tests);
+    run_client_tests.stdio = .inherit;
+    const run_capi_tests = std.Build.Step.Run.create(b, "run zcached-capi-tests");
+    run_capi_tests.addArtifactArg(capi_tests);
+    run_capi_tests.stdio = .inherit;
+    const client_test_step = b.step("test-client", "Run Zig and C client API tests");
+    client_test_step.dependOn(&run_client_tests.step);
+    client_test_step.dependOn(&run_capi_tests.step);
+    const test_step = b.step("test", "Run server, client, CLI, native I/O, benchmark, and profiler tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_cli_tests.step);
+    test_step.dependOn(&run_client_tests.step);
+    test_step.dependOn(&run_capi_tests.step);
     b.step("test-io", "Run native I/O backend tests").dependOn(&run_io_tests.step);
 }

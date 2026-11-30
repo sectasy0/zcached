@@ -128,10 +128,24 @@ Acceptance criteria:
 
 ## 4. C API and official client
 
-**Status:** ❌ not started
+**Status:** ✅ complete
 
-The release will include a supported C API, with its ABI and behavior covered
-by separate documentation and conformance tests.
+The release includes a supported C API whose ABI and behavior are covered by
+separate documentation and conformance tests. The C API wraps the reusable
+native Zig client instead of duplicating protocol or transport behavior.
+
+- ✅ Added a synchronous Zig client core with typed request encoding, owned
+  responses, authentication, pipelining, deadlines, response limits, and
+  capped exponential reconnect backoff.
+- ✅ Added convenience methods for every public server command, including
+  compound values, multi-key writes, expiry options, auth reload, and
+  introspection subcommands.
+- ✅ Added TLS 1.3 transport with verification mode, SNI, hostname/IP
+  verification, CA trust, and mutual-TLS client credentials.
+- ✅ Added plaintext/TLS, reconnect, timeout, and partial-pipeline client
+  integration coverage.
+- ✅ `zcached-cli` uses the official client core; benchmark tooling remains a
+  dedicated low-level load generator by design.
 
 Proposed surface:
 
@@ -221,18 +235,20 @@ value variants are part of the final public header.
 
 The final API may differ during API review, but 1.0.0 must provide:
 
-- ❌ Stable public headers and ABI versioning.
-- ❌ A small handle-based client API without exposing protocol internals.
-- ❌ Connection pooling or a documented pattern for sharing work across threads.
-- ❌ Automatic reconnect policy and configurable connect, read, write, and idle
+- ✅ Stable public headers and ABI versioning.
+- ✅ A small handle-based client API without exposing protocol internals.
+- ✅ Convenience functions cover every public command in the C and Zig
+  clients.
+- ✅ Documented one-client-per-thread pattern for sharing work across threads.
+- ✅ Automatic reconnect policy and configurable connect, read, and write
   timeouts.
-- ❌ RESP serialization, pipelining, TLS, and ordered response handling.
-- ❌ Explicit ownership rules for strings, results, errors, and pipelines.
-- ❌ Thread-safety documentation for each exported type.
-- ❌ Shared library and static library builds.
-- ❌ C examples for basic commands and pipelining.
-- ❌ Bindings or examples for a Zig client if a separate C ABI is not sufficient
-  for supported ecosystem use.
+- ✅ RESP serialization, plaintext/TLS transport, pipelining, and ordered
+  response handling.
+- ✅ Explicit ownership rules for strings, results, errors, and pipelines.
+- ✅ Thread-safety and thread-affinity documentation for exported types.
+- ✅ Shared library and static library builds.
+- ✅ C examples cover basic commands and pipelining.
+- ✅ Native Zig client API and examples are available alongside the C ABI.
 
 Acceptance criteria:
 
@@ -252,7 +268,8 @@ Acceptance criteria:
 - 🧪 Tests and E2E suites run on Linux and macOS in GitHub Actions.
 - ✅ Benchmark and profiling tools are implemented and documented.
 - ✅ Linux and macOS plaintext/TLS builds run in CI.
-- ◐ Run unit, protocol, network, AOF, snapshot, E2E, and C API suites in CI.
+- ✅ Run unit, protocol, network, AOF, snapshot, E2E, Zig client, and C API
+  suites in CI, including plaintext/TLS client integration.
 - ◐ Add race, allocator, and resource-leak detection to relevant build modes.
 - ❌ Add long-running soak tests and high-concurrency stress tests.
 - ◐ Test Linux and macOS on x86_64 and aarch64 where supported.
@@ -282,7 +299,8 @@ Acceptance criteria:
 - ✅ Release workflows package Linux and macOS archives and publish a combined
   SHA-256 manifest named `SHA256SUMS`.
 - ◐ Publish Linux and macOS builds plus an official Docker image.
-- ❌ Package the C API headers and shared/static libraries.
+- ✅ Release archives contain the C header, versioned shared/static libraries,
+  an example, and a downstream static-link smoke test.
 - ◐ Add a complete user guide and migration guide.
 - ❌ Add a 1.0.0 changelog and update the release history.
 - ◐ Document supported platforms, Zig requirements, OpenSSL requirements, and

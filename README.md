@@ -16,7 +16,9 @@ Welcome to `zcached`, a nimble and efficient in-memory caching system resembling
 Crafted using Zig, a versatile, modern, compiled programming language, `zcached` prides itself on a zero-dependency architecture. This unique feature enables seamless compilation and execution across systems equipped with a Zig compiler, ensuring exceptional portability and deployment ease.
 
 ## Features
-- **Zero-Dependency Architecture**: Entirely built using Zig, ensuring seamless execution across systems with a Zig compiler, enhancing portability (except openssl, but it's optional).
+- - **Zero-Dependency Architecture**: The server is built with Zig and has no
+  package dependencies for plaintext use. OpenSSL is required for the
+  TLS-enabled server and for the client libraries.
 - **Lightweight Design**: Engineered for efficiency, `zcached` boasts a small memory footprint and minimal CPU usage, optimizing performance while conserving resources.
 - **Optimized Efficiency**: Prioritizing swift data handling, `zcached` ensures prompt operations to cater to diverse application needs.
 - **Protocol Value Support**: Stores scalar and compound values, including strings, integers, floats, booleans, nulls, arrays, string-keyed maps, and ordered or unordered sets. Set values are supported, but there are no set-specific member commands.
@@ -41,6 +43,19 @@ zig-out/bin/zcached-cli auth list --file ./auth.zon
 
 See the [operations guide](docs/operations.md) for principal add/remove/rotate
 and remote `AUTH RELOAD` usage.
+
+The C and native Zig clients are available from the same build. They support
+plaintext/TLS, authentication, reconnect with capped exponential backoff,
+pipelines, and every public command. Build the versioned static/shared
+libraries and public header with:
+
+```sh
+zig build client
+```
+
+The outputs are installed under `zig-out/include/` and `zig-out/lib/`. See the
+[client design and C API guide](docs/internals/client.md) for ownership,
+thread-safety, TLS settings, and examples.
 
 For production deployment and day-to-day operation, see the
 [operations guide](docs/operations.md), including resource limits, persistence,

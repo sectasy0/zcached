@@ -4,7 +4,6 @@ const std = @import("std");
 const os = std.os;
 
 const types = @import("types.zig");
-const Config = @import("../server/config.zig");
 
 /// Optional upper bound for bulk-string payloads; zero disables the limit.
 pub var MAX_BULK_LEN: usize = 0;

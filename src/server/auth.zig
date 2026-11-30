@@ -6,41 +6,18 @@ const runtime_io = @import("runtime_io");
 const sync = @import("sync");
 const Config = @import("config.zig");
 const ZType = @import("../protocol/types.zig").ZType;
+const AuthTypes = @import("auth_types.zig");
 
-pub const CommandGroup = enum {
-    read_only,
-    basic,
-    diagnostic,
-    maintenance,
-    all,
-};
-
-pub const Permissions = struct {
-    groups: []const CommandGroup = &.{},
-    allow: []const []const u8 = &.{},
-    deny: []const []const u8 = &.{},
-    read: []const []const u8 = &.{},
-    write: []const []const u8 = &.{},
-    delete: []const []const u8 = &.{},
-    admin: bool = false,
-};
-
-pub const PrincipalConfig = struct {
-    id: []const u8,
-    name: []const u8,
-    token_sha256: []const u8,
-    permissions: Permissions,
-};
+pub const CommandGroup = AuthTypes.CommandGroup;
+pub const Permissions = AuthTypes.Permissions;
+pub const PrincipalConfig = AuthTypes.PrincipalConfig;
+pub const File = AuthTypes.File;
 
 pub const Principal = struct {
     id: []const u8,
     name: []const u8,
     token_hash: [32]u8,
     permissions: Permissions,
-};
-
-pub const File = struct {
-    principals: []const PrincipalConfig = &.{},
 };
 
 const Store = @This();

@@ -25,6 +25,9 @@ jobs:
     - name: Run end-to-end tests
       run: zig build e2e
 
+    - name: Run client end-to-end tests
+      run: zig build e2e-client
+
   e2e-macos:
     runs-on: macos-15
 
@@ -48,3 +51,10 @@ jobs:
 
       - name: Run end-to-end tests
         run: zig build e2e
+
+      - name: Run client end-to-end tests
+        run: |
+          OPENSSL_DIR="$(brew --prefix openssl)"
+          [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
+          export OPENSSL_DIR
+          zig build e2e-client

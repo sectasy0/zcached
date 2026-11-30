@@ -4,9 +4,9 @@ const std = @import("std");
 const fs = @import("fs");
 const runtime_io = @import("runtime_io");
 const Auth = @import("auth");
+const Client = @import("client");
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 7556;
-const FRAME_TERMINATOR: u8 = '\x03';
 
 const Options = struct {
     host: []const u8 = "127.0.0.1",
@@ -132,10 +132,9 @@ fn runAuth(args: []const [:0]const u8) !void {
 }
 
 fn listPrincipals(path: []const u8) !void {
-    if (path.len == 0) return error.MissingFile;
-    var store = try Auth.initPath(std.heap.page_allocator, path);
+    var store = try AuthDocument.load(std.heap.page_allocator, path);
     defer store.deinit();
-    for (store.principals) |principal| {
+    for (store.principals.items) |principal| {
         std.debug.print("{s}\t{s}\tadmin={s}\n", .{ principal.id, principal.name, if (principal.permissions.admin) "true" else "false" });
     }
 }
@@ -240,7 +239,7 @@ const AuthDocument = struct {
         const temp = try std.fmt.allocPrint(self.allocator, "{s}.tmp", .{path});
         defer self.allocator.free(temp);
         try std.Io.Dir.cwd().writeFile(runtime_io.get(), .{ .sub_path = temp, .data = output.items });
-        var check = try Auth.initPath(self.allocator, temp);
+        var check = try AuthDocument.load(self.allocator, temp);
         check.deinit();
         const cwd = std.Io.Dir.cwd();
         try cwd.rename(temp, cwd, path, runtime_io.get());
@@ -334,18 +333,26 @@ fn runClient(args: []const [:0]const u8) !void {
         if (std.mem.eql(u8, option, "--host")) options.host = value else if (std.mem.eql(u8, option, "--port")) options.port = try std.fmt.parseInt(u16, value, 10) else if (std.mem.eql(u8, option, "--token")) options.token = value else return error.UnknownOption;
     }
     if (options.token == null) options.token = envToken();
-    const address = try std.Io.net.IpAddress.parse(options.host, options.port);
-    var socket = try address.connect(runtime_io.get(), .{ .mode = .stream });
-    defer socket.close(runtime_io.get());
-    var read_buffer: [64 * 1024]u8 = undefined;
-    var write_buffer: [4096]u8 = undefined;
-    var writer = socket.writer(runtime_io.get(), &write_buffer);
-    var reader = socket.reader(runtime_io.get(), &read_buffer);
-    if (options.token) |token| {
-        try execute(&writer, &reader, &.{ "AUTH", token });
-    }
     if (command_start >= args.len) return error.MissingCommand;
-    try execute(&writer, &reader, args[command_start..]);
+    var client = try Client.Client.connect(
+        std.heap.page_allocator,
+        runtime_io.get(),
+        options.host,
+        options.port,
+        options.token,
+        .{},
+    );
+    defer client.deinit();
+    const arguments = try std.heap.page_allocator.alloc(Client.Value, args.len - command_start - 1);
+    defer std.heap.page_allocator.free(arguments);
+    for (args[command_start + 1 ..], 0..) |argument, index|
+        arguments[index] = .{ .str = argument };
+    var response = try client.execute(.{
+        .command = args[command_start],
+        .arguments = arguments,
+    });
+    defer response.deinit();
+    try printResponse(&response);
 }
 
 fn envToken() ?[]const u8 {
@@ -355,28 +362,25 @@ fn envToken() ?[]const u8 {
 
 fn reloadRemote(options: Options) !void {
     const token = options.token orelse return error.MissingToken;
-    const address = try std.Io.net.IpAddress.parse(options.host, options.port);
-    var socket = try address.connect(runtime_io.get(), .{ .mode = .stream });
-    defer socket.close(runtime_io.get());
-    var read_buffer: [64 * 1024]u8 = undefined;
-    var write_buffer: [4096]u8 = undefined;
-    var writer = socket.writer(runtime_io.get(), &write_buffer);
-    var reader = socket.reader(runtime_io.get(), &read_buffer);
-    try execute(&writer, &reader, &.{ "AUTH", token });
-    try execute(&writer, &reader, &.{ "AUTH", "RELOAD" });
+    var client = try Client.Client.connect(
+        std.heap.page_allocator,
+        runtime_io.get(),
+        options.host,
+        options.port,
+        token,
+        .{},
+    );
+    defer client.deinit();
+    var response = try client.authReload();
+    defer response.deinit();
+    try printResponse(&response);
 }
 
-fn execute(writer: *std.Io.net.Stream.Writer, reader: *std.Io.net.Stream.Reader, args: []const []const u8) !void {
-    var request = std.array_list.Managed(u8).init(std.heap.page_allocator);
-    defer request.deinit();
-    try request.print("*{d}\r\n", .{args.len});
-    for (args) |arg| try request.print("${d}\r\n{s}\r\n", .{ arg.len, arg });
-    try request.append(FRAME_TERMINATOR);
-    try writer.interface.writeAll(request.items);
-    try writer.interface.flush();
-    const response = try reader.interface.takeDelimiterInclusive(FRAME_TERMINATOR);
-    std.debug.print("{s}\n", .{response[0 .. response.len - 1]});
-    if (response.len != 0 and response[0] == '-') return error.ServerError;
+fn printResponse(response: *const Client.Response) !void {
+    const wire = try response.encodeWire(std.heap.page_allocator);
+    defer std.heap.page_allocator.free(wire);
+    std.debug.print("{s}\n", .{wire});
+    if (response.reply == .server_error) return error.ServerError;
 }
 
 test "serializes and reparses edited auth principals" {

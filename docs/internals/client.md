@@ -1,0 +1,237 @@
+# Zig client design
+
+The Zig client is the protocol-facing client core that future CLI, benchmark,
+and C API bindings can share. Its public entry point is
+`src/client.zig`.
+
+## Public model
+
+- `Client` owns exactly one plaintext or TLS connection and is not thread-safe.
+  Applications use one client per thread or serialize access externally.
+- `Request` is borrowed for the duration of one call. The client encodes the
+  command and arguments before returning.
+- The client copies `host` and `token` during `connect`; they need not outlive
+  the constructor call.
+- `Response` owns returned nested values or the server error text. The caller
+  must call `Response.deinit()`. Multiple responses from `pipeline` must each
+  be released, followed by freeing the returned slice.
+- Values use the existing tagged protocol type. The ABI-safe C representation
+  remains a separate concern and must not expose its union layout.
+- A `server_error` is a protocol result, not a socket failure. The connection
+  remains usable. Transport, timeout, framing, and malformed-response failures
+  close the current connection; the next operation reconnects automatically.
+
+## Operations
+
+`connect` accepts the I/O backend, host, port, and optional authentication
+token as connection identity, followed by an `Options` value for
+connect/read/write deadlines, response limits, and reconnect backoff. The
+`execute` method sends one request and returns one ordered response. `pipeline`
+sends all requests before reading responses.
+
+```zig
+var client = try zcached.Client.connect(
+    allocator,
+    io,
+    "127.0.0.1",
+    7556,
+    token_or_null,
+    .{
+        .connect_timeout_ms = 2_000,
+        .read_timeout_ms = 5_000,
+        .write_timeout_ms = 5_000,
+        .reconnect_initial_delay_ms = 50,
+        .reconnect_max_delay_ms = 2_000,
+        .tls = .{
+            .enabled = true,
+            .verify_mode = .ca_and_host,
+            .server_name = "cache.example",
+            .ca_path = "certificates/ca.pem",
+            .cert_path = "certificates/client.pem",
+            .key_path = "certificates/client-key.pem",
+        },
+    },
+);
+defer client.deinit();
+
+var response = try client.get("application:key");
+defer response.deinit();
+```
+
+The client exposes a convenience method for every public command: `ping`,
+`auth`/`authReload`, `info`, `commands`/`commandCount`,
+`clientList`/`clientId`, `get`, `set`/`setEx`/`setPx`, `gset`, `expire`,
+`ttl`, `persist`, `delete`, `flush`, `mget`, `mset`, `msetnx`, `incr`, `decr`,
+`append`, `dbsize`, `save`, `asave`, `keys`, `lastsave`, `sizeof`, `rename`,
+`echo`, and `copy`. `KeyValue` is used by `mset` and `msetnx`. `execute`
+remains available for forward-compatible requests not yet exposed by a named
+method.
+
+## Failure semantics
+
+Writes are never retried automatically. A timeout or EOF after a request has
+started is ambiguous: the server may have executed the command, so reconnect
+and replay are application decisions.
+
+A transport failure during a pipeline invalidates the entire connection.
+Responses already read are released, and the operation returns the transport
+error. The next client call reconnects before issuing a new request. Connection
+retries use capped exponential backoff controlled by `reconnect_attempts`,
+`reconnect_initial_delay_ms`, and `reconnect_max_delay_ms`. Authentication is
+repeated after reconnect. The original failed request is never replayed.
+
+Malformed or oversized responses close the connection because framing can no
+longer be safely recovered. Stable server error replies do not close it.
+
+## Current implementation boundary
+
+The client implements plaintext and TLS TCP, typed request encoding, response
+ownership, authentication, pipelining, and independent connect/read/write
+timeouts. `Options.tls` defines transport enablement, verification mode, SNI,
+CA trust, and optional mutual-TLS client credentials. The OpenSSL transport
+supports TLS 1.3, CA verification, hostname verification, and client
+certificates without changing request or response ownership.
+
+## Tests
+
+Client coverage lives in `src/tests/client/client.zig` and runs with
+`zig build test-client`. The asynchronous cases use the native evented backend
+and real loopback TCP sockets to cover concurrent client handles, ordered
+pipelines, cancellation of a blocked read, and reconnect backoff.
+`zig build e2e-client` runs the Zig, C, and CLI clients against plaintext and
+TLS servers, including CA/hostname verification, reconnect, timeout, and
+partial-pipeline failures.
+
+## Library artifacts
+
+`zig build client` and the default install step produce:
+
+- `lib/libzcached-0.1.0.a`
+- `lib/libzcached.so.0.1.0` on Linux or `lib/libzcached.0.1.0.dylib` on
+  macOS, with the conventional unversioned/major symlinks
+- `include/zcached.h`
+
+The installed [C header](../../include/zcached.h) provides ABI version 1:
+
+- versioned `zcached_options`
+- handle-based client creation and explicit close
+- `zcached_execute` for all public commands
+- typed convenience functions for every public command, including expiry,
+  multi-key, authentication-reload, and introspection variants
+- owned opaque scalar, array, map, ordered-set, and unordered-set values
+- ordered pipeline requests and per-request result access
+
+`zcached_options` strings, including TLS paths and server names, are copied
+during `connect`; all later modifications are independent of those original
+buffers. Values passed to command and
+pipeline functions are borrowed only for the duration of the call. Values
+returned by `zcached_get`, `zcached_execute`, or constructors are caller-owned
+and released with `zcached_value_free`.
+
+Pipeline result values are borrowed from the pipeline and remain valid until
+the next execute or `zcached_pipeline_free`. `zcached_last_error` is overwritten
+by the next operation on that client.
+
+A C client owns an evented I/O runtime and is thread-affine: create, use, and
+close it on the same thread. One client handle is not safe for concurrent
+calls. Use one handle per thread or serialize calls externally.
+
+A failed write or pipeline remains ambiguous and is never replayed
+automatically. The next operation reconnects with capped exponential backoff.
+TLS options are part of ABI 1. Invalid certificates, hostnames, keys, protocol
+negotiation, and peer validation failures return `ZCACHED_RESULT_TLS_ERROR`.
+
+The downstream example in `examples/capi.c` can be linked as follows:
+
+```sh
+cc examples/capi.c -Izig-out/include -Lzig-out/lib -lzcached -o capi-example
+```
+
+When linking the static library directly, add the OpenSSL dependency:
+
+```sh
+cc examples/capi.c -Izig-out/include zig-out/lib/libzcached-0.1.0.a \
+  -lssl -lcrypto -o capi-example
+```
+
+### Basic C usage
+
+```c
+#include <stdio.h>
+#include <zcached.h>
+
+zcached_options options;
+zcached_options_init(&options);
+options.host = "127.0.0.1";
+options.port = 7556;
+options.connect_timeout_ms = 2000;
+options.read_timeout_ms = 5000;
+options.write_timeout_ms = 5000;
+
+zcached_client *client = zcached_connect(&options);
+if (client == NULL) {
+    return 1;
+}
+
+zcached_value *value = zcached_value_new_string("hello", 5);
+zcached_result result = zcached_set(client, "app:key", value);
+zcached_value_free(value);
+if (result != ZCACHED_RESULT_OK) {
+    fprintf(stderr, "%s\n", zcached_last_error(client));
+    zcached_close(client);
+    return 1;
+}
+
+zcached_value *stored = NULL;
+result = zcached_get(client, "app:key", &stored);
+if (result == ZCACHED_RESULT_OK) {
+    const void *bytes = NULL;
+    size_t length = 0;
+    zcached_value_as_string(stored, &bytes, &length);
+    zcached_value_free(stored);
+}
+
+zcached_close(client);
+```
+
+Arguments passed to `zcached_set` are borrowed only for the call. The value
+returned by `zcached_get` is owned by the caller and must be released
+separately.
+
+### C pipeline usage
+
+```c
+zcached_pipeline *pipeline = zcached_pipeline_create(client);
+zcached_request requests[] = {
+    { .command = ZCACHED_COMMAND_PING },
+    { .command = ZCACHED_COMMAND_DBSIZE },
+};
+
+for (size_t i = 0; i < 2; ++i) {
+    if (zcached_pipeline_add(pipeline, &requests[i]) != ZCACHED_RESULT_OK) {
+        goto cleanup;
+    }
+}
+
+if (zcached_pipeline_execute(pipeline) != ZCACHED_RESULT_OK) {
+    fprintf(stderr, "%s\n", zcached_last_error(client));
+    goto cleanup;
+}
+
+for (size_t i = 0; i < zcached_pipeline_result_count(pipeline); ++i) {
+    const zcached_value *result_value = NULL;
+    zcached_result status =
+        zcached_pipeline_result(pipeline, i, &result_value);
+    if (status != ZCACHED_RESULT_OK) {
+        /* Per-command server error; later requests still have valid results. */
+        continue;
+    }
+    /* Inspect result_value through the zcached_value_* accessors. */
+}
+
+cleanup:
+zcached_pipeline_free(pipeline);
+```
+
+Pipeline result values are borrowed. They remain valid until the next
+`zcached_pipeline_execute` on that pipeline or `zcached_pipeline_free`.
