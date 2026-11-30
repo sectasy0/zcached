@@ -15,7 +15,7 @@ const TestPaths = struct {
 fn createPaths(io: Io) !TestPaths {
     const root = try std.fmt.allocPrint(
         std.heap.page_allocator,
-        "./tmp/zcached-client-integration-{d}",
+        "./.zcached-client-integration-{d}",
         .{runtime_io.timestampNanoseconds()},
     );
     try Io.Dir.cwd().createDir(io, root, .default_dir);
