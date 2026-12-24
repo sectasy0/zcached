@@ -19,6 +19,36 @@ operational log. `--sout` additionally mirrors logs to standard output/stderr,
 which is useful under a service manager or container. Do not use `--daemon`
 when a supervisor such as systemd or Docker already manages the process.
 
+## Reliability tests
+
+Long-running tests are kept outside the default test step so routine builds
+stay fast. Run the Zig reliability runner with:
+
+```sh
+zig build test-stress
+zig build test-soak
+```
+
+The stress test starts an isolated server, coordinates 128 clients, pipelines
+mixed read/write operations, and verifies the final atomic counter value. The
+soak test runs 16 clients for five minutes and periodically reconnects them.
+During both workloads a monitor samples the server's `used_memory` metric from
+`INFO` and fails if peak growth exceeds 16 MiB. Both tests require a clean
+server shutdown and therefore also exercise the debug allocator's leak
+detection.
+
+Override individual workloads through passthrough arguments:
+
+```sh
+zig build test-stress -- --stress-clients 256 --requests 5000 --max-memory-growth-mib 32
+zig build test-stress -- --stress-duration-secs 3600 --stress-clients 128 --max-memory-growth-mib 32
+zig build test-soak -- --duration-secs 1800 --soak-clients 32 --reconnect-every 500 --max-memory-growth-mib 32
+```
+
+`--stress-duration-secs` switches the stress workload from the fixed request
+count to a time limit. The option accepts positive seconds, so `3600` runs the
+stress workload for one hour.
+
 Review these security-sensitive settings before exposing a listener:
 
 - Bind to a specific interface with `.address`; `0.0.0.0` is appropriate only

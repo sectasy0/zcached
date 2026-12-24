@@ -122,6 +122,19 @@ pub fn build(b: *std.Build) void {
     client.addImport("openssl", openssl);
     client.linkSystemLibrary("ssl", .{});
     client.linkSystemLibrary("crypto", .{});
+    const reliability = b.addExecutable(.{
+        .name = "zcached-reliability",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/reliability/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "client", .module = client },
+                .{ .name = "runtime_io", .module = runtime_io },
+            },
+        }),
+    });
     const client_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
     const client_static = b.addLibrary(.{
         .name = "zcached",
@@ -299,6 +312,20 @@ pub fn build(b: *std.Build) void {
     run_client_e2e.addArtifactArg(exe_tls);
     run_client_e2e.step.dependOn(b.getInstallStep());
     b.step("e2e-client", "Run Zig and C client integration tests").dependOn(&run_client_e2e.step);
+
+    const run_stress = b.addRunArtifact(reliability);
+    run_stress.addArtifactArg(exe);
+    run_stress.addArgs(&.{ "--mode", "stress" });
+    run_stress.addPassthruArgs();
+    run_stress.step.dependOn(&install_exe.step);
+    b.step("test-stress", "Run high-concurrency server stress tests").dependOn(&run_stress.step);
+
+    const run_soak = b.addRunArtifact(reliability);
+    run_soak.addArtifactArg(exe);
+    run_soak.addArgs(&.{ "--mode", "soak", "--duration-secs", "300" });
+    run_soak.addPassthruArgs();
+    run_soak.step.dependOn(&install_exe.step);
+    b.step("test-soak", "Run long-running server soak tests").dependOn(&run_soak.step);
 
     // Preserve terminal test output instead of using the build runner's test protocol.
     const run_unit_tests = std.Build.Step.Run.create(b, "run zcached-tests");

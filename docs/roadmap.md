@@ -271,7 +271,7 @@ Acceptance criteria:
 - ✅ Run unit, protocol, network, AOF, snapshot, E2E, Zig client, and C API
   suites in CI, including plaintext/TLS client integration.
 - ◐ Add race, allocator, and resource-leak detection to relevant build modes.
-- ❌ Add long-running soak tests and high-concurrency stress tests.
+- ✅ Add long-running soak tests and high-concurrency stress tests.
 - ◐ Test Linux and macOS on x86_64 and aarch64 where supported.
 - ◐ Test Debug, ReleaseSafe, and ReleaseFast builds.
 - ◐ Publish benchmark methodology and regression thresholds.
