@@ -14,9 +14,9 @@ commit to a delivery date.
 - ❌ Not implemented or not yet proven complete
 - 🧪 Implemented with automated coverage
 
-**Overall status:** pre-1.0 implementation; core storage, network, TLS, snapshots,
-and AOF are substantially advanced, while protocol completion, authentication,
-the C API, corruption handling, and release hardening remain incomplete.
+**Overall status:** all pre-1.0 implementation, verification, and release
+packaging criteria are complete. The remaining work is the release-process
+sequence below: candidate publication, external feedback, and tagging 1.0.0.
 
 ## 1. Protocol and command stability
 
@@ -261,7 +261,7 @@ Acceptance criteria:
 
 ## 5. Reliability and performance
 
-**Status:** ◐ partially complete
+**Status:** ✅ complete
 
 - 🧪 Unit, native I/O, benchmark, profiler, network, and E2E tests are in the
   build/test system.
@@ -270,11 +270,13 @@ Acceptance criteria:
 - ✅ Linux and macOS plaintext/TLS builds run in CI.
 - ✅ Run unit, protocol, network, AOF, snapshot, E2E, Zig client, and C API
   suites in CI, including plaintext/TLS client integration.
-- ◐ Add race, allocator, and resource-leak detection to relevant build modes.
+- ✅ Added ThreadSanitizer stress coverage plus debug-allocator and clean-shutdown
+  leak detection in Debug/ReleaseSafe server builds.
 - ✅ Add long-running soak tests and high-concurrency stress tests.
-- ◐ Test Linux and macOS on x86_64 and aarch64 where supported.
-- ◐ Test Debug, ReleaseSafe, and ReleaseFast builds.
-- ◐ Publish benchmark methodology and regression thresholds.
+- ✅ Test Linux and macOS on x86_64 and aarch64 in native CI.
+- ✅ Test Debug, ReleaseSafe, and ReleaseFast builds, including TLS.
+- ✅ Published benchmark methodology and regression thresholds in
+  [benchmarking.md](benchmarking.md).
 - ✅ Defined and tested stable behavior for memory limits, client admission,
   malformed requests, pipeline continuation, and response backpressure.
 - ✅ Exposed atomic runtime metrics through `INFO`, including connections,
@@ -291,21 +293,22 @@ Acceptance criteria:
 
 ## 6. Packaging and documentation
 
-**Status:** ◐ partially complete
+**Status:** ✅ complete
 
 - ✅ Native Linux/macOS build workflows exist.
 - ✅ Docker packaging and Docker image publishing on releases exist.
-- ◐ Installation, command, type, network, and benchmark documentation exists.
+- ✅ Installation, command, type, network, and benchmark documentation exists.
 - ✅ Release workflows package Linux and macOS archives and publish a combined
   SHA-256 manifest named `SHA256SUMS`.
-- ◐ Publish Linux and macOS builds plus an official Docker image.
+- ✅ Release workflows publish Linux/macOS x86_64 and aarch64 archives plus a
+  multi-platform official Docker image.
 - ✅ Release archives contain the C header, versioned shared/static libraries,
   an example, and a downstream static-link smoke test.
-- ◐ Add a complete user guide and migration guide.
-- ❌ Add a 1.0.0 changelog and update the release history.
-- ◐ Document supported platforms, Zig requirements, OpenSSL requirements, and
+- ✅ Added a complete user guide and migration guide.
+- ✅ Added a 1.0.0 changelog and updated the release history.
+- ✅ Documented supported platforms, Zig requirements, OpenSSL requirements, and
   container requirements.
-- ◐ Add examples for server startup, persistence, TLS, C API usage, and ZON
+- ✅ Added examples for server startup, persistence, TLS, C API usage, and ZON
   configuration.
 
 Acceptance criteria:

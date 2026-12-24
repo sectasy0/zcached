@@ -15,6 +15,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const tls_enabled = b.option(bool, "tls-enabled", "Enable TLS") orelse false;
+    const sanitize_thread = b.option(bool, "sanitize-thread", "Enable ThreadSanitizer") orelse false;
 
     const libc = b.addTranslateC(.{
         .root_source_file = b.path("src/runtime/libc.h"),
@@ -122,6 +123,7 @@ pub fn build(b: *std.Build) void {
     client.addImport("openssl", openssl);
     client.linkSystemLibrary("ssl", .{});
     client.linkSystemLibrary("crypto", .{});
+    client.sanitize_thread = sanitize_thread;
     const reliability = b.addExecutable(.{
         .name = "zcached-reliability",
         .root_module = b.createModule(.{
@@ -223,7 +225,10 @@ pub fn build(b: *std.Build) void {
 
     for ([_]*std.Build.Module{ exe.root_module, exe_tls.root_module, e2e.root_module, unit_tests.root_module }) |module| {
         module.link_libc = true;
+        module.sanitize_thread = sanitize_thread;
     }
+    reliability.root_module.sanitize_thread = sanitize_thread;
+    for ([_]*std.Build.Module{ runtime_io, fs, sync }) |module| module.sanitize_thread = sanitize_thread;
     for ([_]*std.Build.Module{ exe_tls.root_module, e2e.root_module }) |module| {
         module.linkSystemLibrary("ssl", .{});
         module.linkSystemLibrary("crypto", .{});
@@ -235,8 +240,6 @@ pub fn build(b: *std.Build) void {
     }
 
     b.installArtifact(exe);
-    b.installArtifact(e2e);
-    b.installArtifact(unit_tests);
     b.getInstallStep().dependOn(&install_client_static.step);
     b.getInstallStep().dependOn(&install_client_shared.step);
     b.getInstallStep().dependOn(&install_client_header.step);
@@ -319,6 +322,9 @@ pub fn build(b: *std.Build) void {
     run_stress.addPassthruArgs();
     run_stress.step.dependOn(&install_exe.step);
     b.step("test-stress", "Run high-concurrency server stress tests").dependOn(&run_stress.step);
+    if (sanitize_thread) {
+        run_stress.addArgs(&.{ "--stress-clients", "16", "--requests", "100" });
+    }
 
     const run_soak = b.addRunArtifact(reliability);
     run_soak.addArtifactArg(exe);
@@ -326,6 +332,12 @@ pub fn build(b: *std.Build) void {
     run_soak.addPassthruArgs();
     run_soak.step.dependOn(&install_exe.step);
     b.step("test-soak", "Run long-running server soak tests").dependOn(&run_soak.step);
+    const race_step = b.step("test-race", "Run high-concurrency tests with ThreadSanitizer");
+    if (sanitize_thread) {
+        race_step.dependOn(&run_stress.step);
+    } else {
+        race_step.dependOn(&b.addFail("test-race requires -Dsanitize-thread=true").step);
+    }
 
     // Preserve terminal test output instead of using the build runner's test protocol.
     const run_unit_tests = std.Build.Step.Run.create(b, "run zcached-tests");

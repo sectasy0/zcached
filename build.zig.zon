@@ -8,10 +8,12 @@
         "src",
         "include",
         "examples",
+        "docs",
         "build.zig",
         "build.zig.zon",
-        "zcached.conf.example",
+        "zcached.conf.zon",
         "README.md",
+        "CHANGELOG.md",
         "LICENSE",
     },
 }

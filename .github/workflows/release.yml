@@ -18,6 +18,10 @@ jobs:
         include:
           - os: linux-x86_64
             runner: ubuntu-latest
+          - os: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - os: macos-x86_64
+            runner: macos-13
           - os: macos-arm64
             runner: macos-15
 
@@ -64,6 +68,8 @@ jobs:
           cp -a zig-out/lib/libzcached*.so* "$staging/lib/" 2>/dev/null || true
           cp -a zig-out/lib/libzcached*.dylib "$staging/lib/" 2>/dev/null || true
           cp examples/capi.c "$staging/examples/"
+          cp -R docs "$staging/docs"
+          cp CHANGELOG.md "$staging/"
           cp README.md LICENSE zcached.conf.zon "$staging/"
           openssl_library_flags=()
           if [[ "$RUNNER_OS" == "macOS" ]]; then

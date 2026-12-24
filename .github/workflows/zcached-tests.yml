@@ -9,30 +9,28 @@ on:
   pull_request:
 
 jobs:
-  tests-linux:
-    runs-on: ubuntu-latest
-
-    steps:
-    - name: Checkout repository
-      uses: actions/checkout@v4
-
-    - name: Install zig
-      uses: ./.github/actions/install
-
-    - name: Lint code
-      uses: ./.github/actions/lint
-
-    - name: Run tests
-      run: zig build test
-
-  tests-macos:
-    runs-on: macos-15
+  tests:
+    name: Tests (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-latest
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - platform: macos-x86_64
+            runner: macos-13
+          - platform: macos-aarch64
+            runner: macos-15
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Homebrew dependencies
+        if: runner.os == 'macOS'
         run: |
           brew update
           brew install openssl
@@ -41,6 +39,7 @@ jobs:
         uses: ./.github/actions/install
 
       - name: Configure macOS SDK
+        if: runner.os == 'macOS'
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> $GITHUB_ENV
 
       - name: Lint code
@@ -48,3 +47,15 @@ jobs:
 
       - name: Run tests
         run: zig build test
+
+  race-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install zig
+        uses: ./.github/actions/install
+
+      - name: Run ThreadSanitizer stress smoke test
+        run: zig build -Dsanitize-thread=true test-race -- --stress-clients 16 --requests 100

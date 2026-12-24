@@ -9,33 +9,37 @@ on:
   pull_request:
 
 jobs:
-  build-linux:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Zig
-        uses: ./.github/actions/install
-
-      - name: Lint code
-        uses: ./.github/actions/lint
-
-      - name: Build (Linux)
-        run: zig build
-
-      - name: Build (Linux TLS)
-        run: zig build -Dtls-enabled=true
-
-  build-macos:
-    runs-on: macos-15
+  build:
+    name: Build (${{ matrix.platform }}, ${{ matrix.optimize }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-13
+          - macos-15
+        optimize:
+          - Debug
+          - ReleaseSafe
+          - ReleaseFast
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-13
+            platform: macos-x86_64
+          - runner: macos-15
+            platform: macos-aarch64
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Homebrew dependencies
+        if: runner.os == 'macOS'
         run: |
           brew update
           brew install openssl
@@ -44,13 +48,23 @@ jobs:
         uses: ./.github/actions/install
 
       - name: Configure macOS SDK
+        if: runner.os == 'macOS'
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> $GITHUB_ENV
 
       - name: Lint code
         uses: ./.github/actions/lint
 
-      - name: Build (macOS)
-        run: zig build
+      - name: Build
+        run: zig build -Doptimize=${{ matrix.optimize }}
 
-      - name: Build (macOS TLS)
-        run: OPENSSL_DIR="$(brew --prefix openssl)" zig build -Dtls-enabled=true
+      - name: Build TLS
+        if: runner.os != 'macOS'
+        run: zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
+
+      - name: Build TLS (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          OPENSSL_DIR="$(brew --prefix openssl)"
+          [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
+          export OPENSSL_DIR
+          zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}

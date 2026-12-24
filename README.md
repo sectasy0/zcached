@@ -407,10 +407,18 @@ Always verify `SHA256SUMS` itself through the GitHub Release UI or another
 trusted source before trusting the individual archive hashes.
 
 ## Documentation
+- Start with the [user guide](docs/user_guide.md) and the
+  [operations guide](docs/operations.md).
+- For supported operating systems and build requirements, see
+  [platforms.md](docs/platforms.md).
+- For pre-1.0 to 1.0 migration, see [migration.md](docs/migration.md).
+- For benchmark methodology and regression limits, see
+  [benchmarking.md](docs/benchmarking.md).
 - For the 1.0.0 development roadmap, see the [roadmap](docs/roadmap.md).
 - For compatibility guarantees, see the
   [backward-compatibility policy](docs/compatibility.md).
-- For release history, see the [release_history.md](docs/release_history.md)
+- For release notes, see [CHANGELOG.md](CHANGELOG.md) and the
+  [release history](docs/release_history.md).
 - For building/installation process please refer to the [installation.md](docs/installation.md)
 - For supported types and their encodings, see the [types.md](docs/internals/types.md)
 - For supported commands, see the [commands.md](docs/internals/commands.md)

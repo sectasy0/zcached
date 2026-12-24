@@ -1,0 +1,137 @@
+# zcached user guide
+
+## Start a server
+
+Copy the supplied configuration and select explicit runtime paths:
+
+```sh
+mkdir -p ./run/data ./run/persist
+zig-out/bin/zcached \
+  --config-path ./zcached.conf.zon \
+  --log-path ./run/zcached.log
+```
+
+For a one-time environment:
+
+```zon
+.{
+    .address = "127.0.0.1",
+    .port = 7556,
+    .workers = 4,
+    .max_clients = 512,
+    .snapshot = .{
+        .path = "./run/persist",
+        .interval_secs = 300,
+        .keep_last = 4,
+    },
+    .aof = .{
+        .flush_strategy = .everysec,
+        .path = "./run/data/appendonly.aof",
+    },
+    .memory = .{ .limit = 1073741824 },
+    .whitelist = .{ "127.0.0.1" },
+}
+```
+
+Create the directories before starting and do not share snapshot/AOF paths
+between multiple server instances.
+
+## Basic use
+
+Use the official CLI so command encoding and response framing are handled
+consistently:
+
+```sh
+zig-out/bin/zcached-cli --host 127.0.0.1 --port 7556 PING
+zig-out/bin/zcached-cli SET app:counter 42
+zig-out/bin/zcached-cli INCR app:counter
+zig-out/bin/zcached-cli GET app:counter
+zig-out/bin/zcached-cli SET app:session token EX 60
+zig-out/bin/zcached-cli TTL app:session
+```
+
+See [commands.md](internals/commands.md) for the complete command contract and
+[types.md](internals/types.md) for scalar and compound values.
+
+## Persistence
+
+`SAVE` writes a timestamped snapshot; `ASAVE` schedules the same operation
+without blocking the command connection. `LASTSAVE` reports completion time.
+The newest valid snapshot is restored first and AOF is replayed afterward.
+
+Choose an AOF durability policy:
+
+- `.always`: sync after each write;
+- `.everysec`: sync periodically;
+- `.auto`: delegate flushing to runtime policy;
+- `.no`: write without automatic flush, suitable only for disposable or
+  externally managed environments.
+
+Run `SAVE` before controlled maintenance, then stop the server with SIGTERM and
+verify the returned process status is zero.
+
+## TLS
+
+Build the TLS variant and configure a PEM certificate and matching key:
+
+```sh
+zig build -Dtls-enabled=true -Doptimize=ReleaseSafe
+```
+
+```zon
+.tls = .{
+    .enabled = true,
+    .cert_path = "/etc/zcached/tls/server.pem",
+    .key_path = "/etc/zcached/tls/server-key.pem",
+    .ca_path = null,
+    .verify_mode = .none,
+}
+```
+
+Run `zig-out/bin/zcached_tls`. For mutual TLS, provide `.ca_path` and select
+`.peer` or `.fail_if_no_peer_cert`.
+
+## Authentication
+
+Create a principal hash with:
+
+```sh
+zig-out/bin/zcached-cli token generate --bytes 32 --hash
+```
+
+The first output line is the token and the second, prefixed with `sha256=`, is
+the value stored in `auth.zon`.
+
+For administration, prefer the CLI's `auth add`, `auth rotate`, and
+`auth remove` commands described in [operations.md](operations.md). Pass a token
+through `ZCACHED_CLI_TOKEN` instead of a command-line argument. After updating
+an auth file remotely, an authorized admin calls `AUTH RELOAD`.
+
+## C and Zig clients
+
+Build both client libraries:
+
+```sh
+zig build client
+```
+
+Link a C program with the installed header and static library:
+
+```sh
+cc -std=c11 -Izig-out/include examples/capi.c \
+  zig-out/lib/libzcached-0.1.0.a -lssl -lcrypto -o capi-example
+```
+
+Client connections are thread-affine: use one client per OS thread rather than
+sharing one handle across concurrent calls. Responses and pipelines have
+explicit caller-owned lifetimes documented in [client.md](internals/client.md).
+
+## Monitoring and shutdown
+
+`INFO` exposes connection, traffic, error, persistence, keyspace, and memory
+metrics. Poll it from a restricted diagnostic client; do not enable network
+payload logging in normal production use.
+
+Send SIGTERM or SIGINT for graceful shutdown. A successful shutdown flushes
+pending AOF state and exits zero. The `-`/restart and backup runbook is in
+[operations.md](operations.md).

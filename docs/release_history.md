@@ -1,6 +1,22 @@
 ## Release History
 
-### [unreleased] 31.05.2024 -> Today:
+### [1.0.0] Unreleased
+
+The complete 1.0.0 change inventory is in
+[CHANGELOG.md](../CHANGELOG.md). This release adds:
+
+- frozen wire protocol, command, response, and compatibility documentation;
+- snapshot/AOF integrity, crash recovery, retention, TTL, and asynchronous
+  saves;
+- TLS, token authentication, ACLs, key-prefix authorization, and auth reload;
+- official Zig/C clients, stable versioned ABI, pipeline/reconnect/timeout
+  behavior, and downstream C linkage;
+- multi-architecture Linux/macOS builds and multi-platform Docker publishing;
+- native Debug, ReleaseSafe, ReleaseFast, leak, race, E2E, stress, and soak
+  verification;
+- operations, migration, benchmark, platform, user, and release documentation.
+
+### [pre-1.0] 31.05.2024 -> 1.0.0 preparation:
 - feat(command): `MSET` and `MGET` for seting and geting multiple keys at once.
 - fix: arrays and maps should be freed after returning to the client.
 - feat(command): `KEYS` command for getting all database keys.
