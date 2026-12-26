@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07100c">
+  <meta name="description" content="Official zcached documentation: installation, operations, API, protocol, persistence, and runtime architecture.">
+  <title>Documentation — zcached</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="mask-icon" href="favicon.svg" color="#2de39b">
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="docs.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/styles/github-dark-dimmed.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11/highlight.min.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
+  <script src="docs.js" defer></script>
+</head>
+<body class="docs-page">
+  <a class="skip-link" href="#document-content">Skip to content</a>
+
+  <header class="docs-header">
+    <div class="docs-header-inner">
+      <button class="docs-menu-button" type="button" aria-label="Open documentation navigation" aria-controls="docs-sidebar" aria-expanded="false">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+      </button>
+      <a class="brand docs-brand" href="index.html" aria-label="zcached home">
+        <img src="logo-mark.svg" alt="zcached">
+        <span>/ docs</span>
+      </a>
+      <button class="docs-search-trigger" type="button" aria-haspopup="dialog">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>
+        <span>Search documentation</span>
+        <kbd>⌘ K</kbd>
+      </button>
+      <div class="docs-header-actions">
+        <a href="https://github.com/sectasy0/zcached">GitHub</a>
+        <a class="docs-version" href="https://github.com/sectasy0/zcached/releases">v1.0</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation navigation">
+      <nav id="docs-navigation"></nav>
+      <div class="docs-sidebar-footer">
+        <span>Markdown source</span>
+        <a id="source-link" href="https://github.com/sectasy0/zcached/tree/main/docs">View on GitHub ↗</a>
+      </div>
+    </aside>
+
+    <main class="docs-main">
+      <div class="docs-breadcrumb" id="document-breadcrumb" aria-label="Breadcrumb"></div>
+      <article class="docs-article" id="document-content" tabindex="-1" aria-live="polite">
+        <div class="docs-loading" role="status">
+          <span></span>
+          <p>Loading documentation…</p>
+        </div>
+      </article>
+      <nav class="docs-pagination" id="document-pagination" aria-label="Previous and next documents"></nav>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="docs-toc-inner">
+        <p>On this page</p>
+        <nav id="document-toc"></nav>
+      </div>
+    </aside>
+  </div>
+
+  <dialog class="docs-search-dialog" id="docs-search-dialog">
+    <form method="dialog" class="docs-search-panel">
+      <div class="docs-search-field">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>
+        <label class="sr-only" for="docs-search-input">Search documentation</label>
+        <input id="docs-search-input" type="search" autocomplete="off" placeholder="Search commands, AOF, TLS, API…">
+        <button type="submit" aria-label="Close search">Esc</button>
+      </div>
+      <div class="docs-search-meta" id="search-meta">Search titles, headings, and source text.</div>
+      <div class="docs-search-results" id="docs-search-results" aria-live="polite"></div>
+      <div class="docs-search-footer">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+        <span><kbd>Enter</kbd> open</span>
+        <span><kbd>Esc</kbd> close</span>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="docs-backdrop" hidden></div>
+  <div class="docs-toast" id="docs-toast" role="status" aria-live="polite"></div>
+</body>
+</html>

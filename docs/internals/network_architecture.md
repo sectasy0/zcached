@@ -284,7 +284,7 @@ sequenceDiagram
     participant TLS as OpenSSL memory BIOs
     participant Proc as Processor / Memory
     Run->>IO: bind + listen once
-    Run->>Runtime: start worker; await backend initialization
+    Run->>Runtime: start worker and await backend initialization
     Runtime->>Queue: start worker inbox consumer
     Accept->>Accept: wait for global semaphore permit
     Accept->>IO: accept

@@ -1,4 +1,7 @@
-## Supported commands
+# Supported commands
+
+For a concise endpoint, transport, response, authentication, and command
+matrix, see the [server API reference](../server_api.md).
 This documentation page provides a comprehesive guid to the commands supported by zcached, including their usage and sytanx.
 
 The request and response representation, including the zcached frame
