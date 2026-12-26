@@ -196,17 +196,29 @@ pub fn connectSecure() !SecureStream {
 pub fn connectUnsecure(T: type) !T {
     const address = try std.Io.net.IpAddress.parse(consts.HOST, consts.PORT);
     const io = runtime_io.get();
-    const connected = try address.connect(io, .{ .mode = .stream });
-    return .{ .io = io, .socket = connected };
+
+    const deadline = runtime_io.timestampNanoseconds() + 10 * std.time.ns_per_s;
+    while (true) {
+        const connected = address.connect(io, .{ .mode = .stream }) catch |err| {
+            if (err != error.ConnectionRefused or runtime_io.timestampNanoseconds() >= deadline) {
+                return err;
+            }
+
+            runtime_io.sleepNanoseconds(20 * std.time.ns_per_ms);
+
+            continue;
+        };
+        return .{ .io = io, .socket = connected };
+    }
 }
 
 fn stopServer(child: *std.process.Child) !std.process.Child.Term {
     const pid = child.id orelse return error.ChildAlreadyWaited;
     if (@import("builtin").os.tag == .windows) {
         child.kill(runtime_io.get());
-    } else {
-        try std.posix.kill(pid, .TERM);
+        return .{ .unknown = @truncate(@intFromPtr(pid)) };
     }
+    try std.posix.kill(pid, .TERM);
     return child.wait(runtime_io.get());
 }
 
@@ -217,6 +229,7 @@ fn cleanStop(term: std.process.Child.Term) bool {
 pub fn main() !u8 {
     var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded_io.deinit();
+
     runtime_io.runtime = threaded_io.io();
 
     const cwd = std.Io.Dir.cwd();

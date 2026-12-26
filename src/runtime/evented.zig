@@ -266,7 +266,11 @@ pub fn active(self: *Evented) ?*Fiber {
 fn contextFor(closure: *Closure) Io.fiber.Context {
     return switch (builtin.cpu.arch) {
         .aarch64 => .{ .sp = @intFromPtr(closure), .fp = 0, .pc = @intFromPtr(&entry) },
-        .x86_64 => .{ .rsp = @intFromPtr(closure) - @sizeOf(usize), .rbp = 0, .rip = @intFromPtr(&entry) },
+        .x86_64 => .{
+            .rsp = @intFromPtr(closure) - if (builtin.os.tag == .windows) 56 else @sizeOf(usize),
+            .rbp = 0,
+            .rip = @intFromPtr(&entry),
+        },
         else => @compileError("evented I/O currently supports aarch64 and x86_64"),
     };
 }
@@ -284,7 +288,7 @@ fn entry() callconv(.naked) noreturn {
         ),
         // Windows entry rsp is 8-byte aligned; 184 bytes restores 16-byte alignment for movaps.
         .x86_64 => if (builtin.os.tag == .windows) asm volatile (
-            \\ leaq 8(%%rsp), %%rcx
+            \\ leaq 56(%%rsp), %%rcx
             \\ movq $0, (%%rsp)
             \\ jmp %[run:P]
             :

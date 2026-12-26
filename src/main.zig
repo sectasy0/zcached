@@ -81,6 +81,8 @@ const handleSig = if (builtin.os.tag == .windows) struct {
 fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     @branchHint(.cold);
 
+    std.log.err("# server panic: {s}", .{msg});
+
     _ = first_trace_addr; // unused, but required by the panic handler signature
     log: {
         const io = runtime_io.get();
