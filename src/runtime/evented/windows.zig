@@ -154,8 +154,12 @@ pub fn close(sockets: []const Io.net.Socket) void {
 fn listenError(err: anyerror) Io.net.IpAddress.ListenError {
     return switch (err) {
         error.AccessDenied => error.AccessDenied,
+        error.AddressFamilyUnsupported => error.AddressFamilyUnsupported,
+        error.ProtocolUnsupportedBySystem => error.ProtocolUnsupportedBySystem,
+        error.ProtocolUnsupportedByAddressFamily => error.ProtocolUnsupportedByAddressFamily,
         error.AddressInUse => error.AddressInUse,
         error.AddressUnavailable => error.AddressUnavailable,
+        error.SocketModeUnsupported => error.SocketModeUnsupported,
         error.SystemResources => error.SystemResources,
         else => error.Unexpected,
     };

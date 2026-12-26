@@ -119,8 +119,19 @@ pub fn errorCode() c_int {
 }
 
 pub fn makeSocket(family: c_int, kind: c_int, protocol: c_int) !SOCKET {
-    const value = socket(family, kind, protocol);
-    if (value == INVALID_SOCKET) return windowsError();
+    var value = socket(family, kind, protocol);
+    if (value == INVALID_SOCKET) {
+        const code = errorCode();
+        if (code == 10093) {
+            try startup();
+
+            value = socket(family, kind, protocol);
+            if (value == INVALID_SOCKET) return windowsError();
+        } else {
+            std.log.err("WinSock socket creation failed with code {d}", .{code});
+            return errorFromCode(code);
+        }
+    }
 
     return value;
 }
@@ -447,7 +458,13 @@ pub fn errorFromCode(code: c_int) anyerror {
         10009 => error.FileDescriptorInvalid,
         10013 => error.AccessDenied,
         10014, 10022 => error.InvalidArgument,
+        10038 => error.FileDescriptorInvalid,
+        10041 => error.ProtocolUnsupportedBySystem,
+        10042 => error.ProtocolUnsupportedByAddressFamily,
+        10043 => error.ProtocolUnsupportedBySystem,
         10024, 10055, 10067 => error.SystemResources,
+        10044 => error.SocketModeUnsupported,
+        10047 => error.AddressFamilyUnsupported,
         10048 => error.AddressInUse,
         10049 => error.AddressUnavailable,
         10050 => error.NetworkDown,
@@ -459,10 +476,15 @@ pub fn errorFromCode(code: c_int) anyerror {
         10064, 10065 => error.HostUnreachable,
         10056 => error.SocketConnected,
         10037 => error.ConnectionPending,
+        10091 => error.Unexpected,
+        10092 => error.SystemOutdated,
+        10093 => error.SystemNotInitialized,
         else => error.Unexpected,
     };
 }
 
 pub fn windowsError() anyerror {
-    return errorFromCode(errorCode());
+    const code = errorCode();
+    std.log.err("WinSock operation failed with code {d}", .{code});
+    return errorFromCode(code);
 }

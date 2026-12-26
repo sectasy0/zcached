@@ -77,7 +77,11 @@ pub fn deinit(self: *Handler) void {
 pub fn start(self: *Handler, agent: *Agent, memory: *Memory) !void {
     const interval = self.config.snapshot.interval_secs;
     if (interval == 0 or self.save_task != null) return;
-    self.save_task = try agent.scheduleCancelable(saveScheduled, .{ self, memory }, interval);
+    self.save_task = try agent.scheduleCancelable(
+        saveScheduled,
+        .{ self, memory },
+        interval,
+    );
 }
 
 pub fn stop(self: *Handler) void {
@@ -94,15 +98,21 @@ fn saveScheduled(self: *Handler, memory: *Memory) void {
 /// Queues a snapshot and returns immediately. Only one save operation can be
 /// synchronous, scheduled, or asynchronous at a time.
 pub fn saveAsync(self: *Handler, agent: *Agent, memory: *Memory) !void {
-    if (self.save_in_progress.swap(true, .acq_rel)) return error.SaveInProgress;
+    if (self.save_in_progress.swap(true, .acq_rel)) {
+        return error.SaveInProgress;
+    }
+
     errdefer self.save_in_progress.store(false, .release);
+
     try agent.schedule(saveAsynchronous, .{ self, memory }, .{});
 }
 
 fn saveAsynchronous(self: *Handler, memory: *Memory) void {
     defer self.save_in_progress.store(false, .release);
+
     if (self.test_started) |event| event.set();
     if (self.test_gate) |event| event.wait();
+
     _ = self.saveLocked(memory) catch |err| {
         self.logger.err("# asynchronous snapshot failed: {any}", .{err});
     };
@@ -121,9 +131,11 @@ fn saveLocked(self: *Handler, memory: *Memory) !usize {
 
     var bytes: std.array_list.Managed(u8) = .init(self.allocator);
     defer bytes.deinit();
+
     const timestamp = try encodeSnapshot(self.allocator, memory, &bytes);
     const basename = try std.fmt.allocPrint(self.allocator, "dump_{d}.zcpf", .{timestamp});
     defer self.allocator.free(basename);
+
     const filename = try fs.path.join(
         self.allocator,
         &.{ self.path.?, basename },
@@ -134,6 +146,7 @@ fn saveLocked(self: *Handler, memory: *Memory) !usize {
     const io = runtime_io.get();
     var file = try fs.cwd().inner.createFileAtomic(io, filename, .{ .replace = true });
     defer file.deinit(io);
+
     try file.file.writeStreamingAll(io, bytes.items);
     try file.file.sync(io);
     try file.replace(io);
@@ -142,6 +155,7 @@ fn saveLocked(self: *Handler, memory: *Memory) !usize {
     self.prune(basename) catch |err| {
         self.logger.warn("# snapshot saved but retention failed: {any}", .{err});
     };
+
     return bytes.items.len;
 }
 
@@ -152,10 +166,13 @@ pub fn isSaveInProgress(self: *const Handler) bool {
 fn encodeSnapshot(allocator: std.mem.Allocator, memory: *Memory, bytes: *std.array_list.Managed(u8)) !i64 {
     var iterator = memory.iterator();
     defer iterator.deinit();
+
     var serializer = Serializer.init(allocator);
     defer serializer.deinit();
+
     var body: std.array_list.Managed(u8) = .init(allocator);
     defer body.deinit();
+
     while (iterator.next()) |item| {
         try body.appendSlice(try serializer.process(.{ .str = item.key_ptr.* }));
         try body.appendSlice(try serializer.process(item.value_ptr.*));
@@ -163,33 +180,56 @@ fn encodeSnapshot(allocator: std.mem.Allocator, memory: *Memory, bytes: *std.arr
     }
     const checksum = crc32(body.items);
     try bytes.print("zcpf%{d}\r\n:{x:0>8}\r\n", .{ iterator.count(), checksum });
+
     try bytes.appendSlice(body.items);
+
     return runtime_io.timestamp();
 }
 
 fn prune(self: *Handler, protected_name: []const u8) !void {
     const keep = self.config.snapshot.keep_last;
     if (keep == 0) return;
-    const dir = try fs.cwd().openDir(self.path.?, .{ .follow_symlinks = false, .iterate = true });
+
+    const dir = try fs.cwd().openDir(self.path.?, .{
+        .follow_symlinks = false,
+        .iterate = true,
+    });
+
     defer dir.close();
+
     var entries: std.array_list.Managed(FileEntry) = .init(self.allocator);
     defer {
-        for (entries.items) |entry| self.allocator.free(entry.name);
+        for (entries.items) |entry| {
+            self.allocator.free(entry.name);
+        }
+
         entries.deinit();
     }
+
     var iter = dir.iterate();
     while (try iter.next()) |entry| {
         if (entry.kind != .file) continue;
+
         const timestamp = snapshotTimestamp(entry.name) orelse continue;
+
         try entries.ensureUnusedCapacity(1);
-        entries.appendAssumeCapacity(.{ .name = try self.allocator.dupe(u8, entry.name), .timestamp = timestamp });
+
+        entries.appendAssumeCapacity(
+            .{
+                .name = try self.allocator.dupe(u8, entry.name),
+                .timestamp = timestamp,
+            },
+        );
     }
+
     if (entries.items.len <= keep) return;
+
     std.mem.sort(FileEntry, entries.items, {}, newer);
 
     var kept_others: usize = 0;
     for (entries.items) |entry| {
         if (std.mem.eql(u8, entry.name, protected_name)) continue;
+
         if (kept_others < keep - 1) {
             kept_others += 1;
             continue;
@@ -205,11 +245,17 @@ fn newer(_: void, a: FileEntry, b: FileEntry) bool {
 fn snapshotTimestamp(name: []const u8) ?i64 {
     const prefix = "dump_";
     const suffix = ".zcpf";
+
     if (name.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, name, prefix) or
-        !std.mem.endsWith(u8, name, suffix)) return null;
+        !std.mem.endsWith(u8, name, suffix))
+    {
+        return null;
+    }
     const digits = name[prefix.len .. name.len - suffix.len];
     if (digits.len > 1 and digits[0] == '0') return null;
+
     for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+
     return std.fmt.parseInt(i64, digits, 10) catch null;
 }
 
@@ -233,23 +279,37 @@ pub fn loadForReplay(self: *Handler, memory: *Memory) !void {
 }
 
 fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
-    const dir = try fs.cwd().openDir(self.path.?, .{
+    const dir = fs.cwd().openDir(self.path.?, .{
         .follow_symlinks = false,
         .iterate = true,
-    });
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.InvalidFile,
+        else => return err,
+    };
     defer dir.close();
-    var candidates = try std.array_list.Managed(FileEntry).initCapacity(self.allocator, 8);
+
+    var candidates = try std.array_list.Managed(FileEntry).initCapacity(
+        self.allocator,
+        8,
+    );
     defer {
         for (candidates.items) |entry| self.allocator.free(entry.name);
         candidates.deinit();
     }
+
     var iterator = dir.iterate();
     while (try iterator.next()) |file| {
         if (file.kind != fs.File.Kind.file) continue;
+
         const timestamp = snapshotTimestamp(file.name) orelse continue;
-        try candidates.append(.{ .name = try self.allocator.dupe(u8, file.name), .timestamp = timestamp });
+        try candidates.append(.{
+            .name = try self.allocator.dupe(u8, file.name),
+            .timestamp = timestamp,
+        });
     }
+
     if (candidates.items.len == 0) return error.InvalidFile;
+
     std.mem.sort(FileEntry, candidates.items, {}, newer);
 
     var corruption_seen = false;
@@ -262,6 +322,7 @@ fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
             corruption_seen = true;
             continue;
         }
+
         const buffer = self.allocator.alloc(u8, size) catch continue;
         defer self.allocator.free(buffer);
         if (file.readAll(buffer) catch continue != buffer.len) {
@@ -273,10 +334,12 @@ fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
             corruption_seen = true;
             continue;
         }
+
         if (buffer[4] != '%') {
             corruption_seen = true;
             continue;
         }
+
         const payload_start: usize = 4;
         var stream = fixed_buffer_stream.fixedBufferStream(buffer[payload_start..]);
         var reader = stream.reader();
@@ -285,14 +348,17 @@ fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
             continue;
         };
         defer self.allocator.free(header);
+
         if (header.len < 2 or header[0] != '%' or header[header.len - 1] != '\r') {
             corruption_seen = true;
             continue;
         }
+
         const map_len = std.fmt.parseInt(usize, header[1 .. header.len - 1], 10) catch {
             corruption_seen = true;
             continue;
         };
+
         const checksum_offset = payload_start + stream.pos;
         if (checksum_offset + 11 > buffer.len or buffer[checksum_offset] != ':' or
             buffer[checksum_offset + 9] != '\r' or buffer[checksum_offset + 10] != '\n')
@@ -300,6 +366,7 @@ fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
             corruption_seen = true;
             continue;
         }
+
         const checksum_text = buffer[checksum_offset + 1 .. checksum_offset + 9];
         for (checksum_text) |digit| {
             if (!std.ascii.isHex(digit)) {
@@ -321,6 +388,7 @@ fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
 
         self.deserializer.reset();
         defer self.deserializer.reset();
+
         var valid = true;
         for (0..map_len) |_| {
             const key = self.deserializer.process(reader) catch {
@@ -353,27 +421,40 @@ fn loadSnapshot(self: *Handler, memory: *Memory, historical: bool) !void {
         }
 
         self.deserializer.reset();
+
         var stream2 = fixed_buffer_stream.fixedBufferStream(buffer[payload_start..]);
         var reader2 = stream2.reader();
         const apply_header = reader2.readUntilDelimiterAlloc(self.allocator, '\n', std.math.maxInt(usize)) catch continue;
         defer self.allocator.free(apply_header);
+
         const apply_checksum_offset = payload_start + stream2.pos;
-        if (apply_checksum_offset + 11 <= buffer.len) stream2.pos += 11;
+        if (apply_checksum_offset + 11 <= buffer.len) {
+            stream2.pos += 11;
+        }
+
         const now = if (historical) 0 else Memory.unixMillis();
         for (0..map_len) |_| {
             const key = self.deserializer.process(reader2) catch continue;
             if (key != .str) continue;
+
             const value = self.deserializer.process(reader2) catch continue;
             const expiry = self.deserializer.process(reader2) catch continue;
             if (expiry != .int or expiry.int < 0) continue;
+
             const deadline = expiry.int;
             if (deadline != 0 and deadline <= now) continue;
+
             try memory.putExpiring(key.str, value, deadline);
         }
+
         memory.last_save.store(candidate.timestamp, .monotonic);
         if (corruption_seen) {
-            self.logger.warn("# loaded fallback snapshot {s}; newer corruption detected", .{candidate.name});
+            self.logger.warn(
+                "# loaded fallback snapshot {s}; newer corruption detected",
+                .{candidate.name},
+            );
         }
+
         return;
     }
     return error.InvalidFile;
@@ -391,8 +472,10 @@ fn getLatestFile(self: *Handler, dir: fs.Dir) !?FileEntry {
 
         const timestamp = snapshotTimestamp(file.name) orelse continue;
         if (latest) |prev| if (prev.timestamp >= timestamp) continue;
+
         const filename = try self.allocator.dupe(u8, file.name);
         if (latest) |prev| self.allocator.free(prev.name);
+
         latest = .{ .name = filename, .timestamp = timestamp };
     }
 
