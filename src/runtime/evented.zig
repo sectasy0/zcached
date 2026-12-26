@@ -975,7 +975,24 @@ fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
         userdataFromThreaded(userdata).io().vtable.netClose(userdata, sockets);
         return;
     }
-    for (sockets) |socket| winsock.close(winsock.fromHandle(socket.handle));
+    const self = from(userdata);
+    if (self.active() == null) {
+        var future = self.io().concurrent(netClose, .{ userdata, sockets }) catch {
+            std.log.err("cannot dispatch socket close to reactor: concurrency unavailable", .{});
+            @panic("socket close dispatch failed");
+        };
+        future.await(self.io());
+        return;
+    }
+    for (sockets) |socket| self.closeWindowsSocket(socket.handle);
+}
+
+pub fn closeWindowsSocket(self: *Evented, handle: Io.net.Socket.Handle) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    self.reactor.forgetSocket(handle);
+    winsock.close(winsock.fromHandle(handle));
 }
 
 pub fn parkScheduler(self: *Evented, wait: Wait, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {

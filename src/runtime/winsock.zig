@@ -246,9 +246,9 @@ pub fn sendBytes(value: SOCKET, buffer: []const u8) !usize {
 }
 
 pub fn recvPending(value: SOCKET, overlapped: *WSAOVERLAPPED, byte: *u8) !void {
-    var buffer = WSABUF{ .len = 1, .buf = @ptrCast(byte) };
+    var buffer = WSABUF{ .len = 0, .buf = @ptrCast(byte) };
     var bytes: u32 = 0;
-    var flags: u32 = 0x2; // MSG_PEEK
+    var flags: u32 = 0;
 
     if (WSARecv(
         value,
@@ -485,6 +485,8 @@ pub fn errorFromCode(code: c_int) anyerror {
 
 pub fn windowsError() anyerror {
     const code = errorCode();
-    std.log.err("WinSock operation failed with code {d}", .{code});
+    if (code != WSAEWOULDBLOCK and code != WSAEINPROGRESS and code != WSAEINTR) {
+        std.log.err("WinSock operation failed with code {d}", .{code});
+    }
     return errorFromCode(code);
 }

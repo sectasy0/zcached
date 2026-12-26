@@ -11,7 +11,7 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
     const length = Io.Threaded.addressToPosix(address, &storage);
     const mode, const protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
     const socket = winsock.makeSocket(storage.any.family, @intCast(mode), @intCast(protocol)) catch |err| return connectError(err);
-    errdefer winsock.close(socket);
+    errdefer self.closeWindowsSocket(winsock.toHandle(socket));
     winsock.setNonblocking(socket) catch |err| return connectError(err);
     const deadline = options.timeout.toTimestamp(self.io());
     var local_storage: Io.Threaded.PosixAddress = undefined;

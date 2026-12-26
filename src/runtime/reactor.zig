@@ -69,6 +69,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
     allocator: std.mem.Allocator,
     completion: windows.HANDLE,
 
+    associated: std.AutoHashMapUnmanaged(std.Io.net.Socket.Handle, void) = .empty,
     active: std.AutoHashMapUnmanaged(Key, *Pending) = .empty,
     accepted: std.AutoHashMapUnmanaged(Key, winsock.SOCKET) = .empty,
     connects: std.AutoHashMapUnmanaged(Key, ConnectAddress) = .empty,
@@ -97,6 +98,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         }
 
         self.active.deinit(self.allocator);
+        self.associated.deinit(self.allocator);
         self.accepted.deinit(self.allocator);
         self.connects.deinit(self.allocator);
         self.writes.deinit(self.allocator);
@@ -118,9 +120,15 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
     pub fn arm(self: *Self, key: Key) !void {
         if (self.active.contains(key)) return;
 
-        if (CreateIoCompletionPort(key.fd, self.completion, 0, 0) == null) {
-            std.log.err("IOCP association failed: {t}", .{windows.GetLastError()});
-            return error.IocpAssociationFailed;
+        if (!self.associated.contains(key.fd)) {
+            try self.associated.ensureUnusedCapacity(self.allocator, 1);
+            if (CreateIoCompletionPort(key.fd, self.completion, 0, 0) == null) {
+                std.log.err("IOCP association failed for socket {d} ({s}): {t}", .{
+                    @intFromPtr(key.fd), @tagName(key.interest), windows.GetLastError(),
+                });
+                return error.IocpAssociationFailed;
+            }
+            self.associated.putAssumeCapacity(key.fd, {});
         }
 
         try self.active.ensureUnusedCapacity(self.allocator, 1);
@@ -175,9 +183,25 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
     }
 
     pub fn disarm(self: *Self, key: Key) void {
-        if (self.active.get(key)) |pending| {
-            _ = CancelIoEx(key.fd, &pending.overlapped);
+        // Keep read and accept requests alive so timeout does not cancel socket I/O.
+        if (key.interest == .read) return;
+        if (self.active.fetchRemove(key)) |entry| {
+            _ = CancelIoEx(key.fd, &entry.value.overlapped);
         }
+    }
+
+    pub fn forgetSocket(self: *Self, handle: std.Io.net.Socket.Handle) void {
+        _ = self.associated.remove(handle);
+        const read: Key = .{ .fd = handle, .interest = .read };
+        const write: Key = .{ .fd = handle, .interest = .write };
+        _ = self.active.remove(read);
+        _ = self.active.remove(write);
+        if (self.accepted.fetchRemove(read)) |entry| winsock.close(entry.value);
+        _ = self.completion_errors.remove(read);
+        _ = self.completion_errors.remove(write);
+        _ = self.connects.remove(write);
+        _ = self.writes.remove(write);
+        _ = self.completed_writes.remove(write);
     }
 
     pub fn wait(self: *Self, events: []Key, timeout_ns: ?u64) !usize {
@@ -186,7 +210,6 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         while (true) {
             const timeout_ms: u32 = if (deadline) |end| blk: {
                 const remaining = end -| try Self.monotonic();
-                if (remaining == 0) break :blk 0;
                 break :blk @intCast(
                     @min((remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms, std.math.maxInt(u32) - 1),
                 );
@@ -217,12 +240,13 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
             const pending: *Pending = @fieldParentPtr("overlapped", overlapped.?);
             self.pending_operations -= 1;
-            const active = self.active.fetchRemove(pending.key);
-            if (active == null) {
+            const active = self.active.get(pending.key);
+            if (active == null or active.? != pending) {
                 if (pending.accepted) |accepted| winsock.close(accepted);
                 self.allocator.destroy(pending);
                 continue;
             }
+            _ = self.active.remove(pending.key);
 
             if (pending.accepted) |accepted| {
                 if (completion_error != null) winsock.close(accepted) else {
@@ -237,9 +261,8 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
             if (pending.key.interest == .write and bytes > 0) {
                 self.completed_writes.putAssumeCapacity(pending.key, bytes);
             }
+            events[0] = pending.key;
             self.allocator.destroy(pending);
-            events[0] = active.?.key;
-
             return 1;
         }
     }
@@ -483,7 +506,13 @@ pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
 
     if (builtin.os.tag == .macos) return self.waitKqueue(events, deadline);
 
-    if (builtin.os.tag == .windows) return self.overlapped.wait(events, deadline);
+    if (builtin.os.tag == .windows) {
+        while (true) {
+            const remaining = if (deadline) |end| end -| try Overlapped.monotonic() else null;
+            const count = try self.overlapped.wait(events, remaining);
+            if (count == 0 or self.watches.contains(events[0])) return count;
+        }
+    }
 
     try self.flush();
 
@@ -518,6 +547,10 @@ pub fn takeWrite(self: *Reactor, handle: std.Io.net.Socket.Handle) ?usize {
 
 pub fn completionError(self: *Reactor, key: Key) ?anyerror {
     return self.overlapped.completionError(key);
+}
+
+pub fn forgetSocket(self: *Reactor, handle: std.Io.net.Socket.Handle) void {
+    if (builtin.os.tag == .windows) self.overlapped.forgetSocket(handle);
 }
 
 pub fn prepareConnect(self: *Reactor, handle: std.Io.net.Socket.Handle, address: []const u8) !void {

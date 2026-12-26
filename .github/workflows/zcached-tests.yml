@@ -74,3 +74,6 @@ jobs:
 
       - name: Run Windows tests
         run: zig build test
+
+      - name: Run Windows evented I/O tests
+        run: zig build test-io

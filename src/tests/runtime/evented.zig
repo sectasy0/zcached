@@ -16,6 +16,55 @@ test "Windows reactor wake and one-shot readiness" {
     try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
 }
 
+test "Windows reactor rearms a socket after completion and cancellation" {
+    if (builtin.os.tag != .windows) return;
+    var reactor = try Evented.Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    const io = std.testing.io;
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    defer reactor.forgetSocket(peer.socket.handle);
+
+    const key: Evented.Reactor.Key = .{ .fd = peer.socket.handle, .interest = .read };
+    var events: [1]Evented.Reactor.Key = undefined;
+    var writer = client.writer(io, &.{});
+    var reader = peer.reader(io, &.{});
+    var byte: [1]u8 = undefined;
+
+    try reactor.arm(key);
+    try writer.interface.writeAll("a");
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try std.testing.expectEqual(key, events[0]);
+    try reactor.disarm(key);
+    try reader.interface.readSliceAll(&byte);
+    try std.testing.expectEqualStrings("a", &byte);
+
+    try reactor.arm(key);
+    try reactor.disarm(key);
+    try reactor.arm(key);
+    try writer.interface.writeAll("b");
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try std.testing.expectEqual(key, events[0]);
+    try reactor.disarm(key);
+    try reader.interface.readSliceAll(&byte);
+    try std.testing.expectEqualStrings("b", &byte);
+
+    try reactor.arm(key);
+    try reactor.disarm(key);
+    try writer.interface.writeAll("c");
+    try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 20 * std.time.ns_per_ms));
+    try reactor.arm(key);
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try reactor.disarm(key);
+    try reader.interface.readSliceAll(&byte);
+    try std.testing.expectEqualStrings("c", &byte);
+}
+
 test "evented futures and groups run on the reactor thread and cancel sleeps" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
