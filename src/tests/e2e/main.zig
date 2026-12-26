@@ -226,11 +226,31 @@ fn cleanStop(term: std.process.Child.Term) bool {
     return @import("builtin").os.tag == .windows or (term == .exited and term.exited == 0);
 }
 
-pub fn main() !u8 {
-    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
+pub fn main(init: std.process.Init) !u8 {
+    if (@import("builtin").os.tag == .windows) {
+        const args = try init.minimal.args.toSlice(init.arena.allocator());
+        if (args.len == 3 and std.mem.eql(u8, args[1], "--check-child-systemroot")) {
+            const system_root = init.environ_map.get("SystemRoot") orelse return error.MissingChildSystemRoot;
+            if (!std.mem.eql(u8, system_root, args[2])) return error.ChildSystemRootMismatch;
+            return 0;
+        }
+    }
+
+    var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = init.minimal.environ });
     defer threaded_io.deinit();
 
     runtime_io.runtime = threaded_io.io();
+
+    if (@import("builtin").os.tag == .windows) {
+        const system_root = init.environ_map.get("SystemRoot") orelse return error.MissingSystemRoot;
+        const executable = try std.process.executablePathAlloc(runtime_io.get(), std.heap.page_allocator);
+        defer std.heap.page_allocator.free(executable);
+        var probe = try std.process.spawn(runtime_io.get(), .{
+            .argv = &.{ executable, "--check-child-systemroot", system_root },
+        });
+        const result = try probe.wait(runtime_io.get());
+        if (result != .exited or result.exited != 0) return error.ChildEnvironmentCheckFailed;
+    }
 
     const cwd = std.Io.Dir.cwd();
     var path_buf: [80]u8 = undefined;

@@ -489,8 +489,7 @@ fn resetShared(shared: *Shared) void {
 }
 
 fn runReliability(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(allocator);
-    defer allocator.free(args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     const options = Options.parse(args) catch |err| {
         std.debug.print(
             \\Usage: reliability SERVER [--mode soak|stress|all]
@@ -503,7 +502,7 @@ fn runReliability(init: std.process.Init) !void {
         return err;
     };
 
-    var threaded = Io.Threaded.init(allocator, .{});
+    var threaded = Io.Threaded.init(allocator, .{ .environ = init.minimal.environ });
     defer threaded.deinit();
     const io = threaded.io();
     runtime_io.runtime = io;

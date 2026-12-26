@@ -80,11 +80,11 @@ fn stopServer(io: Io, process: *std.process.Child) !void {
     const pid = process.id orelse return;
     if (@import("builtin").os.tag == .windows) {
         process.kill(io);
-    } else {
-        try std.posix.kill(pid, .TERM);
+        return;
     }
+    try std.posix.kill(pid, .TERM);
     const result = try process.wait(io);
-    if (@import("builtin").os.tag != .windows and (result != .exited or result.exited != 0))
+    if (result != .exited or result.exited != 0)
         return error.ServerExitedUncleanly;
 }
 
@@ -326,11 +326,10 @@ fn testCReconnect(io: Io, binary: []const u8, paths: TestPaths) !void {
 }
 
 pub fn main(init: std.process.Init) !void {
-    const arguments = try init.minimal.args.toSlice(std.heap.page_allocator);
-    defer std.heap.page_allocator.free(arguments);
+    const arguments = try init.minimal.args.toSlice(init.arena.allocator());
     if (arguments.len != 3) return error.InvalidArguments;
 
-    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = init.minimal.environ });
     defer threaded.deinit();
     runtime_io.runtime = threaded.io();
     const io = runtime_io.get();
