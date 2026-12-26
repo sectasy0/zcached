@@ -90,8 +90,25 @@ pub const Parser = struct {
     /// The returned parser must be deinitialized; allocation and parse errors propagate.
     pub fn parse(allocator: std.mem.Allocator, process_args: std.process.Args) !ParserResult {
         var parser = Parser{ ._allocator = allocator, .args = .{} };
-        parser._process_args = try process_args.toSlice(allocator);
+
+        var iterator = try process_args.iterateAllocator(allocator);
+        defer iterator.deinit();
+
+        var copied_args = std.array_list.Managed([:0]const u8).init(allocator);
+        errdefer {
+            for (copied_args.items) |arg| allocator.free(arg);
+            copied_args.deinit();
+        }
+
+        while (iterator.next()) |arg| {
+            const owned = try allocator.dupeSentinel(u8, arg, 0);
+            errdefer allocator.free(owned);
+            try copied_args.append(owned);
+        }
+
+        parser._process_args = try copied_args.toOwnedSlice();
         errdefer parser.deinit();
+
         parser.args = try parseArgs(parser._process_args);
 
         return .{ .parser = parser, .args = parser.args };
@@ -132,6 +149,9 @@ pub const Parser = struct {
 
     /// Releases the copied process-argument slice using the allocator passed to `parse`.
     pub fn deinit(self: *const Parser) void {
+        for (self._process_args) |arg| {
+            self._allocator.free(arg);
+        }
         self._allocator.free(self._process_args);
     }
 
