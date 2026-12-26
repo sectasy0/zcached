@@ -37,7 +37,10 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         threads: u32,
     ) callconv(.winapi) ?windows.HANDLE;
     extern "kernel32" fn CloseHandle(handle: windows.HANDLE) callconv(.winapi) windows.BOOL;
-    extern "kernel32" fn CancelIoEx(file: windows.HANDLE, overlapped: *winsock.WSAOVERLAPPED) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn CancelIoEx(
+        file: windows.HANDLE,
+        overlapped: *winsock.WSAOVERLAPPED,
+    ) callconv(.winapi) windows.BOOL;
     extern "kernel32" fn PostQueuedCompletionStatus(
         port: windows.HANDLE,
         bytes: u32,

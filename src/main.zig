@@ -82,8 +82,9 @@ fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
     @branchHint(.cold);
 
     std.log.err("# server panic: {s}", .{msg});
-
-    _ = first_trace_addr; // unused, but required by the panic handler signature
+    std.debug.dumpCurrentStackTrace(.{
+        .first_address = first_trace_addr orelse @returnAddress(),
+    });
     log: {
         const io = runtime_io.get();
         const file = fs.cwd().createFile(
