@@ -282,6 +282,7 @@ fn entry() callconv(.naked) noreturn {
             :
             : [run] "i" (&run),
         ),
+        // Windows entry rsp is 8-byte aligned; 184 bytes restores 16-byte alignment for movaps.
         .x86_64 => if (builtin.os.tag == .windows) asm volatile (
             \\ leaq 8(%%rsp), %%rcx
             \\ movq $0, (%%rsp)
@@ -377,7 +378,7 @@ fn switchAssembly() callconv(.naked) void {
             \\ pushq %%r13
             \\ pushq %%r14
             \\ pushq %%r15
-            \\ subq $176, %%rsp
+            \\ subq $184, %%rsp
             \\ movaps %%xmm6, 0(%%rsp)
             \\ movaps %%xmm7, 16(%%rsp)
             \\ movaps %%xmm8, 32(%%rsp)
@@ -389,6 +390,7 @@ fn switchAssembly() callconv(.naked) void {
             \\ movaps %%xmm14, 128(%%rsp)
             \\ movaps %%xmm15, 144(%%rsp)
             \\ stmxcsr 160(%%rsp)
+            \\ fnstcw 164(%%rsp)
             \\ movq (%%rcx), %%rax
             \\ movq 8(%%rcx), %%rdx
             \\ movq %%rsp, (%%rax)
@@ -410,7 +412,8 @@ fn switchAssembly() callconv(.naked) void {
             \\ movaps 128(%%rsp), %%xmm14
             \\ movaps 144(%%rsp), %%xmm15
             \\ ldmxcsr 160(%%rsp)
-            \\ addq $176, %%rsp
+            \\ fldcw 164(%%rsp)
+            \\ addq $184, %%rsp
             \\ popq %%r15
             \\ popq %%r14
             \\ popq %%r13
