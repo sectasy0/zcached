@@ -19,6 +19,11 @@ operational log. `--sout` additionally mirrors logs to standard output/stderr,
 which is useful under a service manager or container. Do not use `--daemon`
 when a supervisor such as systemd or Docker already manages the process.
 
+Configuration is strict: unknown fields, invalid field types, unrepresentable
+numbers, empty required values, and malformed ZON abort startup with a non-zero
+exit status. Service managers can therefore rely on the process result instead
+of silently falling back to defaults.
+
 ## Reliability tests
 
 Long-running tests are kept outside the default test step so routine builds
@@ -245,10 +250,11 @@ worst-case pipeline depth:
 | `.network.max_response_bytes` | Maximum encoded size of one response. Oversized replies return `RESPONSE_TOO_LARGE` without first serializing the stored value. |
 | `.network.request_timeout_ms` | Deadline to finish an incomplete frame. |
 | `.network.idle_timeout_ms` | Deadline for incoming bytes and TLS handshake progress. |
-| `.max_clients` | Connection permits **per worker**, not globally. |
+| `.max_clients` | Global connection permits owned by the main acceptor. |
 | `.workers` | Number of OS worker/reactor threads. |
 
-The practical connection ceiling is `workers * max_clients`. Account for
+The practical connection ceiling is `max_clients`. Queued, handshaking, and
+active sockets all consume one permit. Account for
 per-connection receive/response buffers, TLS state, and native allocator
 overhead; these are not included in `.memory.limit`. Leave container and host
 memory headroom above the configured data limit.

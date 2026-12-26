@@ -6,10 +6,13 @@ const Context = @import("../../server/context.zig");
 const Commands = @import("../../server/processing/commands.zig");
 const ContextFixture = @import("../fixtures.zig").ContextFixture;
 const ZType = @import("../../protocol/types.zig").ZType;
-
-fn appendAOFCommand(ptr: *anyopaque, command: []const ZType) anyerror!void {
+fn appendAOFBytes(ptr: *anyopaque, bytes: []const u8) anyerror!void {
     const aof: *AOF = @ptrCast(@alignCast(ptr));
-    try aof.appendCommand(command);
+    try aof.append(bytes);
+}
+
+fn aofWriter(aof: *AOF) Context.AOFWriter {
+    return .{ .ptr = aof, .append_bytes = appendAOFBytes };
 }
 
 fn uniquePath(allocator: std.mem.Allocator) ![]u8 {
@@ -84,7 +87,7 @@ test "AOF records GSET only when it replaces a missing or expired key" {
     var context = fixture.context();
     var aof = try AOF.init(fixture.allocator, context);
     defer aof.deinit();
-    context.resources.aof = .{ .ptr = &aof, .append_command = appendAOFCommand };
+    context.resources.aof = aofWriter(&aof);
     var handler = Commands.Handler.init(fixture.allocator, context);
     const memory = &fixture.memory.?;
     const key: ZType = .{ .str = "key" };
@@ -116,7 +119,7 @@ test "AOF preserves absolute TTLs through replay and compaction" {
     var context = fixture.context();
     var aof = try AOF.init(fixture.allocator, context);
     defer aof.deinit();
-    context.resources.aof = .{ .ptr = &aof, .append_command = appendAOFCommand };
+    context.resources.aof = aofWriter(&aof);
     var handler = Commands.Handler.init(fixture.allocator, context);
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "live" }, .{ .int = 12 }, .{ .str = "PX" }, .{ .int = 60_000 } });
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "persisted" }, .{ .int = 7 } });
@@ -249,10 +252,7 @@ test "AOF stores successful mutations and replays them from configured path" {
     var aof = try AOF.init(fixture.allocator, context);
     defer aof.deinit();
 
-    context.resources.aof = .{
-        .ptr = &aof,
-        .append_command = appendAOFCommand,
-    };
+    context.resources.aof = aofWriter(&aof);
 
     var handler = Commands.Handler.init(fixture.allocator, context);
     try processCommand(&handler, fixture.allocator, &.{
@@ -450,7 +450,7 @@ test "everysec flush waits for the database queue instead of a dedicated thread"
     try std.testing.expectEqual(@as(usize, 0), bufferedBytes(&aof));
 }
 
-test "AOF replay skips malformed and torn trailing records" {
+test "AOF replay truncates torn tail but rejects malformed complete records" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
     try fixture.create_memory();
@@ -467,15 +467,14 @@ test "AOF replay skips malformed and torn trailing records" {
 
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
-    try aof.replay();
-    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("good")).int);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("bad"));
+    try fixture.memory.?.put("baseline", .{ .int = 9 });
+    try std.testing.expectError(error.InvalidFile, aof.replay());
     try std.testing.expectEqual(@as(u64, complete_records.len), try fileSize(path));
+    try std.testing.expectError(error.NotFound, fixture.memory.?.get("good"));
+    try std.testing.expectEqual(@as(i64, 9), (try fixture.memory.?.get("baseline")).int);
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "after" }, .{ .int = 2 } });
     fixture.memory.?.flush();
-    try aof.replay();
-    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("good")).int);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("after")).int);
+    try std.testing.expectError(error.InvalidFile, aof.replay());
 }
 
 test "AOF recovery removes a wholly incomplete journal" {

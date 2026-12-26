@@ -37,21 +37,45 @@ const ShutdownReason = enum(u8) {
 /// Selects leak-checking debug allocation in safety builds.
 const debug_allocator = builtin.mode == .debug or builtin.mode == .safe;
 
-/// Bridges the persistence callback to the active append-only-file handler.
-fn appendAOFCommand(ptr: *anyopaque, command: []const @import("protocol/types.zig").ZType) anyerror!void {
+fn appendAOFBytes(ptr: *anyopaque, bytes: []const u8) anyerror!void {
     const aof: *AOF = @ptrCast(@alignCast(ptr));
-    try aof.appendCommand(command);
+    try aof.append(bytes);
 }
 
 /// Requests graceful shutdown after a termination signal.
-fn handleSig(sig: std.posix.SIG) callconv(.c) void {
-    shutdown_reason.store(switch (sig) {
-        .INT => @backingInt(ShutdownReason.sigint),
-        .TERM => @backingInt(ShutdownReason.sigterm),
-        else => @backingInt(ShutdownReason.none),
-    }, .seq_cst);
-    running.store(false, .seq_cst);
-}
+const handleSig = if (builtin.os.tag == .windows) struct {
+    const windows = std.os.windows;
+    extern "kernel32" fn SetConsoleCtrlHandler(handler: ?*const fn (windows.DWORD) callconv(.winapi) windows.BOOL, add: windows.BOOL) callconv(.winapi) windows.BOOL;
+
+    fn console(_: windows.DWORD) callconv(.winapi) windows.BOOL {
+        shutdown_reason.store(@backingInt(ShutdownReason.sigint), .seq_cst);
+        running.store(false, .seq_cst);
+        return .TRUE;
+    }
+
+    fn install() !void {
+        if (SetConsoleCtrlHandler(&console, .TRUE) == .FALSE) return error.ConsoleHandlerFailed;
+    }
+}.install else struct {
+    fn signal(sig: std.posix.SIG) callconv(.c) void {
+        shutdown_reason.store(switch (sig) {
+            .INT => @backingInt(ShutdownReason.sigint),
+            .TERM => @backingInt(ShutdownReason.sigterm),
+            else => @backingInt(ShutdownReason.none),
+        }, .seq_cst);
+        running.store(false, .seq_cst);
+    }
+
+    fn install() !void {
+        var act: std.posix.Sigaction = .{
+            .handler = .{ .handler = signal },
+            .mask = std.mem.zeroes(std.posix.sigset_t),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    }
+}.install;
 
 /// Writes a panic message and stack trace to the configured log before exiting.
 fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
@@ -96,8 +120,6 @@ fn panicHandler(msg: []const u8, first_trace_addr: ?usize) noreturn {
 
 /// Builds the process runtime and starts the server using parsed CLI and config.
 pub fn main(init: std.process.Init) !void {
-    if (builtin.os.tag == .windows) @compileError("windows not supported");
-
     var gpa: std.heap.DebugAllocator(.{
         .safety = true,
         // .verbose_log = true,
@@ -144,18 +166,14 @@ pub fn main(init: std.process.Init) !void {
         result.args.sout,
     ) catch |err| {
         std.log.err("# startup failed: logger initialization: {any}", .{err});
-        return;
+        return err;
     };
     defer logger.deinit();
 
-    var act: std.posix.Sigaction = .{
-        .handler = .{ .handler = handleSig },
-        .mask = std.mem.zeroes(std.posix.sigset_t),
-        .flags = 0,
+    handleSig() catch |err| {
+        logger.err("# startup failed: shutdown handler initialization: {s}", .{@errorName(err)});
+        return err;
     };
-
-    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
-    std.posix.sigaction(std.posix.SIG.INT, &act, null);
 
     var config = Config.load(
         allocator,
@@ -163,7 +181,7 @@ pub fn main(init: std.process.Init) !void {
         result.args.@"log-path",
     ) catch |err| {
         logger.err("# startup failed: configuration load: {any}", .{err});
-        return;
+        return err;
     };
     defer config.deinit();
     logger.level = switch (config.log.level) {
@@ -180,7 +198,7 @@ pub fn main(init: std.process.Init) !void {
         null,
     ) catch |err| {
         logger.err("# startup failed: snapshot handler initialization: {any}", .{err});
-        return;
+        return err;
     };
     defer persister.deinit();
 
@@ -190,18 +208,18 @@ pub fn main(init: std.process.Init) !void {
         &persister,
     ) catch |err| {
         logger.err("# startup failed: memory initialization: {any}", .{err});
-        return;
+        return err;
     };
     defer memory.deinit();
 
     agent.kickoff() catch |err| {
         logger.err("# startup failed: background agent initialization: {any}", .{err});
-        return;
+        return err;
     };
     defer agent.stop();
     logger.start(&agent) catch |err| {
         std.log.err("# startup failed: logger flush scheduling: {any}", .{err});
-        return;
+        return err;
     };
 
     const aof_enabled = config.aof.flush_strategy != .no;
@@ -223,7 +241,7 @@ pub fn main(init: std.process.Init) !void {
 
     var auth = Auth.init(allocator, config.auth) catch |err| {
         logger.err("# startup failed: auth configuration: {any}", .{err});
-        return;
+        return err;
     };
     defer auth.deinit();
     var metrics: Metrics = .{};
@@ -242,12 +260,12 @@ pub fn main(init: std.process.Init) !void {
 
     var aof = AOF.init(allocator, context) catch |err| {
         logger.err("# startup failed: AOF initialization: {any}", .{err});
-        return;
+        return err;
     };
     defer aof.deinit();
     context.resources.aof = .{
         .ptr = &aof,
-        .append_command = appendAOFCommand,
+        .append_bytes = appendAOFBytes,
     };
 
     aof.replay() catch |err| {
@@ -257,27 +275,27 @@ pub fn main(init: std.process.Init) !void {
 
     var expiry_task = agent.scheduleCancelable(Memory.purgeExpired, .{&memory}, 1) catch |err| {
         logger.err("# startup failed: key-expiry scheduling: {any}", .{err});
-        return;
+        return err;
     };
     defer expiry_task.deinit();
 
     aof.start() catch |err| {
         logger.err("# startup failed: AOF flush scheduling: {any}", .{err});
-        return;
+        return err;
     };
     persister.start(&agent, &memory) catch |err| {
         logger.err("# startup failed: snapshot scheduling: {any}", .{err});
-        return;
+        return err;
     };
     defer persister.stop();
 
     {
         var server = NetworkServer.init(allocator, evented_io.io(), context) catch |err| {
             logger.err("# startup failed: network server initialization: {any}", .{err});
-            return;
+            return err;
         };
         defer server.deinit();
-        server.run(evented_io.io());
+        try server.run(evented_io.io());
 
         switch (@as(ShutdownReason, @fromBackingInt(@intCast(shutdown_reason.load(.seq_cst))))) {
             .sigterm => logger.info("# shutdown requested by SIGTERM", .{}),
@@ -306,6 +324,10 @@ fn handleArguments(args: cli.Args) bool {
     }
 
     if (args.daemon) {
+        if (builtin.os.tag == .windows) {
+            std.log.err("# --daemon is not supported on Windows; run through a service manager", .{});
+            return false;
+        }
         const pid = args.pid orelse {
             std.log.err("# missing -pid file path", .{});
             return false;

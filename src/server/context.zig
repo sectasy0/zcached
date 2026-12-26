@@ -7,18 +7,14 @@ const Agent = @import("background/agent.zig");
 const Memory = @import("storage/memory.zig");
 const Metrics = @import("metrics.zig");
 const Auth = @import("auth.zig");
-const ZType = @import("../protocol/types.zig").ZType;
-
 /// Type-erased adapter for appending a command to the append-only persistence log.
 pub const AOFWriter = struct {
-    /// Opaque state expected by `append_command`; its owner must outlive this adapter.
+    /// Opaque state expected by `append_bytes`; its owner must outlive this adapter.
     ptr: *anyopaque,
-    /// Callback that serializes one command; implementation errors are propagated.
-    append_command: *const fn (ptr: *anyopaque, command: []const ZType) anyerror!void,
+    append_bytes: *const fn (ptr: *anyopaque, bytes: []const u8) anyerror!void,
 
-    /// Invokes the configured callback without taking ownership of the command slice.
-    pub fn appendCommand(self: AOFWriter, command: []const ZType) anyerror!void {
-        try self.append_command(self.ptr, command);
+    pub fn appendBytes(self: AOFWriter, bytes: []const u8) anyerror!void {
+        try self.append_bytes(self.ptr, bytes);
     }
 };
 

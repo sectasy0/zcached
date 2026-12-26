@@ -2,6 +2,7 @@
 //! Returned values may own allocator-backed data; callers release them with `Handler.free`.
 
 const std = @import("std");
+const Deserializer = @import("../../protocol/deserializer.zig").Deserializer;
 
 // Protocol types
 const types = @import("../../protocol/types.zig");
@@ -78,6 +79,27 @@ const CommandType = enum {
     CLIENT,
 };
 
+fn isMutating(command: CommandType) bool {
+    return switch (command) {
+        .SET,
+        .GSET,
+        .PERSIST,
+        .EXPIRE,
+        .PEXPIREAT,
+        .DELETE,
+        .FLUSH,
+        .MSET,
+        .MSETNX,
+        .INCR,
+        .DECR,
+        .APPEND,
+        .RENAME,
+        .COPY,
+        => true,
+        else => false,
+    };
+}
+
 /// Executes commands against the shared application context.
 pub const Handler = struct {
     /// Allocator used for result copies and temporary collections; `free` must use it too.
@@ -87,6 +109,7 @@ pub const Handler = struct {
     context: Context,
     /// Command currently being processed, borrowed only until `process` returns.
     pending_command: ?[]const ZType = null,
+    prepared_pending: ?[]u8 = null,
     replaying: bool = false,
 
     /// Either a successful protocol value or the error that prevented execution.
@@ -106,7 +129,11 @@ pub const Handler = struct {
     /// The input is borrowed; returned owned results must be released with `free`.
     pub fn process(self: *Handler, command_set: *const std.array_list.Managed(ZType)) Result {
         self.pending_command = command_set.items;
-        defer self.pending_command = null;
+        defer {
+            self.pending_command = null;
+            if (self.prepared_pending) |prepared| self.allocator.free(prepared);
+            self.prepared_pending = null;
+        }
 
         // first element in command_set is command name and should be always str
         if (command_set.items.len == 0 or command_set.items[0] != .str) {
@@ -116,6 +143,10 @@ pub const Handler = struct {
         const command_type = utils.enumTypeFromStr(CommandType, command_set.items[0].str) orelse {
             return .{ .err = error.UnknownCommand };
         };
+        if (isMutating(command_type)) {
+            self.prepared_pending = self.prepareCommand(command_set.items) catch |err|
+                return .{ .err = err };
+        }
 
         try switch (command_type) {
             .GET => {
@@ -257,8 +288,12 @@ pub const Handler = struct {
                 relativeDeadline(duration, 1) catch |err| return .{ .err = err }
             else
                 return .{ .err = error.InvalidCommand };
+            const prepared = self.prepareCommand(&.{
+                .{ .str = "SET" }, key, value, .{ .str = "PXAT" }, .{ .int = deadline },
+            }) catch |err| return .{ .err = err };
+            defer self.allocator.free(prepared);
             memory.putExpiring(key.str, value, deadline) catch |err| return .{ .err = err };
-            self.appendCommand(&.{ .{ .str = "SET" }, key, value, .{ .str = "PXAT" }, .{ .int = deadline } }) catch |err|
+            self.appendPrepared(prepared) catch |err|
                 return .{ .err = err };
         }
         return .{ .ok = .{ .sstr = "OK" } };
@@ -266,11 +301,14 @@ pub const Handler = struct {
 
     fn getOrSet(self: *Handler, key: ZType, fallback: ZType) Result {
         if (key != .str) return .{ .err = error.KeyNotString };
+        const prepared = self.prepareCommand(&.{ .{ .str = "SET" }, key, fallback }) catch |err|
+            return .{ .err = err };
+        defer self.allocator.free(prepared);
         var result = self.context.resources.memory.getOrSet(key.str, fallback, self.allocator) catch |err|
             return .{ .err = err };
         if (result.inserted) {
             // Replay must apply the write even if an expired historical value still exists.
-            self.appendCommand(&.{ .{ .str = "SET" }, key, fallback }) catch |err| {
+            self.appendPrepared(prepared) catch |err| {
                 types.ztype_free(&result.value, self.allocator);
                 return .{ .err = err };
             };
@@ -298,8 +336,11 @@ pub const Handler = struct {
             @max(expiry, 0)
         else
             relativeDeadline(expiry, 1000) catch |err| return .{ .err = err };
+        const prepared = self.prepareCommand(&.{ .{ .str = "PEXPIREAT" }, key, .{ .int = deadline } }) catch |err|
+            return .{ .err = err };
+        defer self.allocator.free(prepared);
         if (!self.context.resources.memory.expireAt(key.str, deadline)) return .{ .ok = .{ .int = 0 } };
-        self.appendCommand(&.{ .{ .str = "PEXPIREAT" }, key, .{ .int = deadline } }) catch |err|
+        self.appendPrepared(prepared) catch |err|
             return .{ .err = err };
         return .{ .ok = .{ .int = 1 } };
     }
@@ -381,21 +422,12 @@ pub const Handler = struct {
     /// Requires at least one pair and an even number of entries.
     fn mset(self: *Handler, entries: []ZType) Result {
         if (entries.len == 0 or entries.len & 1 == 1) return .{ .err = error.InvalidArgs };
-
         for (entries, 0..) |entry, index| {
-            // cause its an array so i have to assume every even element is a value.
             if (index & 1 == 1 or index + 1 == entries.len) continue;
             if (entry != .str) return .{ .err = error.KeyNotString };
-
-            const value = entries[index + 1];
-
-            self.context.resources.memory.put(entry.str, value) catch |err| {
-                return .{ .err = err };
-            };
-
-            const set_command = [_]ZType{ .{ .str = "SET" }, entry, value };
-            self.appendCommand(&set_command) catch |err| return .{ .err = err };
         }
+        self.context.resources.memory.putAll(entries) catch |err| return .{ .err = err };
+        self.appendMutation() catch |err| return .{ .err = err };
         return .{ .ok = .{ .sstr = "OK" } };
     }
 
@@ -478,11 +510,14 @@ pub const Handler = struct {
             _ = utils.enumTypeFromStr(CopyArgs, entries[2].str) orelse return .{ .err = error.BadRequest };
             replace = true;
         }
+        const prepared = self.prepareCommand(&.{ .{ .str = "COPY" }, entries[0], entries[1], .{ .str = "REPLACE" } }) catch |err|
+            return .{ .err = err };
+        defer self.allocator.free(prepared);
         self.context.resources.memory.copy(entries[0].str, entries[1].str, replace) catch |err| {
             return .{ .err = err };
         };
         // Replay may still have the destination's historical, now-expired value.
-        self.appendCommand(&.{ .{ .str = "COPY" }, entries[0], entries[1], .{ .str = "REPLACE" } }) catch |err|
+        self.appendPrepared(prepared) catch |err|
             return .{ .err = err };
         return .{ .ok = .{ .str = "OK" } };
     }
@@ -491,8 +526,9 @@ pub const Handler = struct {
     fn info(self: *Handler) Result {
         const text = std.fmt.allocPrint(
             self.allocator,
-            "# Server\r\nzcached_version:0.0.1\r\nworkers:{d}\r\nmax_clients:{d}\r\ntls_enabled:{s}\r\n\r\n# Connections\r\nconnections_accepted_total:{d}\r\nconnections_active:{d}\r\nconnections_closed_total:{d}\r\nread_timeouts_total:{d}\r\nauth_timeouts_total:{d}\r\nrequest_limit_rejections_total:{d}\r\n\r\n# Auth\r\nauth_generation:{d}\r\nauth_reload_total:{d}\r\nauth_reload_failures_total:{d}\r\n\r\n# Traffic\r\ncommands_total:{d}\r\ncommand_errors_total:{d}\r\nauth_failures_total:{d}\r\nauthorization_denials_total:{d}\r\nmalformed_requests_total:{d}\r\nmemory_limit_rejections_total:{d}\r\nresponse_limit_rejections_total:{d}\r\nrequest_bytes_total:{d}\r\nresponse_bytes_total:{d}\r\nresponse_batches_total:{d}\r\nwrite_errors_total:{d}\r\n\r\n# Persistence\r\naof_enabled:{s}\r\nlast_save_timestamp:{d}\r\nsave_in_progress:{s}\r\n\r\n# Keyspace\r\ndb_keys:{d}\r\nused_memory:{d}\r\nmemory_limit:{d}\r\n",
+            "# Server\r\nzcached_version:{s}\r\nworkers:{d}\r\nmax_clients:{d}\r\ntls_enabled:{s}\r\n\r\n# Connections\r\nconnections_accepted_total:{d}\r\nconnections_active:{d}\r\nconnections_closed_total:{d}\r\nread_timeouts_total:{d}\r\nauth_timeouts_total:{d}\r\nrequest_limit_rejections_total:{d}\r\n\r\n# Auth\r\nauth_generation:{d}\r\nauth_reload_total:{d}\r\nauth_reload_failures_total:{d}\r\n\r\n# Traffic\r\ncommands_total:{d}\r\ncommand_errors_total:{d}\r\nauth_failures_total:{d}\r\nauthorization_denials_total:{d}\r\nmalformed_requests_total:{d}\r\nmemory_limit_rejections_total:{d}\r\nresponse_limit_rejections_total:{d}\r\nrequest_bytes_total:{d}\r\nresponse_bytes_total:{d}\r\nresponse_batches_total:{d}\r\nwrite_errors_total:{d}\r\n\r\n# Persistence\r\naof_enabled:{s}\r\nlast_save_timestamp:{d}\r\nsave_in_progress:{s}\r\n\r\n# Keyspace\r\ndb_keys:{d}\r\nused_memory:{d}\r\nmemory_limit:{d}\r\n",
             .{
+                @import("../../version.zig").string,
                 self.context.config.workers,
                 self.context.config.max_clients,
                 if (self.context.config.tls.enabled) "1" else "0",
@@ -568,14 +604,27 @@ pub const Handler = struct {
 
     /// Appends the currently processed command to AOF, if one is configured.
     fn appendMutation(self: *Handler) !void {
-        const command = self.pending_command orelse return error.InvalidCommand;
-        try self.appendCommand(command);
+        const bytes = self.prepared_pending orelse return error.InvalidCommand;
+        try self.appendPrepared(bytes);
     }
 
     /// Serializes and appends a command to AOF; a disabled or absent AOF is a no-op.
-    fn appendCommand(self: *Handler, command: []const ZType) !void {
+    fn prepareCommand(self: *Handler, command: []const ZType) ![]u8 {
+        if (self.context.resources.aof == null) return self.allocator.alloc(u8, 0);
+        var output = std.array_list.Managed(u8).init(self.allocator);
+        errdefer output.deinit();
+        try Deserializer.writeArray(&output, command);
+        try output.append(@import("../network/consts.zig").EXT_CHAR);
+        return output.toOwnedSlice();
+    }
+
+    fn appendPrepared(self: *Handler, prepared: []const u8) !void {
         const aof = self.context.resources.aof orelse return;
-        try aof.appendCommand(command);
+        if (prepared.len == 0) return;
+        aof.appendBytes(prepared) catch |err| {
+            self.context.running.store(false, .release);
+            return err;
+        };
     }
 
     /// Releases allocator-owned data in a successful result according to its command kind.

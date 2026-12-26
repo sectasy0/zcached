@@ -14,7 +14,7 @@ body:
     attributes:
       label: zcached version
       description: "The output of `./zcached --version`"
-      placeholder: "0.0.1-alpha"
+      placeholder: "1.0.0"
     validations:
       required: true
   - type: textarea

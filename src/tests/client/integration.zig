@@ -78,9 +78,14 @@ fn startServer(io: Io, binary: []const u8, paths: TestPaths) !std.process.Child 
 
 fn stopServer(io: Io, process: *std.process.Child) !void {
     const pid = process.id orelse return;
-    try std.posix.kill(pid, .TERM);
+    if (@import("builtin").os.tag == .windows) {
+        process.kill(io);
+    } else {
+        try std.posix.kill(pid, .TERM);
+    }
     const result = try process.wait(io);
-    if (result != .exited or result.exited != 0) return error.ServerExitedUncleanly;
+    if (@import("builtin").os.tag != .windows and (result != .exited or result.exited != 0))
+        return error.ServerExitedUncleanly;
 }
 
 fn testZigPlain(io: Io) !void {
@@ -194,7 +199,7 @@ fn testCPlain() !void {
 
 fn testCli(io: Io) !void {
     const argv = [_][]const u8{
-        "./zig-out/bin/zcached-cli",
+        if (@import("builtin").os.tag == .windows) "./zig-out/bin/zcached-cli.exe" else "./zig-out/bin/zcached-cli",
         "--host",
         "127.0.0.1",
         "--port",

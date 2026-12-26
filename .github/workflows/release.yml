@@ -24,6 +24,14 @@ jobs:
             runner: macos-13
           - os: macos-arm64
             runner: macos-15
+          - os: windows-x86_64
+            runner: windows-latest
+            target: ""
+            cc_target: ""
+          - os: windows-aarch64
+            runner: windows-latest
+            target: -Dtarget=aarch64-windows-gnu
+            cc_target: -target aarch64-windows-gnu
 
     steps:
       - name: Checkout repository
@@ -41,11 +49,11 @@ jobs:
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
       - name: Build plain release
-        run: zig build -Doptimize=ReleaseFast
+        run: zig build ${{ matrix.target }} -Doptimize=ReleaseFast
 
       - name: Build TLS release
-        if: runner.os == 'Linux'
-        run: zig build -Dtls-enabled=true -Doptimize=ReleaseFast
+        if: runner.os != 'macOS'
+        run: zig build ${{ matrix.target }} -Dtls-enabled=true -Doptimize=ReleaseFast
 
       - name: Build TLS release
         if: runner.os == 'macOS'
@@ -56,6 +64,7 @@ jobs:
           zig build -Dtls-enabled=true -Doptimize=ReleaseFast
 
       - name: Create release archives
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -64,7 +73,7 @@ jobs:
           cp zig-out/bin/zcached "$staging/"
           cp zig-out/bin/zcached_tls "$staging/"
           cp zig-out/include/zcached.h "$staging/include/"
-          cp zig-out/lib/libzcached-0.1.0.a "$staging/lib/"
+          cp zig-out/lib/libzcached-1.0.0.a "$staging/lib/"
           cp -a zig-out/lib/libzcached*.so* "$staging/lib/" 2>/dev/null || true
           cp -a zig-out/lib/libzcached*.dylib "$staging/lib/" 2>/dev/null || true
           cp examples/capi.c "$staging/examples/"
@@ -78,18 +87,39 @@ jobs:
             openssl_library_flags=(-L"$OPENSSL_DIR/lib")
           fi
           cc -std=c11 -I"$staging/include" "${openssl_library_flags[@]}" \
-            "$staging/examples/capi.c" "$staging/lib/libzcached-0.1.0.a" \
+            "$staging/examples/capi.c" "$staging/lib/libzcached-1.0.0.a" \
             -lssl -lcrypto -o "$staging/capi-smoke"
           rm "$staging/capi-smoke"
 
           archive="zcached-${{ github.ref_name }}-${{ matrix.os }}.tar.gz"
           tar -C "$staging" -czf "$archive" .
 
+      - name: Create Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $staging = Join-Path $env:RUNNER_TEMP "zcached-${{ github.ref_name }}-${{ matrix.os }}"
+          New-Item -ItemType Directory -Force $staging, "$staging\include", "$staging\lib", "$staging\examples", "$staging\docs" | Out-Null
+          Copy-Item zig-out\bin\zcached.exe, zig-out\bin\zcached_tls.exe, zig-out\bin\zcached-cli.exe $staging
+          Copy-Item zig-out\bin\zcached.dll $staging
+          Copy-Item zig-out\include\zcached.h "$staging\include"
+          Copy-Item zig-out\lib\libzcached-1.0.0.lib "$staging\lib"
+          Copy-Item zig-out\lib\zcached.lib "$staging\lib"
+          Copy-Item examples\capi.c "$staging\examples"
+          Copy-Item docs "$staging\docs" -Recurse
+          Copy-Item README.md, LICENSE, zcached.conf.zon, CHANGELOG.md $staging
+          zig cc ${{ matrix.cc_target }} -std=c11 -I"$staging\include" "$staging\examples\capi.c" `
+            "$staging\lib\libzcached-1.0.0.lib" -lws2_32 -lmswsock -o "$staging\capi-smoke.exe"
+          Remove-Item "$staging\capi-smoke.exe"
+          $archive = "zcached-${{ github.ref_name }}-${{ matrix.os }}.zip"
+          Compress-Archive -Path "$staging\*" -DestinationPath $archive -Force
+
       - name: Upload release archive
         uses: actions/upload-artifact@v4
         with:
           name: zcached-${{ matrix.os }}
-          path: zcached-${{ github.ref_name }}-${{ matrix.os }}.tar.gz
+          path: zcached-${{ github.ref_name }}-${{ matrix.os }}.*
           if-no-files-found: error
 
   release:
@@ -109,7 +139,9 @@ jobs:
         working-directory: dist
         run: |
           set -euo pipefail
-          sha256sum -- *.tar.gz > SHA256SUMS
+          find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 |
+            sort -z |
+            xargs -0 sha256sum > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish release

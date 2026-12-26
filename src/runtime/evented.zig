@@ -5,6 +5,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 pub const Reactor = @import("reactor.zig");
+const winsock = if (builtin.os.tag == .windows) @import("winsock.zig") else undefined;
+const Posix = if (builtin.os.tag != .windows) @import("evented/posix.zig") else undefined;
+const Windows = if (builtin.os.tag == .windows) @import("evented/windows.zig") else undefined;
+const Operation = @import("evented/operation.zig");
+const Scheduler = @import("evented/scheduler.zig");
 const Io = std.Io;
 const posix = std.posix;
 const Evented = @This();
@@ -21,14 +26,8 @@ owner: std.Thread.Id,
 mutex: Lock,
 /// Wakes foreign threads waiting for fiber/group completion.
 condition: Condition,
-/// All live asynchronous fibers, linked for scheduler scans.
-fibers: ?*Fiber = null,
-/// FIFO head of fibers ready to run.
-ready_head: ?*Fiber = null,
-/// FIFO tail of fibers ready to run.
-ready_tail: ?*Fiber = null,
-/// Fiber currently executing on the owner thread.
-current: *Fiber,
+/// Ready queue, socket waiters, deadlines, and current fiber.
+scheduler: Scheduler.State(Fiber, Reactor.Key),
 /// Embedded fiber representing execution outside a scheduled task.
 main_fiber: Fiber,
 /// Saved context to resume the scheduler after a fiber yields.
@@ -37,39 +36,17 @@ scheduler_context: Io.fiber.Context,
 scheduler_stack: []align(16) u8,
 /// Completed fiber awaiting scheduler bookkeeping and possible reclamation.
 finished: ?*Fiber = null,
-/// Nonblocking pipe used to wake a scheduler waiting in the native reactor.
-wake_pipe: [2]posix.fd_t,
 /// Requests scheduler shutdown during backend deinitialization.
 stopping: bool = false,
 /// Link to the next registered backend for cross-thread futex wakeups.
 next_backend: ?*Evented = null,
 
 /// Fixed stack capacity for each scheduled fiber.
-const stack_size = 4 * 1024 * 1024;
 /// Head of live backends that can receive futex wakeups.
 var backends: ?*Evented = null;
 /// Serializes modifications and scans of the backend registry.
 var backends_mutex: Io.Mutex = .init;
 
-/// Allocates an aligned fiber stack with an inaccessible guard page.
-fn allocateStack() ![]align(16) u8 {
-    const guard = std.heap.pageSize();
-    const memory = std.heap.page_allocator.rawAlloc(stack_size + guard, .@"16", @returnAddress()) orelse return error.OutOfMemory;
-    errdefer std.heap.page_allocator.rawFree(memory[0 .. stack_size + guard], .@"16", @returnAddress());
-    const result = posix.system.mprotect(@ptrCast(@alignCast(memory)), guard, .{});
-    if (posix.errno(result) != .SUCCESS) {
-        std.log.err("fiber stack guard setup failed: {s}", .{@tagName(posix.errno(result))});
-        return error.StackGuardFailed;
-    }
-    return @alignCast(memory[guard .. guard + stack_size]);
-}
-
-/// Releases a stack previously returned by `allocateStack`.
-fn freeStack(stack: []align(16) u8) void {
-    const guard = std.heap.pageSize();
-    const memory = stack.ptr - guard;
-    std.heap.page_allocator.rawFree(memory[0 .. stack.len + guard], .@"16", @returnAddress());
-}
 /// Mutex whose blocking operations use this backend's synchronous I/O services.
 const Lock = struct {
     /// Backend supplying an uncancelable I/O context for the lock operations.
@@ -78,12 +55,12 @@ const Lock = struct {
     inner: Io.Mutex = .init,
 
     /// Acquires the mutex without allowing task cancellation to interrupt it.
-    fn lock(self: *Lock) void {
+    pub fn lock(self: *Lock) void {
         self.inner.lockUncancelable(self.backend.blocking.io());
     }
 
     /// Releases the mutex using the same backend context as acquisition.
-    fn unlock(self: *Lock) void {
+    pub fn unlock(self: *Lock) void {
         self.inner.unlock(self.backend.blocking.io());
     }
 };
@@ -100,7 +77,7 @@ const Condition = struct {
     }
 
     /// Wakes all threads waiting on this condition.
-    fn broadcast(self: *Condition) void {
+    pub fn broadcast(self: *Condition) void {
         self.inner.broadcast(self.backend.blocking.io());
     }
 };
@@ -142,6 +119,16 @@ const Fiber = struct {
     next: ?*Fiber = null,
     /// Next fiber in the scheduler's ready queue.
     ready_next: ?*Fiber = null,
+    /// Next fiber waiting on the same socket readiness key.
+    socket_wait_next: ?*Fiber = null,
+    /// Next fiber awaiting the same future.
+    future_wait_next: ?*Fiber = null,
+    /// Next fiber awaiting the same group.
+    group_wait_next: ?*Fiber = null,
+    /// Next fiber that belongs to the same group.
+    group_member_next: ?*Fiber = null,
+    /// Current position in the scheduler deadline heap.
+    deadline_index: ?usize = null,
     /// Prevents duplicate insertion into the ready queue.
     queued: bool = false,
     /// Set by scheduler after the callback returns.
@@ -166,14 +153,14 @@ pub fn init(self: *Evented, allocator: std.mem.Allocator) !void {
     if (!Io.fiber.supported) @compileError("evented I/O requires a supported fiber architecture");
     var reactor = try Reactor.init(allocator);
     errdefer reactor.deinit();
-    const pipe = try Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
-    errdefer {
-        Io.Threaded.closeFd(pipe[0]);
-        Io.Threaded.closeFd(pipe[1]);
-    }
-    const stack = try allocateStack();
-    errdefer freeStack(stack);
-    try reactor.arm(.{ .fd = pipe[0], .interest = .read });
+    const wake_pipe = if (builtin.os.tag == .windows) {} else try Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    errdefer if (builtin.os.tag != .windows) {
+        Io.Threaded.closeFd(wake_pipe[0]);
+        Io.Threaded.closeFd(wake_pipe[1]);
+    };
+    const stack = try Scheduler.allocateStack();
+    errdefer Scheduler.freeStack(stack);
+    if (builtin.os.tag != .windows) try reactor.arm(.{ .fd = wake_pipe[0], .interest = .read });
     self.* = .{
         .blocking = Io.Threaded.init(allocator, .{ .concurrent_limit = .nothing }),
         .reactor = reactor,
@@ -181,12 +168,12 @@ pub fn init(self: *Evented, allocator: std.mem.Allocator) !void {
         .owner = std.Thread.getCurrentId(),
         .mutex = .{ .backend = self },
         .condition = .{ .backend = self },
-        .current = &self.main_fiber,
+        .scheduler = undefined,
         .main_fiber = .{},
         .scheduler_context = undefined,
         .scheduler_stack = stack,
-        .wake_pipe = pipe,
     };
+    self.scheduler.init(&self.main_fiber, wake_pipe);
     const closure: *Closure = @ptrCast(@alignCast(stack[stack.len - @sizeOf(Closure) ..].ptr));
     closure.* = .{ .backend = self, .fiber = null };
     self.scheduler_context = contextFor(closure);
@@ -199,7 +186,7 @@ pub fn init(self: *Evented, allocator: std.mem.Allocator) !void {
 /// Stops scheduling, releases native resources, and invalidates this backend.
 /// The caller must ensure no asynchronous fibers remain.
 pub fn deinit(self: *Evented) void {
-    std.debug.assert(self.fibers == null);
+    std.debug.assert(self.scheduler.fibers == null);
     backends_mutex.lockUncancelable(self.blocking.io());
     var link = &backends;
     while (link.*) |backend| {
@@ -213,9 +200,12 @@ pub fn deinit(self: *Evented) void {
     self.stopping = true;
     self.switchToScheduler();
     self.reactor.deinit();
-    Io.Threaded.closeFd(self.wake_pipe[0]);
-    Io.Threaded.closeFd(self.wake_pipe[1]);
-    freeStack(self.scheduler_stack);
+    self.scheduler.deinit(self.allocator);
+    if (builtin.os.tag != .windows) {
+        Io.Threaded.closeFd(self.scheduler.wake_pipe[0]);
+        Io.Threaded.closeFd(self.scheduler.wake_pipe[1]);
+    }
+    Scheduler.freeStack(self.scheduler_stack);
     self.blocking.deinit();
     self.* = undefined;
 }
@@ -246,13 +236,14 @@ const vtable: Io.VTable = blk: {
     result.sleep = sleep;
     result.netListenIp = netListenIp;
     result.netAccept = netAccept;
+    result.netClose = netClose;
     result.netConnectIp = netConnectIp;
-    result.netBindIp = unsupportedBind;
-    result.netListenUnix = unsupportedListenUnix;
-    result.netConnectUnix = unsupportedConnectUnix;
-    result.netSocketCreatePair = unsupportedPair;
-    result.netWriteFile = unsupportedWriteFile;
-    result.netLookup = unsupportedLookup;
+    result.netBindIp = Operation.bindIp;
+    result.netListenUnix = Operation.listenUnix;
+    result.netConnectUnix = Operation.connectUnix;
+    result.netSocketCreatePair = Operation.pair;
+    result.netWriteFile = Operation.writeFile;
+    result.netLookup = Operation.lookup;
     result.operate = operate;
     result.batchAwaitAsync = batchAwaitAsync;
     result.batchAwaitConcurrent = batchAwaitConcurrent;
@@ -267,8 +258,8 @@ fn from(userdata: ?*anyopaque) *Evented {
 }
 
 /// Returns the currently executing fiber only on the backend's owner thread.
-fn active(self: *Evented) ?*Fiber {
-    return if (std.Thread.getCurrentId() == self.owner) self.current else null;
+pub fn active(self: *Evented) ?*Fiber {
+    return if (std.Thread.getCurrentId() == self.owner) self.scheduler.current else null;
 }
 
 /// Constructs the initial ABI-specific context pointing at a launch closure.
@@ -291,7 +282,13 @@ fn entry() callconv(.naked) noreturn {
             :
             : [run] "i" (&run),
         ),
-        .x86_64 => asm volatile (
+        .x86_64 => if (builtin.os.tag == .windows) asm volatile (
+            \\ leaq 8(%%rsp), %%rcx
+            \\ movq $0, (%%rsp)
+            \\ jmp %[run:P]
+            :
+            : [run] "X" (&run),
+        ) else asm volatile (
             \\ leaq 8(%%rsp), %%rdi
             \\ movq $0, (%%rsp)
             \\ jmp %[run:P]
@@ -311,12 +308,12 @@ fn run(closure: *Closure) callconv(.c) noreturn {
         self.switchToScheduler();
         unreachable;
     }
-    self.scheduler();
+    Scheduler.run(self);
 }
 
 /// Saves the current fiber and transfers execution to the scheduler context.
-fn switchToScheduler(self: *Evented) void {
-    const message: Io.fiber.Switch = .{ .old = &self.current.context, .new = &self.scheduler_context };
+pub fn switchToScheduler(self: *Evented) void {
+    const message: Io.fiber.Switch = .{ .old = &self.scheduler.current.context, .new = &self.scheduler_context };
     switchContext(&message);
 }
 
@@ -371,7 +368,59 @@ fn switchAssembly() callconv(.naked) void {
             \\ add sp, sp, #176
             \\ ret
         ),
-        .x86_64 => asm volatile (
+        .x86_64 => if (builtin.os.tag == .windows) asm volatile (
+            \\ pushq %%rbx
+            \\ pushq %%rbp
+            \\ pushq %%rsi
+            \\ pushq %%rdi
+            \\ pushq %%r12
+            \\ pushq %%r13
+            \\ pushq %%r14
+            \\ pushq %%r15
+            \\ subq $176, %%rsp
+            \\ movaps %%xmm6, 0(%%rsp)
+            \\ movaps %%xmm7, 16(%%rsp)
+            \\ movaps %%xmm8, 32(%%rsp)
+            \\ movaps %%xmm9, 48(%%rsp)
+            \\ movaps %%xmm10, 64(%%rsp)
+            \\ movaps %%xmm11, 80(%%rsp)
+            \\ movaps %%xmm12, 96(%%rsp)
+            \\ movaps %%xmm13, 112(%%rsp)
+            \\ movaps %%xmm14, 128(%%rsp)
+            \\ movaps %%xmm15, 144(%%rsp)
+            \\ stmxcsr 160(%%rsp)
+            \\ movq (%%rcx), %%rax
+            \\ movq 8(%%rcx), %%rdx
+            \\ movq %%rsp, (%%rax)
+            \\ movq %%rbp, 8(%%rax)
+            \\ leaq 0f(%%rip), %%r8
+            \\ movq %%r8, 16(%%rax)
+            \\ movq (%%rdx), %%rsp
+            \\ movq 8(%%rdx), %%rbp
+            \\ jmpq *16(%%rdx)
+            \\0:
+            \\ movaps 0(%%rsp), %%xmm6
+            \\ movaps 16(%%rsp), %%xmm7
+            \\ movaps 32(%%rsp), %%xmm8
+            \\ movaps 48(%%rsp), %%xmm9
+            \\ movaps 64(%%rsp), %%xmm10
+            \\ movaps 80(%%rsp), %%xmm11
+            \\ movaps 96(%%rsp), %%xmm12
+            \\ movaps 112(%%rsp), %%xmm13
+            \\ movaps 128(%%rsp), %%xmm14
+            \\ movaps 144(%%rsp), %%xmm15
+            \\ ldmxcsr 160(%%rsp)
+            \\ addq $176, %%rsp
+            \\ popq %%r15
+            \\ popq %%r14
+            \\ popq %%r13
+            \\ popq %%r12
+            \\ popq %%rdi
+            \\ popq %%rsi
+            \\ popq %%rbp
+            \\ popq %%rbx
+            \\ retq
+        ) else asm volatile (
             \\ pushq %%rbx
             \\ pushq %%rbp
             \\ pushq %%r12
@@ -408,17 +457,19 @@ fn switchAssembly() callconv(.naked) void {
 
 /// Places the current fiber on the ready queue before yielding to the scheduler.
 fn yieldReady(self: *Evented) void {
-    self.mutex.lock();
-    self.enqueue(self.current);
-    self.mutex.unlock();
-    self.switchToScheduler();
+    Scheduler.yieldReady(self);
 }
 
 /// Notifies a scheduler blocked in the reactor through the nonblocking wake pipe.
 fn notify(self: *Evented) void {
+    if (builtin.os.tag == .windows) {
+        self.reactor.notify();
+        return;
+    }
+
     const byte = [_]u8{1};
     while (true) {
-        const result = posix.system.write(self.wake_pipe[1], &byte, byte.len);
+        const result = posix.system.write(self.scheduler.wake_pipe[1], &byte, byte.len);
         switch (posix.errno(result)) {
             .SUCCESS, .AGAIN => return,
             .INTR => continue,
@@ -431,113 +482,32 @@ fn notify(self: *Evented) void {
 }
 
 /// Appends a live fiber once to the ready queue and clears its parked state.
-fn enqueue(self: *Evented, fiber: *Fiber) void {
-    if (fiber.queued or fiber.done) return;
-    fiber.parked = false;
-    fiber.queued = true;
-    fiber.ready_next = null;
-    if (self.ready_tail) |tail| tail.ready_next = fiber else self.ready_head = fiber;
-    self.ready_tail = fiber;
+pub fn enqueue(self: *Evented, fiber: *Fiber) void {
+    Scheduler.enqueue(self, fiber);
 }
 
 /// Runs the owner-thread scheduler until shutdown, dispatching ready fibers and
 /// polling descriptor events or deadlines between runs.
-fn scheduler(self: *Evented) noreturn {
-    var ready_runs: usize = 0;
-    while (true) {
-        self.mutex.lock();
-        if (self.finished) |fiber| {
-            self.finished = null;
-            fiber.done = true;
-            if (fiber.group) |group| {
-                group.state -= 2;
-                if (group.state < 2) {
-                    group.state = 0;
-                    group.token.store(null, .release);
-                }
-            }
-            var candidate = self.fibers;
-            while (candidate) |waiting| : (candidate = waiting.next) {
-                if (!waiting.parked) continue;
-                const completed = switch (waiting.wait) {
-                    .future => |target| target == fiber,
-                    .group => |group| group.token.load(.acquire) == null,
-                    else => false,
-                };
-                if (completed) self.enqueue(waiting);
-            }
-            if (self.main_fiber.parked) {
-                const completed = switch (self.main_fiber.wait) {
-                    .future => |target| target == fiber,
-                    .group => |group| group.token.load(.acquire) == null,
-                    else => false,
-                };
-                if (completed) self.enqueue(&self.main_fiber);
-            }
-            self.condition.broadcast();
-            if (fiber.group != null) {
-                self.unlink(fiber);
-                self.destroy(fiber);
-            }
-        }
-        if (self.stopping) {
-            self.mutex.unlock();
-            const message: Io.fiber.Switch = .{ .old = &self.scheduler_context, .new = &self.main_fiber.context };
-            switchContext(&message);
-            unreachable;
-        }
-        var timeout: ?u64 = null;
-        var candidate: ?*Fiber = &self.main_fiber;
-        while (candidate) |fiber| : (candidate = if (fiber == &self.main_fiber) self.fibers else fiber.next) {
-            if (!fiber.parked) continue;
-            if (fiber.deadline) |deadline| {
-                const remaining = deadline.durationFromNow(self.blocking.io()).raw.nanoseconds;
-                if (remaining <= 0) {
-                    self.enqueue(fiber);
-                } else {
-                    const ns: u64 = @intCast(@min(remaining, std.math.maxInt(u64)));
-                    timeout = @min(timeout orelse ns, ns);
-                }
-            }
-        }
-        if (self.ready_head != null) timeout = 0;
-        const poll = self.ready_head == null or ready_runs >= 32;
-        self.mutex.unlock();
+pub fn returnToMain(self: *Evented) noreturn {
+    const message: Io.fiber.Switch = .{ .old = &self.scheduler_context, .new = &self.main_fiber.context };
+    switchContext(&message);
+    unreachable;
+}
 
-        var events: [64]Reactor.Key = undefined;
-        const count = if (poll) self.reactor.wait(&events, timeout) catch |err| {
-            std.log.err("reactor wait failed: {s}", .{@errorName(err)});
-            @panic("reactor wait failed");
-        } else 0;
-        if (poll) ready_runs = 0;
-        self.mutex.lock();
-        for (events[0..count]) |key| {
-            if (key.fd == self.wake_pipe[0]) {
-                var bytes: [256]u8 = undefined;
-                while (posix.system.read(key.fd, &bytes, bytes.len) > 0) {}
-                self.reactor.arm(key) catch |err| {
-                    std.log.err("reactor wake registration failed: {s}", .{@errorName(err)});
-                    @panic("reactor wake registration failed");
-                };
-                continue;
-            }
-            candidate = &self.main_fiber;
-            while (candidate) |fiber| : (candidate = if (fiber == &self.main_fiber) self.fibers else fiber.next) {
-                if (fiber.parked and fiber.wait == .socket and std.meta.eql(fiber.wait.socket, key)) self.enqueue(fiber);
-            }
-        }
-        if (self.ready_head) |fiber| {
-            self.ready_head = fiber.ready_next;
-            if (self.ready_head == null) self.ready_tail = null;
-            fiber.ready_next = null;
-            fiber.queued = false;
-            self.current = fiber;
-            ready_runs += 1;
-            self.mutex.unlock();
-            const message: Io.fiber.Switch = .{ .old = &self.scheduler_context, .new = &fiber.context };
-            switchContext(&message);
-        } else self.mutex.unlock();
-    }
+pub fn switchToFiber(self: *Evented, fiber: *Fiber) void {
+    const message: Io.fiber.Switch = .{ .old = &self.scheduler_context, .new = &fiber.context };
+    switchContext(&message);
+}
+
+pub fn consumeWake(self: *Evented, key: Reactor.Key) bool {
+    if (builtin.os.tag == .windows or key.fd != self.scheduler.wake_pipe[0]) return false;
+    var bytes: [256]u8 = undefined;
+    while (posix.system.read(key.fd, &bytes, bytes.len) > 0) {}
+    self.reactor.arm(key) catch |err| {
+        std.log.err("reactor wake registration failed: {s}", .{@errorName(err)});
+        @panic("reactor wake registration failed");
+    };
+    return true;
 }
 
 /// Allocates a fiber stack and aligned argument/result storage.
@@ -546,8 +516,8 @@ fn create(self: *Evented, result_len: usize, alignment: std.mem.Alignment, argum
     if (alignment.compare(.gt, .@"64") or arguments_alignment.compare(.gt, .@"64")) return error.ConcurrencyUnavailable;
     const fiber = try self.allocator.create(Fiber);
     errdefer self.allocator.destroy(fiber);
-    const stack = try allocateStack();
-    errdefer freeStack(stack);
+    const stack = try Scheduler.allocateStack();
+    errdefer Scheduler.freeStack(stack);
     const args = try self.allocator.alignedAlloc(u8, .@"64", @max(arguments.len, 1));
     errdefer self.allocator.free(args);
     const result = try self.allocator.alignedAlloc(u8, .@"64", @max(result_len, 1));
@@ -560,18 +530,13 @@ fn create(self: *Evented, result_len: usize, alignment: std.mem.Alignment, argum
 }
 
 /// Releases all owned buffers and the stack of a completed fiber.
-fn destroy(self: *Evented, fiber: *Fiber) void {
-    freeStack(fiber.stack.?);
-    self.allocator.free(fiber.arguments.?);
-    self.allocator.free(fiber.result.?);
-    self.allocator.destroy(fiber);
+pub fn destroy(self: *Evented, fiber: *Fiber) void {
+    self.scheduler.destroy(self.allocator, fiber);
 }
 
 /// Removes a fiber from the live list; the caller must hold the backend mutex.
-fn unlink(self: *Evented, fiber: *Fiber) void {
-    var link = &self.fibers;
-    while (link.* != fiber) link = &link.*.?.next;
-    link.* = fiber.next;
+pub fn unlink(self: *Evented, fiber: *Fiber) void {
+    self.scheduler.unlink(fiber);
 }
 
 /// Creates and schedules a future-backed fiber, returning its opaque future handle.
@@ -581,8 +546,8 @@ fn concurrent(userdata: ?*anyopaque, result_len: usize, alignment: std.mem.Align
     const fiber = self.create(result_len, alignment, arguments, arguments_alignment) catch return error.ConcurrencyUnavailable;
     fiber.start = start;
     self.mutex.lock();
-    fiber.next = self.fibers;
-    self.fibers = fiber;
+    fiber.next = self.scheduler.fibers;
+    self.scheduler.fibers = fiber;
     self.enqueue(fiber);
     self.mutex.unlock();
     self.notify();
@@ -614,9 +579,11 @@ fn awaitFuture(userdata: ?*anyopaque, future: *Io.AnyFuture, result: []u8, _: st
             caller.wait = .{ .future = fiber };
             caller.cancelable = false;
             caller.parked = true;
+            self.scheduler.addFutureWaiter(self.allocator, caller, fiber);
             self.mutex.unlock();
             self.switchToScheduler();
             self.mutex.lock();
+            self.scheduler.removeFutureWaiter(caller, fiber);
             caller.wait = .none;
         } else self.condition.wait(&self.mutex);
     }
@@ -643,11 +610,16 @@ fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, arguments: []const u
     fiber.group_start = start;
     fiber.group = group;
     self.mutex.lock();
+    self.scheduler.addGroupMember(self.allocator, fiber, group) catch {
+        self.mutex.unlock();
+        self.destroy(fiber);
+        return error.ConcurrencyUnavailable;
+    };
     group.state += 2;
     group.token.store(group, .release);
     fiber.cancel_requested = group.state & 1 != 0;
-    fiber.next = self.fibers;
-    self.fibers = fiber;
+    fiber.next = self.scheduler.fibers;
+    self.scheduler.fibers = fiber;
     self.enqueue(fiber);
     self.mutex.unlock();
     self.notify();
@@ -665,9 +637,10 @@ fn waitGroup(self: *Evented, group: *Io.Group, cancel_requested: bool) bool {
     while (group.token.load(.acquire) != null) {
         if (canceled) {
             group.state |= 1;
-            var fiber = self.fibers;
-            while (fiber) |member| : (fiber = member.next) {
-                if (member.group == group) self.requestCancel(member);
+            var fiber = self.scheduler.groupMembers(group);
+            while (fiber) |member| {
+                fiber = member.group_member_next;
+                self.requestCancel(member);
             }
         }
         if (self.active()) |caller| {
@@ -679,10 +652,12 @@ fn waitGroup(self: *Evented, group: *Io.Group, cancel_requested: bool) bool {
             caller.wait = .{ .group = group };
             caller.cancelable = !cancel_requested;
             caller.parked = true;
+            self.scheduler.addGroupWaiter(self.allocator, caller, group);
             self.mutex.unlock();
             self.notify();
             self.switchToScheduler();
             self.mutex.lock();
+            self.scheduler.removeGroupWaiter(caller, group);
             caller.wait = .none;
         } else {
             self.notify();
@@ -847,46 +822,7 @@ fn swapCancelProtection(userdata: ?*anyopaque, protection: Io.CancelProtection) 
 /// Socket watches are shared among matching fibers and disarmed only when the
 /// final waiter leaves; cancellation is checked before and after the wait.
 fn park(self: *Evented, wait: Wait, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {
-    const fiber = self.active().?;
-    if (cancelable) try checkCancel(&self.blocking);
-    self.mutex.lock();
-    if (wait == .futex and @atomicLoad(u32, wait.futex.ptr, .acquire) != wait.futex.expected) {
-        self.mutex.unlock();
-        return;
-    }
-    if (cancelable and fiber.cancel_requested and fiber.protection == .unblocked) {
-        fiber.cancel_requested = false;
-        self.mutex.unlock();
-        return error.Canceled;
-    }
-    if (wait == .socket) self.reactor.arm(wait.socket) catch |err| {
-        self.mutex.unlock();
-        std.log.err("socket readiness registration failed: {s}", .{@errorName(err)});
-        @panic("socket readiness registration failed");
-    };
-    fiber.wait = wait;
-    fiber.deadline = timeout.toTimestamp(self.blocking.io());
-    fiber.cancelable = cancelable;
-    fiber.parked = true;
-    self.mutex.unlock();
-    self.switchToScheduler();
-    self.mutex.lock();
-    fiber.wait = .none;
-    fiber.deadline = null;
-    if (wait == .socket) {
-        var other = self.fibers;
-        var watched = false;
-        while (other) |candidate| : (other = candidate.next) {
-            if (candidate.parked and candidate.wait == .socket and std.meta.eql(candidate.wait.socket, wait.socket)) watched = true;
-        }
-        if (self.main_fiber.parked and self.main_fiber.wait == .socket and std.meta.eql(self.main_fiber.wait.socket, wait.socket)) watched = true;
-        if (!watched) self.reactor.disarm(wait.socket) catch |err| {
-            std.log.err("socket readiness cancellation failed: {s}", .{@errorName(err)});
-            @panic("socket readiness cancellation failed");
-        };
-    }
-    self.mutex.unlock();
-    if (cancelable) try checkCancel(&self.blocking);
+    return Scheduler.park(self, wait, timeout, cancelable);
 }
 
 /// Waits until a futex word changes, times out, or the fiber is canceled.
@@ -917,7 +853,7 @@ fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
         const before = remaining;
         peer.mutex.lock();
         var candidate: ?*Fiber = &peer.main_fiber;
-        while (candidate) |fiber| : (candidate = if (fiber == &peer.main_fiber) peer.fibers else fiber.next) {
+        while (candidate) |fiber| : (candidate = if (fiber == &peer.main_fiber) peer.scheduler.fibers else fiber.next) {
             if (remaining == 0) break;
             if (fiber.parked and fiber.wait == .futex and fiber.wait.futex.ptr == ptr) {
                 peer.enqueue(fiber);
@@ -938,25 +874,6 @@ fn sleep(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
     try self.park(.timer, timeout, true);
 }
 
-/// Enables nonblocking mode on an existing descriptor.
-fn nonblocking(fd: posix.fd_t) !void {
-    const flags = try fcntl(fd, posix.F.GETFL, 0);
-    const mask: u32 = @bitCast(@as(posix.O, .{ .NONBLOCK = true }));
-    _ = try fcntl(fd, posix.F.SETFL, flags | mask);
-}
-
-/// Calls `fcntl`, retrying interruptions and translating other syscall failures.
-fn fcntl(fd: posix.fd_t, command: i32, argument: usize) !usize {
-    while (true) {
-        const result = posix.system.fcntl(fd, command, argument);
-        switch (posix.errno(result)) {
-            .SUCCESS => return @intCast(result),
-            .INTR => continue,
-            else => |err| return posix.unexpectedErrno(err),
-        }
-    }
-}
-
 /// Establishes a stream TCP connection, suspending the owner-thread fiber while
 /// connect is pending and honoring the optional timeout/cancellation.
 fn netConnectIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
@@ -968,64 +885,16 @@ fn netConnectIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options
     self.yieldReady();
     try checkCancel(userdata);
     if (options.mode != .stream) return error.SocketModeUnsupported;
-    var storage: Io.Threaded.PosixAddress = undefined;
-    const length = Io.Threaded.addressToPosix(address, &storage);
-    const mode_protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
-    const created = posix.system.socket(storage.any.family, @intCast(mode_protocol[0]), @intCast(mode_protocol[1]));
-    switch (posix.errno(created)) {
-        .SUCCESS => {},
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NFILE => return error.SystemFdQuotaExceeded,
-        .NOMEM, .NOBUFS => return error.SystemResources,
-        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
-        .PROTONOSUPPORT => return error.ProtocolUnsupportedBySystem,
-        .ACCES => return error.AccessDenied,
-        else => |err| return posix.unexpectedErrno(err),
-    }
-    const fd: posix.fd_t = @intCast(created);
-    errdefer Io.Threaded.closeFd(fd);
-    nonblocking(fd) catch return error.Unexpected;
-    _ = fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
-    const deadline = options.timeout.toTimestamp(self.io());
-    var err = posix.errno(posix.system.connect(fd, &storage.any, length));
-    while (true) {
-        switch (err) {
-            .SUCCESS, .ISCONN => return .{ .handle = fd, .address = address.* },
-            .INTR, .INPROGRESS, .ALREADY, .AGAIN => {},
-            .CONNREFUSED => return error.ConnectionRefused,
-            .CONNRESET => return error.ConnectionResetByPeer,
-            .TIMEDOUT => return error.Timeout,
-            .HOSTUNREACH => return error.HostUnreachable,
-            .NETUNREACH => return error.NetworkUnreachable,
-            .NETDOWN => return error.NetworkDown,
-            .ADDRNOTAVAIL, .ADDRINUSE => return error.AddressUnavailable,
-            .ACCES, .PERM => return error.AccessDenied,
-            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
-            else => return posix.unexpectedErrno(err),
-        }
-        try self.park(.{ .socket = .{ .fd = fd, .interest = .write } }, if (deadline) |timestamp| .{ .deadline = timestamp } else .none, true);
-        if (deadline) |timestamp| {
-            if (timestamp.durationFromNow(self.io()).raw.nanoseconds <= 0) return error.Timeout;
-        }
-        var socket_error: i32 = 0;
-        var error_length: posix.socklen_t = @sizeOf(i32);
-        const result = posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&socket_error), &error_length);
-        if (posix.errno(result) != .SUCCESS) return posix.unexpectedErrno(posix.errno(result));
-        err = @fromBackingInt(@intCast(socket_error));
-    }
+    if (builtin.os.tag == .windows) return Windows.connect(self, address, options);
+    return Posix.connect(self, address, options);
 }
 
 /// Creates a listening IP socket through threaded services, then enables
 /// nonblocking mode so the reactor can drive accepts.
 fn netListenIp(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ListenOptions) Io.net.IpAddress.ListenError!Io.net.Socket {
     const self = from(userdata);
-    const socket = try self.blocking.io().vtable.netListenIp(userdata, address, options);
-    errdefer socket.close(self.blocking.io());
-    nonblocking(socket.handle) catch |err| {
-        std.log.err("nonblocking listener setup failed: {s}", .{@errorName(err)});
-        return error.Unexpected;
-    };
-    return socket;
+    if (builtin.os.tag == .windows) return Windows.listen(self, address, options);
+    return Posix.listen(self, address, options);
 }
 
 /// Accepts one connection, parking on read readiness when the listener is empty.
@@ -1036,32 +905,8 @@ fn netAccept(userdata: ?*anyopaque, fd: Io.net.Socket.Handle, options: Io.net.Se
         var future = self.io().concurrent(netAccept, .{ userdata, fd, options }) catch return error.SystemResources;
         return future.await(self.io());
     }
-    var address: Io.Threaded.PosixAddress = undefined;
-    var length: posix.socklen_t = @sizeOf(Io.Threaded.PosixAddress);
-    while (true) {
-        self.yieldReady();
-        try checkCancel(userdata);
-        const result = posix.system.accept(fd, &address.any, &length);
-        switch (posix.errno(result)) {
-            .SUCCESS => {
-                const incoming: posix.fd_t = @intCast(result);
-                errdefer Io.Threaded.closeFd(incoming);
-                nonblocking(incoming) catch return error.Unexpected;
-                _ = fcntl(incoming, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
-                return .{ .handle = incoming, .address = Io.Threaded.addressFromPosix(&address) };
-            },
-            .INTR => continue,
-            .AGAIN => try self.park(.{ .socket = .{ .fd = fd, .interest = .read } }, .none, true),
-            .CONNABORTED => return error.ConnectionAborted,
-            .INVAL => return error.SocketNotListening,
-            .MFILE => return error.ProcessFdQuotaExceeded,
-            .NFILE => return error.SystemFdQuotaExceeded,
-            .NOBUFS, .NOMEM => return error.SystemResources,
-            .PROTO => return error.ProtocolFailure,
-            .PERM => return error.BlockedByFirewall,
-            else => |err| return posix.unexpectedErrno(err),
-        }
-    }
+    if (builtin.os.tag == .windows) return Windows.accept(self, fd, options);
+    return Posix.accept(self, fd, options);
 }
 
 /// Routes supported stream operations to evented handlers and delegates other
@@ -1108,121 +953,40 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
 
 /// Receives stream data and ancillary control bytes, retrying after read readiness.
 fn readSocket(self: *Evented, operation: Io.Operation.NetRead) (Io.Cancelable || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
-    var buffers: [8]posix.iovec = undefined;
-    var count: usize = 0;
-    for (operation.data) |bytes| {
-        if (count == buffers.len) break;
-        if (bytes.len == 0) continue;
-        buffers[count] = .{ .base = bytes.ptr, .len = bytes.len };
-        count += 1;
-    }
-    if (count == 0) return .{ .data_len = 0 };
-    var message: posix.msghdr = .{
-        .name = null,
-        .namelen = 0,
-        .iov = &buffers,
-        .iovlen = @intCast(count),
-        .control = operation.control.ptr,
-        .controllen = @intCast(operation.control.len),
-        .flags = 0,
-    };
-    while (true) {
-        try checkCancel(&self.blocking);
-        const result = posix.system.recvmsg(operation.socket_handle, &message, 0);
-        switch (posix.errno(result)) {
-            .SUCCESS => return .{ .data_len = @intCast(result), .control_len = @intCast(message.controllen), .control_truncated = message.flags & posix.MSG.CTRUNC != 0 },
-            .INTR => continue,
-            .AGAIN => try self.park(.{ .socket = .{ .fd = operation.socket_handle, .interest = .read } }, .none, true),
-            .NOBUFS, .NOMEM => return error.SystemResources,
-            .NOTCONN, .PIPE => return error.SocketUnconnected,
-            .CONNRESET => return error.ConnectionResetByPeer,
-            .TIMEDOUT => return error.ConnectionTimedOut,
-            .NETDOWN => return error.NetworkDown,
-            else => |err| return posix.unexpectedErrno(err),
-        }
-    }
+    if (builtin.os.tag == .windows) return Windows.readSocket(self, operation);
+    return Posix.readSocket(self, operation);
 }
 
 /// Sends stream headers, payload slices, and control data, parking on write readiness.
 fn writeSocket(self: *Evented, operation: Io.Operation.NetWrite) (Io.Cancelable || Io.Operation.NetWrite.Error)!usize {
-    var buffers: [8]posix.iovec_const = undefined;
-    var count: usize = 0;
-    if (operation.header.len > 0) {
-        buffers[count] = .{ .base = operation.header.ptr, .len = operation.header.len };
-        count += 1;
+    if (builtin.os.tag == .windows) return Windows.writeSocket(self, operation);
+    return Posix.writeSocket(self, operation);
+}
+
+fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
+    if (builtin.os.tag != .windows) {
+        userdataFromThreaded(userdata).io().vtable.netClose(userdata, sockets);
+        return;
     }
-
-    for (operation.data, 0..) |bytes, index| {
-        const repeats = if (index + 1 == operation.data.len) operation.splat else 1;
-        for (0..@min(repeats, buffers.len - count)) |_| {
-            if (bytes.len == 0) continue;
-            buffers[count] = .{ .base = bytes.ptr, .len = bytes.len };
-            count += 1;
-        }
-        if (count == buffers.len) break;
-    }
-    if (count == 0) return 0;
-    const message: posix.msghdr_const = .{
-        .name = null,
-        .namelen = 0,
-        .iov = &buffers,
-        .iovlen = @intCast(count),
-        .control = if (operation.control.len == 0) null else @constCast(operation.control.ptr),
-        .controllen = @intCast(operation.control.len),
-        .flags = 0,
-    };
-    while (true) {
-        try checkCancel(&self.blocking);
-        const result = posix.system.sendmsg(operation.socket_handle, &message, posix.MSG.NOSIGNAL);
-        switch (posix.errno(result)) {
-            .SUCCESS => return @intCast(result),
-            .INTR => continue,
-            .AGAIN => try self.park(.{ .socket = .{ .fd = operation.socket_handle, .interest = .write } }, .none, true),
-            .NOBUFS, .NOMEM => return error.SystemResources,
-            .NOTCONN, .PIPE => return error.SocketUnconnected,
-            .CONNRESET => return error.ConnectionResetByPeer,
-            .TIMEDOUT => return error.ConnectionTimedOut,
-            .NETDOWN => return error.NetworkDown,
-            .HOSTUNREACH => return error.HostUnreachable,
-            .NETUNREACH => return error.NetworkUnreachable,
-            .AFNOSUPPORT => return error.AddressFamilyUnsupported,
-            else => |err| return posix.unexpectedErrno(err),
-        }
-    }
+    for (sockets) |socket| winsock.close(winsock.fromHandle(socket.handle));
 }
 
-/// Reports IP datagram binding as unsupported by this TCP-only reactor.
-fn unsupportedBind(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
-    std.log.err("datagram binding is not supported by the TCP reactor backend", .{});
-    return Io.failingNetBindIp(userdata, address, options);
+pub fn parkScheduler(self: *Evented, wait: Wait, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {
+    return self.park(wait, timeout, cancelable);
 }
 
-/// Reports Unix-domain listeners as unsupported by this TCP-only reactor.
-fn unsupportedListenUnix(userdata: ?*anyopaque, address: *const Io.net.UnixAddress, options: Io.net.UnixAddress.ListenOptions) Io.net.UnixAddress.ListenError!Io.net.Socket.Handle {
-    std.log.err("Unix sockets are not supported by the TCP reactor backend", .{});
-    return Io.failingNetListenUnix(userdata, address, options);
+pub fn parkSchedulerSocket(self: *Evented, key: Reactor.Key, timeout: Io.Timeout) Io.Cancelable!void {
+    return self.park(.{ .socket = key }, timeout, true);
 }
 
-/// Reports Unix-domain connections as unsupported by this TCP-only reactor.
-fn unsupportedConnectUnix(userdata: ?*anyopaque, address: *const Io.net.UnixAddress) Io.net.UnixAddress.ConnectError!Io.net.Socket.Handle {
-    std.log.err("Unix sockets are not supported by the TCP reactor backend", .{});
-    return Io.failingNetConnectUnix(userdata, address);
+pub fn yieldReadyScheduler(self: *Evented) void {
+    self.yieldReady();
 }
 
-/// Reports socket-pair creation as unsupported by this TCP-only reactor.
-fn unsupportedPair(userdata: ?*anyopaque, options: Io.net.Socket.CreatePairOptions) Io.net.Socket.CreatePairError![2]Io.net.Socket {
-    std.log.err("socket pairs are not supported by the TCP reactor backend", .{});
-    return Io.failingNetSocketCreatePair(userdata, options);
+pub fn checkCancelScheduler(self: *Evented) Io.Cancelable!void {
+    return checkCancel(&self.blocking);
 }
 
-/// Reports sendfile-style transfer as unsupported; callers can stream writes instead.
-fn unsupportedWriteFile(userdata: ?*anyopaque, fd: Io.net.Socket.Handle, header: []const u8, reader: *Io.File.Reader, limit: Io.Limit) Io.net.Stream.Writer.WriteFileError!usize {
-    std.log.err("sendfile is not supported by the TCP reactor backend; use streaming writes", .{});
-    return Io.failingNetWriteFile(userdata, fd, header, reader, limit);
-}
-
-/// Reports hostname lookup as unsupported; callers must use numeric IP addresses.
-fn unsupportedLookup(userdata: ?*anyopaque, host: Io.net.HostName, results: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
-    std.log.err("DNS lookup is not supported by the TCP reactor backend; use numeric IP addresses", .{});
-    return Io.failingNetLookup(userdata, host, results, options);
+fn userdataFromThreaded(userdata: ?*anyopaque) *Io.Threaded {
+    return @ptrCast(@alignCast(userdata));
 }

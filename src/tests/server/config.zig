@@ -207,7 +207,7 @@ test "config load custom values ipv6" {
     try std.testing.expectEqual(config.max_memory, 500);
 }
 
-test "config load custom values empty port" {
+test "config rejects empty port" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     config_file.address = "1fa7:68c4:a912:a3a7:f882:706d:15eb:1fd1";
     // in case there is empty port or another integer value
@@ -217,20 +217,10 @@ test "config load custom values empty port" {
     try config_file.create(std.testing.allocator, null);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 1 }, 7556);
-
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.address.getPort(), 7556); // default
-    try std.testing.expectEqual(config.workers, 4);
-    try std.testing.expectEqual(config.client_buffer, 4096);
-    try std.testing.expectEqual(config.max_request_size, 10 * 1024 * 1024);
-    try std.testing.expectEqual(config.max_memory, 0);
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
 }
 
-test "config load custom values empty address" {
+test "config rejects empty address" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     // address will be ignored and port will be loaded
     config_file.address = "";
@@ -239,20 +229,10 @@ test "config load custom values empty address" {
     try config_file.create(std.testing.allocator, null);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 1 }, 1234);
-
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.address.getPort(), 1234); // default
-    try std.testing.expectEqual(config.workers, 4);
-    try std.testing.expectEqual(config.client_buffer, 4096);
-    try std.testing.expectEqual(config.max_request_size, 10 * 1024 * 1024);
-    try std.testing.expectEqual(config.max_memory, 0);
+    try std.testing.expectError(error.ParseFailed, Config.load(std.testing.allocator, config_file.path, null));
 }
 
-test "config load custom values empty workers" {
+test "config rejects empty workers" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     config_file.address = "1fa7:68c4:a912:a3a7:f882:706d:15eb:1fd1";
     // in case there is empty port or another integer value
@@ -262,17 +242,7 @@ test "config load custom values empty workers" {
     try config_file.create(std.testing.allocator, null);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 1 }, 7556);
-
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.address.getPort(), 7556); // default
-    try std.testing.expectEqual(config.workers, 4);
-    try std.testing.expectEqual(config.client_buffer, 4096);
-    try std.testing.expectEqual(config.max_request_size, 10 * 1024 * 1024);
-    try std.testing.expectEqual(config.max_memory, 0);
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
 }
 
 test "config load custom values whitelist" {
@@ -303,7 +273,7 @@ test "config load custom values whitelist" {
     try std.testing.expectEqual(config.whitelist.items.len, 4);
 }
 
-test "config load custom values empty whitelist" {
+test "config rejects object whitelist" {
     // we alerady have set whitelist in ConfigFile
     var config_file = try ConfigFile.init(testPath(@src().line));
 
@@ -323,21 +293,10 @@ test "config load custom values empty whitelist" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 8 }, 7556);
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.max_clients, 512);
-    try std.testing.expectEqual(config.workers, 12);
-    try std.testing.expectEqual(config.client_buffer, 1024);
-    try std.testing.expectEqual(config.max_request_size, 0);
-    try std.testing.expectEqual(config.max_memory, 0);
-
-    try std.testing.expectEqual(config.whitelist.items.len, 0);
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
 }
 
-test "config load custom values empty whitelist string in zon" {
+test "config rejects string whitelist" {
     var config_file = try ConfigFile.init(testPath(@src().line));
 
     const override: []const u8 =
@@ -356,21 +315,10 @@ test "config load custom values empty whitelist string in zon" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 8 }, 7556);
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.max_clients, 512);
-    try std.testing.expectEqual(config.workers, 12);
-    try std.testing.expectEqual(config.client_buffer, 1024);
-    try std.testing.expectEqual(config.max_request_size, 0);
-    try std.testing.expectEqual(config.max_memory, 0);
-
-    try std.testing.expectEqual(config.whitelist.items.len, 0);
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
 }
 
-test "config load custom values empty whitelist int in zon" {
+test "config rejects integer whitelist" {
     // we alerady have set whitelist in ConfigFile
     var config_file = try ConfigFile.init(testPath(@src().line));
 
@@ -390,18 +338,7 @@ test "config load custom values empty whitelist int in zon" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 8 }, 7556);
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.max_clients, 512);
-    try std.testing.expectEqual(config.workers, 12);
-    try std.testing.expectEqual(config.client_buffer, 1024);
-    try std.testing.expectEqual(config.max_request_size, 0);
-    try std.testing.expectEqual(config.max_memory, 0);
-
-    try std.testing.expectEqual(config.whitelist.items.len, 0);
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
 }
 
 test "config load custom values only root" {
@@ -426,7 +363,7 @@ test "config load custom values only root" {
     try std.testing.expectEqual(config.whitelist.items.len, 0);
 }
 
-test "config load custom values empty file" {
+test "config rejects empty file" {
     var config_file = try ConfigFile.init(testPath(@src().line));
 
     const override: []const u8 = "";
@@ -434,21 +371,10 @@ test "config load custom values empty file" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
-
-    const address = Address.initIp4(.{ 127, 0, 0, 1 }, 7556);
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.max_clients, 512);
-    try std.testing.expectEqual(config.workers, 4);
-    try std.testing.expectEqual(config.client_buffer, 4096);
-    try std.testing.expectEqual(config.max_request_size, 10 * 1024 * 1024);
-    try std.testing.expectEqual(config.max_memory, 0);
-
-    try std.testing.expectEqual(config.whitelist.items.len, 0);
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
 }
 
-test "config load custom values missing some fields" {
+test "config rejects malformed partial config" {
     // we alerady have set whitelist in ConfigFile
     var config_file = try ConfigFile.init(testPath(@src().line));
 
@@ -463,18 +389,24 @@ test "config load custom values missing some fields" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    var config = try Config.load(std.testing.allocator, config_file.path, null);
-    defer config.deinit();
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+}
 
-    const address = Address.initIp4(.{ 127, 0, 0, 1 }, 7556);
-    try std.testing.expect(config.address.eql(address));
-    try std.testing.expectEqual(config.max_clients, 512);
-    try std.testing.expectEqual(config.workers, 4);
-    try std.testing.expectEqual(config.client_buffer, 4096);
-    try std.testing.expectEqual(config.max_request_size, 10 * 1024 * 1024);
-    try std.testing.expectEqual(config.max_memory, 0);
+test "config rejects unknown root fields" {
+    var config_file = try ConfigFile.init(testPath(@src().line));
+    try config_file.create(std.testing.allocator, ".{ .unknown_option = 1 }");
+    defer config_file.deinit();
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+}
 
-    try std.testing.expectEqual(config.whitelist.items.len, 0);
+test "config rejects overflowing port and zero workers" {
+    var config_file = try ConfigFile.init(testPath(@src().line));
+    try config_file.create(std.testing.allocator, ".{ .port = 70000 }");
+    defer config_file.deinit();
+    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+
+    try config_file.create(std.testing.allocator, ".{ .workers = 0 }");
+    try std.testing.expectError(error.InvalidWorkerCount, Config.load(std.testing.allocator, config_file.path, null));
 }
 
 test "config loads AOF strategy path and rewrite thresholds" {

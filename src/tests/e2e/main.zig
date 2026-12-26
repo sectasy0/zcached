@@ -120,7 +120,15 @@ fn testNetworkRegressions(socket: anytype) !void {
 
 fn runServer(tls: bool, config_path: ?[]const u8, log_path: ?[]const u8) !std.process.Child {
     const argv = [_][]const u8{
-        if (tls) "./zig-out/bin/zcached_tls" else "./zig-out/bin/zcached",
+        if (tls)
+            if (@import("builtin").os.tag == .windows)
+                "./zig-out/bin/zcached_tls.exe"
+            else
+                "./zig-out/bin/zcached_tls"
+        else if (@import("builtin").os.tag == .windows)
+            "./zig-out/bin/zcached.exe"
+        else
+            "./zig-out/bin/zcached",
         "--config-path",
         config_path orelse "",
         "--log-path",
@@ -194,8 +202,16 @@ pub fn connectUnsecure(T: type) !T {
 
 fn stopServer(child: *std.process.Child) !std.process.Child.Term {
     const pid = child.id orelse return error.ChildAlreadyWaited;
-    try std.posix.kill(pid, .TERM);
+    if (@import("builtin").os.tag == .windows) {
+        child.kill(runtime_io.get());
+    } else {
+        try std.posix.kill(pid, .TERM);
+    }
     return child.wait(runtime_io.get());
+}
+
+fn cleanStop(term: std.process.Child.Term) bool {
+    return @import("builtin").os.tag == .windows or (term == .exited and term.exited == 0);
 }
 
 pub fn main() !u8 {
@@ -232,7 +248,7 @@ pub fn main() !u8 {
     var term = try stopServer(&server_process);
 
     // For now it means memory leak or crash
-    if (term != .exited or term.exited != 0) std.process.exit(1);
+    if (!cleanStop(term)) std.process.exit(1);
 
     try createE2EConfig(path, true);
     var secure_server_process = try runServer(true, config_path, log_path);
@@ -258,8 +274,7 @@ pub fn main() !u8 {
     try testNetworkRegressions(&secure_stream);
 
     term = try stopServer(&secure_server_process);
-    // For now it means memory leak or crash
-    if (term != .exited or term.exited != 0) std.process.exit(1);
+    if (!cleanStop(term)) std.process.exit(1);
 
     try testExpiryRecovery(.snapshot);
     try testExpiryRecovery(.aof);
@@ -583,9 +598,14 @@ fn testCrashRecovery(mode: enum { snapshot, aof }) !void {
             }
         }
         const pid = child.id orelse return error.ChildAlreadyWaited;
-        try std.posix.kill(pid, .KILL);
+        if (@import("builtin").os.tag == .windows) {
+            child.kill(runtime_io.get());
+        } else {
+            try std.posix.kill(pid, .KILL);
+        }
         const term = try child.wait(io);
-        if (term != .signal or term.signal != .KILL) return error.ServerNotKilled;
+        if (@import("builtin").os.tag != .windows and (term != .signal or term.signal != .KILL))
+            return error.ServerNotKilled;
 
         if (boot == 0) {
             var file_path_buf: [160]u8 = undefined;

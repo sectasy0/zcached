@@ -1,10 +1,19 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Evented = @import("runtime_io").Evented;
 const Io = std.Io;
-const posix = std.posix;
 
 comptime {
-    _ = @import("reactor.zig");
+    if (builtin.os.tag != .windows) _ = @import("reactor.zig");
+}
+
+test "Windows reactor wake and one-shot readiness" {
+    if (builtin.os.tag != .windows) return;
+    var reactor = try Evented.Reactor.init(std.testing.allocator);
+    defer reactor.deinit();
+    reactor.notify();
+    var events: [1]Evented.Reactor.Key = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
 }
 
 test "evented futures and groups run on the reactor thread and cancel sleeps" {
@@ -84,7 +93,7 @@ test "evented TCP accept, connect, streaming and batch timeout" {
     try std.testing.expectEqualStrings("r", bytes[0..(try retry.net_read).data_len]);
     const Writer = struct {
         /// Repeatedly fills the socket until cancellation interrupts the write.
-        fn run(io_arg: Io, fd: posix.fd_t) !void {
+        fn run(io_arg: Io, fd: Io.net.Socket.Handle) !void {
             const payload: [65536]u8 = @splat(0);
             while (true) _ = try (try io_arg.operate(.{ .net_write = .{ .socket_handle = fd, .data = &.{&payload} } })).net_write;
         }
@@ -94,7 +103,7 @@ test "evented TCP accept, connect, streaming and batch timeout" {
     try std.testing.expectError(error.Canceled, writing.cancel(interface));
     const ReadyWriter = struct {
         /// Repeats zero-byte writes to exercise cancellation while always ready.
-        fn run(io_arg: Io, fd: posix.fd_t) !void {
+        fn run(io_arg: Io, fd: Io.net.Socket.Handle) !void {
             while (true) _ = try (try io_arg.operate(.{ .net_write = .{ .socket_handle = fd, .data = &.{""} } })).net_write;
         }
     };
@@ -205,10 +214,10 @@ test "evented completed group members release stacks before the group is cancele
     try group.concurrent(interface, Work.block, .{interface});
     for (0..32) |_| try group.concurrent(interface, Work.finish, .{ interface, &count, &completed });
     try completed.waitTimeout(interface, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
-    try std.testing.expect(backend.fibers != null);
-    try std.testing.expect(backend.fibers.?.next == null);
+    try std.testing.expect(backend.scheduler.fibers != null);
+    try std.testing.expect(backend.scheduler.fibers.?.next == null);
     group.cancel(interface);
-    try std.testing.expect(backend.fibers == null);
+    try std.testing.expect(backend.scheduler.fibers == null);
 }
 
 test "evented cancellation protection, cleanup and recancel" {

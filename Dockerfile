@@ -2,7 +2,7 @@ FROM alpine:3.20 AS build
 
 ARG TARGETARCH
 ARG ZIG_VERSION=0.17.1
-ARG ZCACHED_VERSION=0.0.1
+ARG ZCACHED_VERSION=1.0.0
 
 RUN apk add --no-cache openssl-dev curl xz
 
@@ -37,7 +37,7 @@ COPY --from=build /src/zig-out/bin/zcached_tls /usr/local/bin/zcached_tls
 COPY --from=build /src/zig-out/bin/zcached-cli /usr/local/bin/zcached-cli
 COPY --from=build /src/zig-out/include/zcached.h /usr/local/include/zcached.h
 COPY --from=build /src/zig-out/lib/libzcached*.so* /usr/local/lib/
-COPY --from=build /src/zig-out/lib/libzcached-0.1.0.a /usr/local/lib/
+COPY --from=build /src/zig-out/lib/libzcached-1.0.0.a /usr/local/lib/
 COPY --from=build /src/examples/capi.c /usr/local/share/zcached/examples/capi.c
 COPY --from=build /src/zcached.conf.zon /usr/local/share/zcached/zcached.conf.zon
 USER zcached

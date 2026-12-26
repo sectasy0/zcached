@@ -5,6 +5,7 @@ runs:
   using: "composite"
   steps:
     - name: Install zig 0.17.1
+      if: runner.os != 'Windows'
       run: |
         set -euo pipefail
         ZIG_VERSION="0.17.1"
@@ -32,3 +33,17 @@ runs:
         curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/${ARCHIVE}" | tar -xJ
         echo "${GITHUB_WORKSPACE}/zig-${ZIG_TRIPLE}-${ZIG_VERSION}" >> "$GITHUB_PATH"
       shell: bash
+
+    - name: Install Zig 0.17.1 on Windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $version = "0.17.1"
+        $triple = "x86_64-windows"
+        $archive = "zig-$triple-$version.zip"
+        Invoke-WebRequest "https://ziglang.org/download/$version/$archive" -OutFile $archive
+        Expand-Archive $archive -DestinationPath .
+        Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\zig-$triple-$version"
+        choco install openssl -y --no-progress
+        Add-Content $env:GITHUB_PATH "C:\Program Files\OpenSSL-Win64\bin"

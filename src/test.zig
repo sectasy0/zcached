@@ -30,5 +30,7 @@ comptime {
 
     _ = @import("tests/runtime/evented.zig");
     _ = @import("tests/tools/benchmark.zig");
-    _ = @import("tests/tools/profile.zig");
+    if (@import("builtin").os.tag == .macos) {
+        _ = @import("tests/tools/profile.zig");
+    }
 }

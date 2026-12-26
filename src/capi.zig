@@ -1027,7 +1027,7 @@ fn report(holder: *CClient, err: anyerror) zcached_result {
         err == error.Canceled or
         err == error.ConnectionRefused or
         err == error.ConnectionResetByPeer)
-        return .connection_closed;
+        return if (holder.inner.options.tls.enabled) .tls_error else .connection_closed;
     if (err == error.TLSNotImplemented or
         std.mem.startsWith(u8, @errorName(err), "TLS") or
         std.mem.startsWith(u8, @errorName(err), "SSL"))

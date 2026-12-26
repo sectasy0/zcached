@@ -70,7 +70,12 @@ test "Stream uses supplied IO for reads and writes" {
     vtable.operate = Probe.operate;
     var stream: Stream = .{
         .io = .{ .userdata = &probe, .vtable = &vtable },
-        .socket = .{ .socket = .{ .handle = 1, .address = .{ .ip4 = .loopback(1234) } } },
+        .socket = .{
+            .socket = .{
+                .handle = if (@import("builtin").os.tag == .windows) @ptrFromInt(1) else 1,
+                .address = .{ .ip4 = .loopback(1234) },
+            },
+        },
     };
     var buffer: [8]u8 = undefined;
     try std.testing.expectError(error.SocketUnconnected, stream.read(&buffer));

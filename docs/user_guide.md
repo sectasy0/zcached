@@ -119,7 +119,7 @@ Link a C program with the installed header and static library:
 
 ```sh
 cc -std=c11 -Izig-out/include examples/capi.c \
-  zig-out/lib/libzcached-0.1.0.a -lssl -lcrypto -o capi-example
+  zig-out/lib/libzcached-1.0.0.a -lssl -lcrypto -o capi-example
 ```
 
 Client connections are thread-affine: use one client per OS thread rather than

@@ -9,6 +9,7 @@ const types = @import("../../protocol/types.zig");
 const sets = @import("../../protocol/types.zig").sets;
 const commands = @import("../../server/processing/commands.zig");
 const Memory = @import("../../server/storage/memory.zig");
+const Context = @import("../../server/context.zig");
 
 fn runCommand(handler: *commands.Handler, items: []const ZType) !commands.Handler.Result {
     var command: std.array_list.Managed(ZType) = .init(handler.allocator);
@@ -25,7 +26,7 @@ test "INFO, COMMAND and CLIENT provide server introspection" {
 
     var info = try runCommand(&handler, &.{.{ .str = "INFO" }});
     defer types.ztype_free(&info.ok, std.testing.allocator);
-    try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "zcached_version:0.0.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "zcached_version:1.0.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "connections_active:0\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "commands_total:0\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "# Persistence\r\naof_enabled:") != null);
@@ -68,7 +69,31 @@ test "public commands reject unsupported extra arguments" {
     for (cases) |command| {
         try std.testing.expectEqual(error.InvalidCommand, (try runCommand(&handler, command)).err);
     }
+
     try std.testing.expectEqual(error.InvalidArgs, (try runCommand(&handler, &.{.{ .str = "MGET" }})).err);
+}
+
+test "AOF commit failure stops server after memory mutation" {
+    const FailAOF = struct {
+        fn appendBytes(_: *anyopaque, _: []const u8) anyerror!void {
+            return error.NoSpaceLeft;
+        }
+    };
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    fixtures.running.store(true, .release);
+    var context = fixture.context();
+    var state: u8 = 0;
+    context.resources.aof = .{
+        .ptr = &state,
+        .append_bytes = FailAOF.appendBytes,
+    };
+    var handler = commands.Handler.init(std.testing.allocator, context);
+    const result = try runCommand(&handler, &.{ .{ .str = "SET" }, .{ .str = "key" }, .{ .str = "value" } });
+    try std.testing.expectEqual(error.NoSpaceLeft, result.err);
+    try std.testing.expect(!fixtures.running.load(.acquire));
+    fixtures.running.store(true, .release);
 }
 
 test "DELETE rejects a non-string key" {

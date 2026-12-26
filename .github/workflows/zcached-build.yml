@@ -20,6 +20,7 @@ jobs:
           - ubuntu-24.04-arm
           - macos-13
           - macos-15
+          - windows-latest
         optimize:
           - Debug
           - ReleaseSafe
@@ -33,6 +34,8 @@ jobs:
             platform: macos-x86_64
           - runner: macos-15
             platform: macos-aarch64
+          - runner: windows-latest
+            platform: windows-x86_64
 
     steps:
       - name: Checkout repository
@@ -58,7 +61,7 @@ jobs:
         run: zig build -Doptimize=${{ matrix.optimize }}
 
       - name: Build TLS
-        if: runner.os != 'macOS'
+        if: runner.os == 'Linux'
         run: zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
 
       - name: Build TLS (macOS)
@@ -68,3 +71,25 @@ jobs:
           [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
           export OPENSSL_DIR
           zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
+
+      - name: Build TLS (Windows)
+        if: runner.os == 'Windows'
+        run: zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
+
+  build-windows-arm64:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        optimize:
+          - Debug
+          - ReleaseSafe
+          - ReleaseFast
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: ./.github/actions/install
+
+      - name: Compile Windows ARM64
+        run: zig build -Dtarget=aarch64-windows-gnu -Doptimize=${{ matrix.optimize }} test-windows

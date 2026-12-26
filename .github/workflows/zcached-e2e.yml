@@ -9,6 +9,24 @@ on:
   pull_request:
 
 jobs:
+  e2e-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: ./.github/actions/install
+
+      - name: Run plaintext end-to-end tests
+        run: zig build e2e
+
+      - name: Run client end-to-end tests
+        run: zig build e2e-client
+
+      - name: Run Windows IOCP stress
+        run: zig build test-stress -- --stress-clients 32 --requests 1000 --max-memory-growth-mib 32
+
   e2e-linux:
     runs-on: ubuntu-latest
 

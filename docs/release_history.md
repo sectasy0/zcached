@@ -11,7 +11,7 @@ The complete 1.0.0 change inventory is in
 - TLS, token authentication, ACLs, key-prefix authorization, and auth reload;
 - official Zig/C clients, stable versioned ABI, pipeline/reconnect/timeout
   behavior, and downstream C linkage;
-- multi-architecture Linux/macOS builds and multi-platform Docker publishing;
+- multi-architecture Linux/macOS/Windows builds and multi-platform Docker publishing;
 - native Debug, ReleaseSafe, ReleaseFast, leak, race, E2E, stress, and soak
   verification;
 - operations, migration, benchmark, platform, user, and release documentation.

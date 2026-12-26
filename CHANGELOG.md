@@ -19,6 +19,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   ThreadSanitizer build modes.
 - Multi-architecture Linux/macOS CI and release archives, plus multi-platform
   Docker publishing.
+- Native Windows x86_64/aarch64 plaintext server and client support through a
+  dedicated IOCP/overlapped WinSock reactor, with Windows unit/E2E CI and ZIP releases.
 
 ### Security
 

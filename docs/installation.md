@@ -1,20 +1,22 @@
 ## Building from Source
 ### Prerequisites
 - [zig](https://ziglang.org/download/) (0.17.1)
-- Unix-based operating system (Linux, macOS). For Windows users, please refer to the `Docker` section below.
+- Linux, macOS, or Windows 10 1809 and newer.
 
 The network reactor supports aarch64 and x86_64. Linux must allow `io_uring_setup`
 and provide the `IORING_FEAT_NODROP` and `IORING_FEAT_EXT_ARG` features. Containers
 may need a seccomp policy that allows io_uring syscalls. A denied or unsupported
 ring fails startup explicitly; there is no automatic threaded/epoll fallback.
-macOS uses kqueue. `zig build test-io` exercises the actual native backend;
+macOS uses kqueue. Windows uses an IOCP/overlapped WinSock reactor and loads
+OpenSSL 3 DLLs dynamically for TLS. `zig build test-io` exercises the actual native backend;
 `zig build test` includes these tests alongside the existing unit suite.
 
-The build generates libc and OpenSSL bindings with Zig's `translate-c` build
+The build generates libc and Unix OpenSSL bindings with Zig's `translate-c`
 step; no checked-in generated bindings or additional Zig packages are required.
-OpenSSL headers and libraries must be available when building TLS or the E2E
-client. The static/shared client libraries also require OpenSSL because their
-plain and TLS transports share one ABI.
+On Unix, OpenSSL headers and libraries must be available when building TLS or
+the E2E client. On Windows, OpenSSL is a runtime dependency and must be present
+as `libssl-3-*.dll` and `libcrypto-3-*.dll`; no compiler-time import library is
+required.
 
 ### Steps
 **1. Clone the repository.**
@@ -70,7 +72,7 @@ docker compose up
 ## Installation script
 
 - [zig](https://ziglang.org/download/) (0.17.1)
-- Unix-based operating system (Linux, macOS). For Windows users, please refer to the `Docker` section above.
+- Linux, macOS, or Windows 10 1809 and newer.
 
 This process is similar to building from source, but it simplifies the setup by using an installation script to compile and configure `zcached` to run with your system. If you prefer not to use systemd configuration, please refer to the instructions in the `Building from Source` section.
 
@@ -87,3 +89,15 @@ sh install.sh
 ```bash
 sudo systemctl start zcached.service
 ```
+
+On Windows, build and run the native binaries directly. For TLS, ensure the
+OpenSSL 3 runtime DLLs are installed on `PATH`.
+
+```powershell
+zig build -Doptimize=ReleaseFast
+.\zig-out\bin\zcached_tls.exe --config-path .\zcached.conf.zon
+.\zig-out\bin\zcached-cli.exe --host 127.0.0.1 --port 7556 PING
+```
+
+The Unix `--daemon` option is intentionally rejected on Windows. Use Task
+Scheduler or a Windows service manager for background supervision.

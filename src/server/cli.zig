@@ -80,7 +80,7 @@ pub const Parser = struct {
     pub fn showVersion() !void {
         const stdout = fs.File.stdout();
         const version_text: []const u8 =
-            \\zcached 0.0.1
+            \\zcached 1.0.0
             \\
         ;
         try stdout.writeAll(version_text);

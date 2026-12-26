@@ -3,7 +3,6 @@
 const std = @import("std");
 const fs = @import("fs");
 const utils = @import("utils.zig");
-const NodeIndex = std.zig.Ast.Node.Index;
 const Address = @import("network/address.zig").Address;
 
 pub const NetworkConfig = struct {
@@ -179,9 +178,7 @@ address: Address = Address.initIp4(.{ 127, 0, 0, 1 }, 7556),
 /// Log file path used when initializing the logger.
 loger_path: []const u8 = DEFAULT_PATH,
 
-// maximum connections per worker thread
-// to calculate global max connctions: `workers` * `max_clients`
-/// Maximum client connections assigned to each worker thread.
+/// Global maximum active client connections admitted by the main acceptor.
 max_clients: usize = 512,
 /// Legacy fallback for `memory.limit`; zero means unlimited.
 max_memory: usize = 0, // 0 means unlimited, value in bytes
@@ -232,6 +229,26 @@ pub fn getAddress(self: *const Config) Address {
 /// Loads defaults and applies values from an optional ZON file.
 /// A missing file leaves defaults intact; I/O and allocation errors are propagated.
 /// Parsed path strings and whitelist storage are owned by the returned config.
+const RawConfig = struct {
+    address: []const u8 = "127.0.0.1",
+    port: u16 = 7556,
+    max_clients: usize = 512,
+    max_memory: usize = 0,
+    max_request_size: usize = 10 * 1024 * 1024,
+    workers: usize = 4,
+    client_buffer: usize = 4096,
+    log_network_payloads: bool = false,
+    tls: TLSConfig = .{},
+    aof: AOFConfig = .{},
+    memory: Memory = .{},
+    network: NetworkConfig = .{},
+    snapshot: SnapshotConfig = .{},
+    log: LogConfig = .{},
+    auth: AuthConfig = .{},
+    agent: AgentConfig = .{},
+    whitelist: []const []const u8 = &.{},
+};
+
 pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]const u8) !Config {
     var path: []const u8 = DEFAULT_PATH;
     if (file_path != null) path = file_path.?;
@@ -269,579 +286,90 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         0,
     );
     defer allocator.free(config_bytes);
-
-    var ast = try std.zig.Ast.parse(allocator, config_bytes, .{ .mode = .zon });
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const source = try scratch.allocator().dupeSentinel(u8, config_bytes, 0);
+    var ast = try std.zig.Ast.parse(allocator, source, .{ .mode = .zon });
     defer ast.deinit(allocator);
-
-    try processAst(&config, ast);
+    if (ast.errors.len != 0) return error.ParseZon;
+    var zoir = std.zig.ZonGen.generate(allocator, ast, .{ .parse_str_lits = false }) catch |err| {
+        if (err != error.OutOfMemory) return error.ParseZon;
+        return err;
+    };
+    defer zoir.deinit(allocator);
+    if (whitelistNode(&zoir)) |node| switch (node.get(&zoir)) {
+        .array_literal => {},
+        else => return error.ParseZon,
+    };
+    const raw = std.zon.parse.fromZoir(RawConfig, .{
+        .arena = scratch.allocator(),
+        .ast = &ast,
+        .zoir = &zoir,
+        .diagnostics = &diagnostics,
+    }) catch |err| {
+        if (err == error.ParseZon) std.debug.print("{f}", .{diagnostics.fmt(@typeName(RawConfig))});
+        return err;
+    };
+    config.address = try Address.parseIp(raw.address, raw.port);
+    config.max_clients = raw.max_clients;
+    config.max_memory = raw.max_memory;
+    config.max_request_size = raw.max_request_size;
+    config.workers = raw.workers;
+    config.client_buffer = raw.client_buffer;
+    config.log_network_payloads = raw.log_network_payloads;
+    config.memory = raw.memory;
+    config.network = raw.network;
+    config.log = raw.log;
+    config.tls = raw.tls;
+    config.tls.cert_path = null;
+    config.tls.key_path = null;
+    config.tls.ca_path = null;
+    config.tls.cert_path = try duplicateOptionalPath(allocator, raw.tls.cert_path);
+    config.tls.key_path = try duplicateOptionalPath(allocator, raw.tls.key_path);
+    config.tls.ca_path = try duplicateOptionalPath(allocator, raw.tls.ca_path);
+    config.aof = raw.aof;
+    config.aof.path = null;
+    config.aof.path = try duplicateOptionalPath(allocator, raw.aof.path);
+    config.snapshot = raw.snapshot;
+    config.snapshot.path = null;
+    config.snapshot.path = duplicateOptionalPath(allocator, raw.snapshot.path) catch |err| {
+        if (err == error.InvalidPath) return error.InvalidSnapshotPath;
+        return err;
+    };
+    config.auth = raw.auth;
+    config.auth.path = null;
+    config.auth.path = duplicateOptionalPath(allocator, raw.auth.path) catch |err| {
+        if (err == error.InvalidPath) return error.InvalidAuthPath;
+        return err;
+    };
+    config.agent = raw.agent;
+    for (raw.whitelist) |address| try config.whitelist.append(try Address.parseIp(address, raw.port));
+    try config.validate();
 
     return config;
 }
 
-/// Top-level configuration keys accepted by the ZON parser.
-const ConfigField = enum {
-    address,
-    port,
-    max_clients,
-    max_memory,
-    max_request_size,
-    workers,
-    client_buffer,
-    log_network_payloads,
-    tls,
-    aof,
-    memory,
-    whitelist,
-};
-
-/// Validates the ZON root and applies each declared field, logging malformed roots.
-fn processAst(config: *Config, ast: std.zig.Ast) !void {
-    var buf: [2]NodeIndex = undefined;
-    var child_buf: [2]NodeIndex = undefined;
-    if (ast.errors.len > 0) {
-        var timestamp: [40]u8 = undefined;
-        const t_size = utils.timestampf(&timestamp);
-        std.debug.print(
-            "WARN [{s}] * Failed to parse config, invalid `.zon` file, default values will be used\n",
-            .{timestamp[0..t_size]},
-        );
-
-        return;
+fn whitelistNode(zoir: *const std.zig.Zoir) ?std.zig.Zoir.Node.Index {
+    const root = @as(std.zig.Zoir.Node.Index, .root).get(zoir);
+    if (root != .struct_literal) return null;
+    const start = @backingInt(root.struct_literal.vals.start);
+    for (root.struct_literal.names, 0..) |name, offset| {
+        if (std.mem.eql(u8, name.get(zoir), "whitelist")) return @fromBackingInt(start + @as(u32, @intCast(offset)));
     }
-
-    const root_decls = ast.rootDecls();
-    if (root_decls.len == 0) {
-        var timestamp: [40]u8 = undefined;
-        const t_size = utils.timestampf(&timestamp);
-        std.debug.print(
-            "WARN [{s}] * Failed to parse config, empty `.zon` root, default values will be used\n",
-            .{timestamp[0..t_size]},
-        );
-
-        return;
-    }
-
-    const root = ast.fullStructInit(
-        &child_buf,
-        root_decls[0],
-    ) orelse {
-        var timestamp: [40]u8 = undefined;
-        const t_size = utils.timestampf(&timestamp);
-        std.debug.print(
-            "WARN [{s}] * Failed to parse config, invalid `.zon` file, default values will be used\n",
-            .{timestamp[0..t_size]},
-        );
-
-        return;
-    };
-
-    for (root.ast.fields) |field_idx| {
-        const field_name = ast.tokenSlice(ast.firstToken(field_idx) - 2);
-        const source = ast.getNodeSource(field_idx);
-        if (std.mem.eql(u8, field_name, "network")) {
-            config.network = try parseSection(NetworkConfig, config.allocator, source);
-            continue;
-        }
-        if (std.mem.eql(u8, field_name, "snapshot")) {
-            const snapshot = try parseSection(SnapshotConfig, config.allocator, source);
-            if (config.snapshot.path) |path| config.allocator.free(path);
-            config.snapshot = snapshot;
-            continue;
-        }
-        if (std.mem.eql(u8, field_name, "log")) {
-            config.log = try parseSection(LogConfig, config.allocator, source);
-            continue;
-        }
-        if (std.mem.eql(u8, field_name, "auth")) {
-            const auth = try parseSection(AuthConfig, config.allocator, source);
-            if (config.auth.path) |path| config.allocator.free(path);
-            config.auth = auth;
-            continue;
-        }
-
-        processField(
-            config,
-            &buf,
-            ast,
-            field_name,
-            field_idx,
-        ) catch continue;
-    }
+    return null;
 }
 
-fn parseSection(T: type, allocator: std.mem.Allocator, source: []const u8) !T {
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    var result = std.zon.parse.fromSlice(T, .{
-        .gpa = allocator,
-        .arena = arena,
-        .source = try arena.dupeSentinel(u8, source, 0),
-        .diagnostics = &diagnostics,
-    }) catch |err| {
-        if (err == error.ParseZon) std.debug.print("{f}", .{diagnostics.fmt(@typeName(T))});
-        return err;
-    };
-    if (T == SnapshotConfig) {
-        if (result.path) |path| {
-            if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
-                return error.InvalidSnapshotPath;
-            result.path = try allocator.dupe(u8, path);
-        }
-    }
-    if (T == AuthConfig) {
-        if (result.path) |path| {
-            if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null)
-                return error.InvalidAuthPath;
-            result.path = try allocator.dupe(u8, path);
-        }
-    }
-    return result;
+fn duplicateOptionalPath(allocator: std.mem.Allocator, path: ?[]const u8) !?[]const u8 {
+    const value = path orelse return null;
+    if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidPath;
+    return try allocator.dupe(u8, value);
 }
 
-/// Intermediate values decoded from ZON syntax before assignment to configuration.
-const Node = union(enum) {
-    /// Explicit null literal.
-    null,
-    /// Boolean literal value.
-    bool: bool,
-
-    /// Non-negative integer literal value.
-    int: u64,
-    /// Floating-point literal value.
-    float: f64,
-    /// Decoded string literal.
-    string: []const u8,
-    /// Name of an enum literal.
-    @"enum": []const u8,
-
-    /// Object members preserved by key during section parsing.
-    object: std.StringArrayHashMapUnmanaged(Node),
-    /// Empty object literal.
-    empty, // .{}
-};
-
-/// Decodes one root field, including nested objects and address lists.
-fn processField(
-    config: *Config,
-    buf: *[2]NodeIndex,
-    ast: std.zig.Ast,
-    field_name: []const u8,
-    field_idx: NodeIndex,
-) !void {
-    const allocator = config.allocator;
-
-    const field_index = @backingInt(field_idx);
-
-    if (ast.fullStructInit(buf, field_idx)) |v| {
-        var object = std.StringArrayHashMapUnmanaged(Node){};
-        defer {
-            object.clearAndFree(config.allocator);
-            object.deinit(config.allocator);
-        }
-
-        for (v.ast.fields) |i| {
-            const token_index = ast.firstToken(i) - 2;
-            const token_name = ast.tokenSlice(token_index);
-
-            const index = @backingInt(i);
-
-            const node = ast.nodes.get(index);
-
-            var timestamp: [40]u8 = undefined;
-            const t_size = utils.timestampf(&timestamp);
-
-            switch (node.tag) {
-                .number_literal => {
-                    const value = utils.parseNumber(ast, index);
-
-                    object.put(allocator, token_name, .{ .int = value.int }) catch |err| {
-                        std.debug.print(
-                            "ERROR [{s}] * Failed to put number literal into object: {any}\n",
-                            .{ timestamp[0..t_size], err },
-                        );
-                        continue;
-                    };
-                },
-                .string_literal => {
-                    const value = try utils.parseString(allocator, ast, index);
-
-                    object.put(allocator, token_name, .{ .string = value }) catch |err| {
-                        std.debug.print(
-                            "ERROR [{s}] * Failed to put string literal into object: {any}\n",
-                            .{ timestamp[0..t_size], err },
-                        );
-                        continue;
-                    };
-                },
-                .enum_literal => {
-                    const value = ast.tokenSlice(node.main_token);
-
-                    object.put(allocator, token_name, .{ .@"enum" = value }) catch |err| {
-                        std.debug.print(
-                            "ERROR [{s}] * Failed to put enum literal into object: {any}\n",
-                            .{ timestamp[0..t_size], err },
-                        );
-                        continue;
-                    };
-                },
-                .identifier => {
-                    const value: []const u8 = ast.tokenSlice(node.main_token);
-
-                    if (std.mem.eql(u8, value, "true")) {
-                        object.put(allocator, token_name, .{ .bool = true }) catch |err| {
-                            std.debug.print(
-                                "ERROR [{s}] * Failed to put identifier into object: {any}\n",
-                                .{ timestamp[0..t_size], err },
-                            );
-                            continue;
-                        };
-                    } else {
-                        object.put(allocator, token_name, .{ .bool = false }) catch |err| {
-                            std.debug.print(
-                                "ERROR [{s}] * Failed to put identifier into object: {any}\n",
-                                .{ timestamp[0..t_size], err },
-                            );
-                            continue;
-                        };
-                    }
-                },
-                else => {
-                    std.debug.print(
-                        "WARN [{s}] * Unsupported node tag: {s}, skipping\n",
-                        .{ timestamp[0..t_size], @tagName(node.tag) },
-                    );
-                    continue;
-                },
-            }
-        }
-
-        try assignFieldValue(config, field_name, object);
-
-        return;
-    }
-
-    if (ast.fullArrayInit(buf, field_idx)) |v| {
-        var result: std.array_list.Managed(Address) = .init(allocator);
-        errdefer result.deinit();
-
-        for (v.ast.elements) |v_idx| {
-            const index = @backingInt(v_idx);
-            const value = utils.parseString(
-                allocator,
-                ast,
-                index,
-            ) catch return;
-            defer allocator.free(value);
-
-            const parsed = Address.parseIp(
-                value,
-                config.address.getPort(),
-            ) catch |err| {
-                var timestamp: [40]u8 = undefined;
-                const t_size = utils.timestampf(&timestamp);
-                std.debug.print(
-                    "ERROR [{s}] * parsing {s} as network Address, {any}\n",
-                    .{ timestamp[0..t_size], value, err },
-                );
-                return;
-            };
-
-            try result.append(parsed);
-        }
-
-        try assignFieldValue(config, field_name, result);
-
-        return;
-    }
-
-    const info = ast.nodes.get(field_index);
-
-    try parseByNodeTag(
-        config,
-        allocator,
-        field_name,
-        ast,
-        info,
-        field_index,
-    );
-}
-
-/// Interprets a scalar AST node and forwards supported values for assignment.
-fn parseByNodeTag(
-    config: *Config,
-    allocator: std.mem.Allocator,
-    field_name: []const u8,
-    ast: std.zig.Ast,
-    node: std.zig.Ast.Node,
-    index: u32,
-) !void {
-    switch (node.tag) {
-        .number_literal => {
-            const value: std.zig.number_literal.Result = utils.parseNumber(ast, index);
-            switch (value) {
-                .failure => {
-                    var timestamp: [40]u8 = undefined;
-                    const t_size = utils.timestampf(&timestamp);
-                    std.debug.print(
-                        "ERROR [{s}] * Failed to parse number literal: {}\n",
-                        .{ timestamp[0..t_size], value.failure },
-                    );
-                    return;
-                },
-                else => try assignFieldValue(config, field_name, value.int),
-            }
-        },
-        .string_literal => {
-            const value: []const u8 = try utils.parseString(allocator, ast, index);
-            defer allocator.free(value);
-
-            return try assignFieldValue(config, field_name, value);
-        },
-        .enum_literal => {
-            const value: []const u8 = ast.tokenSlice(node.main_token);
-
-            return try assignFieldValue(config, field_name, value);
-        },
-        .identifier => {
-            const value: []const u8 = ast.tokenSlice(node.main_token);
-
-            if (std.mem.eql(u8, value, "true")) {
-                return try assignFieldValue(config, field_name, true);
-            } else {
-                return try assignFieldValue(config, field_name, false);
-            }
-        },
-        else => return,
-    }
-}
-
-/// Type-checks and applies a decoded value to the matching configuration setting.
-/// Unknown fields and mismatched value types are ignored; address parse failures are logged.
-fn assignFieldValue(config: *Config, field_name: []const u8, value: anytype) !void {
-    const config_field = std.meta.stringToEnum(ConfigField, field_name) orelse {
-        return;
-    };
-
-    switch (config_field) {
-        .address => {
-            if (@TypeOf(value) != []const u8) return;
-
-            const parsed = Address.parseIp(value, config.address.getPort()) catch |err| {
-                var timestamp: [40]u8 = undefined;
-                const t_size = utils.timestampf(&timestamp);
-                std.debug.print(
-                    "ERROR [{s}] * parsing {s} as network Address, {any}\n",
-                    .{ timestamp[0..t_size], value, err },
-                );
-                return;
-            };
-
-            config.address = parsed;
-        },
-        .port => {
-            if (@TypeOf(value) != u64) return;
-            config.address.setPort(@as(u16, @truncate(value)));
-        },
-        .max_clients => {
-            if (@TypeOf(value) != u64) return;
-            config.max_clients = value;
-        },
-        .max_memory => {
-            if (@TypeOf(value) != u64) return;
-            config.max_memory = value;
-        },
-        .max_request_size => {
-            if (@TypeOf(value) != u64) return;
-            config.max_request_size = value;
-        },
-        .workers => {
-            if (@TypeOf(value) != u64) return;
-            config.workers = value;
-        },
-        .client_buffer => {
-            if (@TypeOf(value) != u64) return;
-            config.client_buffer = value;
-        },
-        .log_network_payloads => {
-            if (@TypeOf(value) != bool) return;
-            config.log_network_payloads = value;
-        },
-        .memory => {
-            if (@TypeOf(value) != std.StringArrayHashMapUnmanaged(Node)) return;
-            var iterator = value.iterator();
-            while (iterator.next()) |item| {
-                const field = std.meta.stringToEnum(Memory.Fields, item.key_ptr.*) orelse {
-                    std.debug.print("Unknown memory field: {s}\n", .{item.key_ptr.*});
-                    continue;
-                };
-                const node = item.value_ptr.*;
-                if (node != .int) {
-                    std.debug.print("Invalid memory field type: {s}\n", .{item.key_ptr.*});
-                    continue;
-                }
-                switch (field) {
-                    .shard_count => config.memory.shard_count = @intCast(node.int),
-                    .default_capacity => config.memory.default_capacity = @intCast(node.int),
-                    .limit => config.memory.limit = @intCast(node.int),
-                }
-            }
-        },
-        .aof => {
-            var aof_config: AOFConfig = .{};
-
-            if (@TypeOf(value) != std.StringArrayHashMapUnmanaged(Node)) return;
-
-            var iterator = value.iterator();
-            while (iterator.next()) |item| {
-                const k = item.key_ptr.*;
-                const v = item.value_ptr.*;
-
-                const field = std.meta.stringToEnum(AOFConfig.Fields, k) orelse {
-                    std.debug.print("Unknown field: {s}\n", .{k});
-                    continue;
-                };
-
-                switch (field) {
-                    .flush_strategy => {
-                        if (std.meta.activeTag(v) != .@"enum") {
-                            std.debug.print("Unknown flush_strategy type: {any}\n", .{v});
-                            continue;
-                        }
-
-                        const strategy = std.meta.stringToEnum(AOFConfig.FlushStrategy, v.@"enum") orelse {
-                            std.debug.print("Unknown flush_strategy: {s}\n", .{v.string});
-                            continue;
-                        };
-
-                        aof_config.flush_strategy = strategy;
-                    },
-                    .path => {
-                        if (std.meta.activeTag(v) != .string) {
-                            std.debug.print("Unknown path type: {any}\n", .{v});
-                            continue;
-                        }
-
-                        aof_config.path = v.string;
-                    },
-                    .rewrite_percentage => {
-                        if (std.meta.activeTag(v) != .int) {
-                            std.debug.print("Unknown rewrite_percentage type: {any}\n", .{v});
-                            continue;
-                        }
-
-                        aof_config.rewrite_percentage = @truncate(v.int);
-                    },
-                    .rewrite_min_size => {
-                        if (std.meta.activeTag(v) != .int) {
-                            std.debug.print("Unknown rewrite_min_size type: {any}\n", .{v});
-                            continue;
-                        }
-
-                        aof_config.rewrite_min_size = @truncate(v.int);
-                    },
-                }
-            }
-
-            config.aof = aof_config;
-        },
-        .tls => {
-            var tls_config: TLSConfig = .{};
-
-            if (@TypeOf(value) != std.StringArrayHashMapUnmanaged(Node)) return;
-
-            var iterator = value.iterator();
-            while (iterator.next()) |item| {
-                const k = item.key_ptr.*;
-                const v = item.value_ptr.*;
-
-                var timestamp: [40]u8 = undefined;
-                const t_size = utils.timestampf(&timestamp);
-
-                const field = std.meta.stringToEnum(TLSConfig.Fields, k) orelse {
-                    std.debug.print("[ERROR {s}] Unknown field: {s}\n", .{ timestamp[0..t_size], k });
-                    continue;
-                };
-
-                switch (field) {
-                    .enabled => {
-                        if (std.meta.activeTag(v) != .bool) {
-                            std.debug.print("ERROR [{s}] Unknown enabled type: {any}\n", .{
-                                timestamp[0..t_size],
-                                v,
-                            });
-                            continue;
-                        }
-
-                        tls_config.enabled = v.bool;
-                    },
-                    .cert_path => {
-                        if (std.meta.activeTag(v) != .string) {
-                            std.debug.print("ERROR [{s}] Unknown cert_path type: {any}\n", .{
-                                timestamp[0..t_size],
-                                v,
-                            });
-                            continue;
-                        }
-
-                        tls_config.cert_path = v.string;
-                    },
-                    .key_path => {
-                        if (std.meta.activeTag(v) != .string) {
-                            std.debug.print("ERROR [{s}] Unknown key_path type: {any}\n", .{
-                                timestamp[0..t_size],
-                                v,
-                            });
-                            continue;
-                        }
-
-                        tls_config.key_path = v.string;
-                    },
-                    .ca_path => {
-                        switch (std.meta.activeTag(v)) {
-                            .null, .bool => tls_config.ca_path = null,
-                            .string => tls_config.ca_path = v.string,
-                            else => {
-                                std.debug.print("ERROR [{s}] Unknown ca_path type: {any}\n", .{
-                                    timestamp[0..t_size],
-                                    v,
-                                });
-                                continue;
-                            },
-                        }
-                    },
-                    .verify_mode => {
-                        if (std.meta.activeTag(v) != .@"enum") {
-                            std.debug.print("ERROR [{s}] Unknown verify_mode type: {any}\n", .{
-                                timestamp[0..t_size],
-                                v,
-                            });
-                            continue;
-                        }
-
-                        const verify_mode = std.meta.stringToEnum(TLSConfig.VerifyMode, v.@"enum") orelse {
-                            std.debug.print("ERROR [{s}] Unknown verify_mode: {s}\n", .{
-                                timestamp[0..t_size],
-                                v.string,
-                            });
-                            continue;
-                        };
-
-                        tls_config.verify_mode = verify_mode;
-                    },
-                }
-            }
-
-            config.tls = tls_config;
-        },
-        .whitelist => {
-            if (@TypeOf(value) != std.array_list.Managed(Address)) return;
-
-            const old_whitelist = config.whitelist;
-            defer old_whitelist.deinit();
-
-            config.whitelist = value;
-        },
-    }
+fn validate(config: Config) !void {
+    if (config.workers == 0) return error.InvalidWorkerCount;
+    if (config.max_clients == 0) return error.InvalidClientLimit;
+    if (config.client_buffer == 0) return error.InvalidClientBuffer;
+    if (config.memory.shard_count == 0) return error.InvalidShardCount;
+    try config.tls.validate();
 }

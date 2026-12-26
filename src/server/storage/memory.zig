@@ -31,6 +31,10 @@ pub fn put(self: *Memory, key: []const u8, value: types.ZType) !void {
     return self.fabric.put(key, value);
 }
 
+pub fn putAll(self: *Memory, entries: []const types.ZType) !void {
+    return self.fabric.putAll(entries);
+}
+
 pub const unixMillis = Fabric.unixMillis;
 
 pub fn putExpiring(self: *Memory, key: []const u8, value: types.ZType, deadline: i64) !void {

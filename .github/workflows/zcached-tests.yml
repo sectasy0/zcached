@@ -59,3 +59,18 @@ jobs:
 
       - name: Run ThreadSanitizer stress smoke test
         run: zig build -Dsanitize-thread=true test-race -- --stress-clients 16 --requests 100
+
+  tests-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: ./.github/actions/install
+
+      - name: Lint code
+        uses: ./.github/actions/lint
+
+      - name: Run Windows tests
+        run: zig build test

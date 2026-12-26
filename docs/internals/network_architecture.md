@@ -2,7 +2,8 @@
 
 This document describes the implemented network path, not a proposed design.
 The runtime uses a custom Zig 0.17.1 `std.Io` backend with cooperative fibers,
-kqueue on macOS, and io_uring on Linux. TLS uses OpenSSL memory BIOs; encrypted
+kqueue on macOS, io_uring on Linux, and a dedicated IOCP/overlapped WinSock
+reactor on Windows. TLS uses OpenSSL memory BIOs; encrypted
 socket traffic goes through the same reactor as plaintext traffic.
 
 ## Contents
@@ -24,9 +25,11 @@ socket traffic goes through the same reactor as plaintext traffic.
 | --- | --- | --- |
 | Process entry point | Creates the I/O backend and shared resources; installs signal handlers; coordinates teardown. | [main.zig](../../src/main.zig) |
 | Evented `std.Io` adapter | Owns fiber stacks, ready queue, timers, futures, groups, cancellation, futex waiters, and TCP operations. | [evented.zig](../../src/runtime/evented.zig) |
+| Evented scheduler | Owns stack allocation, ready queues, parking, cancellation and readiness dispatch. | [scheduler.zig](../../src/runtime/evented/scheduler.zig) |
+| Platform socket operations | Implement POSIX or Windows listen/connect/accept/read/write through shared scheduler hooks. | [posix.zig](../../src/runtime/evented/posix.zig), [windows.zig](../../src/runtime/evented/windows.zig) |
 | Runtime `Worker` | Owns the worker thread and its stable backend; initializes/destroys it on the owner thread and passes `std.Io` to the supplied entry function. | [io.zig](../../src/runtime/io.zig) |
-| Native reactor | One-shot descriptor readiness, bounded kernel waits, and stale-event suppression. | [reactor.zig](../../src/runtime/reactor.zig) |
-| Network `Server` | Supervises native worker threads and their accept tasks, owns their shared transport, checks access, and runs connection tasks. | [network/server.zig](../../src/server/network/server.zig) |
+| Native reactor | Common one-shot reactor with kqueue, io_uring, and IOCP state in one module. | [reactor.zig](../../src/runtime/reactor.zig) |
+| Network `Server` | Owns the single listener/acceptor, global admission, bounded worker inboxes, and worker supervision. | [network/server.zig](../../src/server/network/server.zig) |
 | `StreamServer` | Owns the listening socket and optional shared TLS context; binds, accepts, and upgrades streams. | [stream_server.zig](../../src/server/network/stream_server.zig) |
 | `Stream` / `StreamT` | Presents the same read/write/close API for plaintext and TLS; also exposes a buffered `std.Io.Reader` adapter. | [stream.zig](../../src/server/network/stream.zig) |
 | Socket adapter | Uses `std.Io.net.Stream.read` and `std.Io.operate` network operations; handles partial writes. | [socket.zig](../../src/server/network/socket.zig) |
@@ -49,7 +52,7 @@ flowchart TD
     Server["Network Server"]
     Transport["StreamServer: one listening socket + optional SSL_CTX"]
     Runtime["Worker runtime: backend lifetime + OS threads"]
-    Accept["network workers: accept task + semaphore + connection Group"]
+    Accept["main acceptor + global semaphore + worker inboxes"]
     Serve["one serve task per admitted connection"]
     Access["IP whitelist"]
     Stream["Stream: plaintext or TLS"]
@@ -62,8 +65,9 @@ flowchart TD
     Server -->|"control std.Io"| Transport
     Server --> Runtime
     Runtime -. owns .-> Backend
-    Runtime -->|"std.Io argument"| Accept
-    Accept -->|"std.Io argument"| Serve
+    Server --> Accept
+    Accept -->|"dispatch accepted stream"| Runtime
+    Runtime -->|"worker std.Io argument"| Serve
     Serve --> Access
     Serve -->|"stream carries std.Io"| Stream
     Serve --> Processor
@@ -112,28 +116,24 @@ The
 separate `zcached-io-tests` executable directly constructs `Evented`, so native
 backend coverage cannot accidentally be replaced by the testing backend.
 
-`Server.run` binds once, then starts `config.workers` runtime workers.
-`runWorker(io, server)` receives an already initialized handle and uses
-`std.Io.Group.concurrent` to run one accept task. These tasks accept from the
-**same** listening socket. Each
-accept task has a local `std.Io.Semaphore` and a local group of
-connection tasks. It cancels and waits for that group before returning, so the
-semaphore cannot disappear while a connection still references it.
+`Server.run` binds once, starts `config.workers` runtime workers, then accepts
+exclusively on the main control thread. Before each accept it acquires a permit
+from one global `admission` semaphore. The acceptor dispatches the accepted
+socket round-robin into bounded single-producer/single-consumer worker inboxes.
+Each worker runs one inbox consumer and owns a group of connection tasks. This
+is the only acceptance path on every platform.
 
 ```text
 main / Server.run
-  owns StreamServer
-  owns and joins runtime Worker objects
+  owns StreamServer + global admission
+  owns worker inboxes and joins runtime Worker objects
+  main accept fiber -> global admission -> StreamServer.accept -> inbox
     +-- runtime Worker #0: thread + Evented backend
-    |     runWorker(io, server) -> acceptConnections(server, io)
-    |     owns semaphore #0
-    |     owns connections Group #0
+    |     consumeConnections -> worker-owned connection Group
     |       +-- serve connection A
     |       +-- serve connection B
     +-- runtime Worker #1: thread + Evented backend
-    |     runWorker(io, server) -> acceptConnections(server, io)
-    |     owns semaphore #1
-    |     owns connections Group #1
+    |     consumeConnections -> worker-owned connection Group
     |       +-- serve connection C
     +-- ... up to config.workers OS worker threads
 
@@ -141,9 +141,10 @@ separate existing Agent drain thread
   consumes immediate log tasks and delayed AOF flush tasks
 ```
 
-Accept, connection, and worker-supervisor tasks are fibers on their worker's
-owner OS thread. A pending accept/read/write/handshake parks its fiber, not an
-OS thread. Different workers can execute commands in parallel across CPU cores;
+Accept runs on the main Evented backend. Worker consumer, connection, and
+supervisor tasks are fibers on their respective OS threads. A pending
+accept/read/write/handshake parks a fiber, not an OS thread. Different workers
+can execute commands in parallel across CPU cores;
 shared storage, AOF buffers, and background queues retain their locking. The
 main supervisor, existing Agent drain thread, and optional AOF rewrite thread
 remain separate. Without a rewrite, the normal process has `workers + 2` OS
@@ -162,7 +163,9 @@ accept/connect/read/write yield through the FIFO ready queue even when a
 syscall could complete immediately, allowing other fibers and deadlines to
 progress. Pure computation and synchronous filesystem calls can still delay
 that worker's reactor.
-The scheduler checks deadlines on each iteration but can run up to 32 ready
+Socket readiness uses a direct key-to-waiter index, so completions do not scan
+all live fibers. Deadlines are kept in a min-heap and can be selected in
+O(1); the scheduler can run up to 32 ready
 fibers between kernel readiness polls. An empty ready queue polls immediately.
 This amortizes zero-timeout kernel waits while retaining FIFO scheduling and
 bounded opportunities to discover socket readiness.
@@ -180,7 +183,7 @@ flowchart TD
     FIFO["FIFO ready fibers"]
     Call["nonblocking accept / connect / recvmsg / sendmsg"]
     Park["EAGAIN or pending connect: register fd + interest; park fiber"]
-    Kernel["macOS: kqueue EV_ONESHOT<br/>Linux: io_uring POLL_ADD / POLL_REMOVE"]
+    Kernel["macOS: kqueue EV_ONESHOT<br/>Linux: io_uring POLL_ADD / POLL_REMOVE<br/>Windows: IOCP + overlapped AcceptEx/WSARecv/WSASend/ConnectEx"]
     Scheduler["scheduler: readiness + deadlines + queued wakeups"]
     Cancel["cancel request / futex wake from Agent thread"]
     Pipe["nonblocking wake pipe"]
@@ -240,10 +243,12 @@ Task arguments/results are separate allocator-owned copies; their referenced
 payloads remain governed by the existing caller/queue ownership rules. Active
 groups do not retain stacks from completed connection tasks.
 
-Readiness dispatch and deadline selection currently scan parked fibers. This
-is not an O(1) per-event completion-pointer dispatcher; high connection counts
-still need measurement. The backend currently supports macOS/Linux on aarch64
-and x86_64. Linux requires usable io_uring with `NODROP` and `EXT_ARG` support;
+`scheduler.State` owns the live-fiber list, FIFO ready queue, wake pipe,
+socket-waiter index, and deadline heap. Readiness dispatch is O(1) per key plus the number of waiters on that key, and
+deadline insertion/removal is logarithmic. Future/group completion still uses
+scans and high connection counts still need measurement. The backend currently supports macOS/Linux on aarch64
+and x86_64 plus native Windows x86_64/aarch64 plaintext and TLS networking. Linux
+requires usable io_uring with `NODROP` and `EXT_ARG` support;
 denial by seccomp or unsupported features is an explicit startup error. There
 is no fallback to Threaded network tasks or epoll.
 
@@ -272,18 +277,20 @@ not their underlying byte buffers.
 sequenceDiagram
     participant Run as Server.run
     participant Runtime as runtime Worker
-    participant Accept as acceptConnections
+    participant Accept as main acceptAndDispatch
+    participant Queue as worker inbox
     participant IO as std.Io / socket
     participant Serve as serve
     participant TLS as OpenSSL memory BIOs
     participant Proc as Processor / Memory
     Run->>IO: bind + listen once
     Run->>Runtime: start worker; await backend initialization
-    Runtime->>Accept: pass std.Io; start local accept task
-    Accept->>Accept: wait for local semaphore permit
+    Runtime->>Queue: start worker inbox consumer
+    Accept->>Accept: wait for global semaphore permit
     Accept->>IO: accept
     IO-->>Accept: stream carrying std.Io + peer address
-    Accept->>Serve: connections.concurrent(io, serve, server + io + stream)
+    Accept->>Queue: round-robin dispatch
+    Queue->>Serve: connections.concurrent(io, serve, server + worker io + stream)
     Serve->>Serve: verify IP whitelist
     opt TLS compiled in and enabled in config
         Serve->>TLS: upgrade + handshake through std.Io
@@ -417,11 +424,11 @@ total memory, particularly large TX batches and retained capacities.
 
 The application backing allocator is `std.heap.smp_allocator` in ReleaseFast
 and ReleaseSmall; Debug and ReleaseSafe retain debug allocators and leak checks.
-Each database shard owns a separate `std.heap.DebugAllocator` heap, with
-requested-byte accounting enabled and synchronization provided by its shard
-lock. Fabric sums these counters for the global database limit. Unlimited
-writes only lock their target shard; limit-enabled writes also coordinate the
-usage check through Fabric's limit mutex.
+Each database shard owns a separate `std.heap.DebugAllocator` heap, wrapped
+by a shared-budget allocator. Every allocation, resize, remap, and free updates
+one atomic requested-byte counter with a compare-exchange reservation. Writes
+on independent shards therefore remain concurrent; no Fabric-wide mutation
+mutex is used. The shard lock still protects that shard's map and owned values.
 
 Logging queues, database allocations, AOF buffers, and kernel socket buffers
 are additional memory consumers. `.memory.limit` (falling back to
@@ -480,16 +487,16 @@ production client security policy.
 
 | Control | Implemented meaning |
 | --- | --- |
-| `workers` | Number of OS worker threads, each with its own reactor and one accept loop on the shared listening socket; default 4. |
-| `max_clients` | Permits **per accept loop**; default 512. Idle connections and unfinished handshakes retain permits. |
-| Aggregate admitted connections | At most `workers * max_clients` connection tasks, not a single global semaphore. Distribution among accept loops is not guaranteed fair. |
+| `workers` | Number of OS worker threads, each with its own reactor and a bounded connection inbox; default 4. |
+| `max_clients` | Global active-connection permits owned by the main acceptor; default 512. Idle connections, queued sockets, and unfinished handshakes retain permits. |
+| Aggregate admitted connections | At most `max_clients` accepted sockets globally, including worker-inbox entries, pending TLS handshakes, and active connections. The main acceptor distributes round-robin. |
 | Listen backlog | Requested `StreamServer.Options.kernel_backlog` defaults to 128; the OS may apply its own limits. It is not the number of active application tasks. |
 | Read chunk | Starts at `CLIENT_BUFFER = 4096`, doubles after full reads up to 64 KiB, and is retained for later reads. `config.client_buffer` is not used to size it. |
 | `max_request_size` | Caps unread receive bytes before committing a read; default 10 MiB. Consumed prefixes do not count. Several pipelined frames can count against it together. |
 | `max_pipeline_commands` | Stops a processing batch after 256 commands by default and lets the server flush replies before continuing with the remaining pipeline. |
 | `max_pending_response_bytes` | Flushes a response batch after the 1 MiB threshold by default. A batch can exceed the threshold by at most one encoded response. |
 | `max_response_bytes` | Rejects one reply larger than 8 MiB before serializing it, using `RESPONSE_TOO_LARGE`. |
-| Timeouts | No application-level read, write, idle-client, or TLS-handshake deadline. |
+| Timeouts | Idle reads, incomplete request framing, authentication, and TLS handshake use configured deadlines. Writes remain bounded by normal task cancellation. |
 | Background queue | Dynamic immediate FIFO and delayed priority queue; its test capacity hook is not production admission control. |
 
 The actual receive-size check is
@@ -500,9 +507,11 @@ at most the threshold plus one permitted response, plus small error replies.
 are also rejected when their declared count cannot fit in the bytes remaining
 in the frame, avoiding oversized parser allocations.
 
-An accept loop reserves a permit **before** accepting, so it may reserve one
-while waiting for the next connection. Connections that complete the TCP
-handshake can remain in the OS backlog until a permit is available.
+The main acceptor never executes TLS or request processing. It accepts a socket,
+copies it into the selected worker inbox, and wakes that worker. The global
+permit was acquired before accept and remains owned by the connection through
+inbox, handshake, processing, and close. A queued socket consumes both inbox
+capacity and one global active-client permit.
 
 A slow reader blocks that connection's `writeAll`; its permit remains occupied
 and the task does not read more requests until its pending response is sent.
@@ -529,21 +538,22 @@ not an unconditional latency guarantee.
 
 ### Shutdown order
 
-SIGINT and SIGTERM only clear the atomic running flag. The main and worker
-supervisors check it with a 100 ms sleep. Each worker cancels its accept group,
-interrupting blocked network operations, and the accept task cancels its
-connection group. The main supervisor joins every started worker before
-destroying the shared listener or TLS context, including partial startup failure.
+SIGINT and SIGTERM only clear the atomic running flag. The main acceptor checks
+it through a bounded accept select, while worker supervisors check it with a
+100 ms sleep. The worker inbox consumers stop, cancel their connection groups,
+and wait for every serve task. The main supervisor joins every started worker
+before destroying the listener or TLS context, including partial startup
+failure.
 
 ```text
 signal -> running = false
-  -> Server.run leaves its supervisor loop
-  -> each worker cancels/waits its accept task
-       -> each accept task cancels/waits its connection tasks
+  -> main acceptAndDispatch exits; accepted streams still in inboxes are drained
+  -> each worker cancels/waits its inbox consumer
+       -> worker connection group cancels/waits each connection task
             -> Processor arenas freed
             -> Connection buffers freed
             -> TLS state freed + accepted socket closed
-            -> semaphore permit returned
+            -> global semaphore permit returned
   -> worker backends destroyed on their owner threads; worker threads joined
   -> StreamServer listening socket + shared TLS context destroyed
   -> AOF scheduled flush canceled; running callback awaited
@@ -581,14 +591,15 @@ The following points are important when interpreting the architecture:
    response payloads. Multi-key reads are not transactional snapshots.
 3. **There is no transaction spanning database mutation and AOF append.**
    Commands mutate memory and then append their persistence representation.
-   An AOF error does not imply that the memory change was rolled back.
-4. **`everysec` is best-effort scheduling, not a durability deadline.**
-   Due recurring work has priority over ready FIFO tasks, but a running callback
-   can still delay the Agent. Pending AOF bytes are never shortened to enforce
-   a retention threshold; oversized capacity is released only after a successful
-   flush. `flushLocked` writes bytes to the file but does not issue `fsync`;
-   a successful response or flush must not be described as guaranteed
-   stable-storage persistence. AOF rewrite still uses its separate thread.
+   Any append failure clears the global running flag, so the process stops
+   accepting work instead of continuing after a known durability failure.
+   Startup AOF replay is separate: all journal commands are applied to staged
+   storage, and the staging Fabric is installed only after the complete replay
+   succeeds. A malformed journal leaves the pre-replay memory unchanged.
+4. **`everysec` is a scheduling policy, not a durability deadline.**
+   A periodic flush error also clears the running flag. Pending AOF bytes are
+   retained until write and sync succeed; successful flushes call the native
+   sync operation. AOF rewrite still uses its separate thread.
 5. **Logging is on the data path.** Every complete request and successful
    encoded response is copied into an owned record. The Agent escapes and
    formats it, caching the second-resolution timestamp, and writes roughly

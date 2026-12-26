@@ -17,6 +17,50 @@ transport: StreamServer,
 context: Context,
 /// Allocator used for workers, connections, and request processors.
 allocator: std.mem.Allocator,
+/// Global client admission budget owned by the main acceptor.
+admission: std.Io.Semaphore,
+failed: std.atomic.Value(bool) = .init(false),
+
+const WorkerInbound = struct {
+    allocator: std.mem.Allocator,
+    capacity: usize,
+    storage: []StreamServer.Connection,
+    head: std.atomic.Value(usize) = .init(0),
+    tail: std.atomic.Value(usize) = .init(0),
+    available: std.Io.Semaphore = .{},
+
+    fn init(allocator: std.mem.Allocator, capacity: usize) !WorkerInbound {
+        return .{
+            .allocator = allocator,
+            .capacity = capacity,
+            .storage = try allocator.alloc(StreamServer.Connection, capacity),
+        };
+    }
+
+    fn deinit(self: *WorkerInbound) void {
+        self.allocator.free(self.storage);
+    }
+
+    fn tryPush(self: *WorkerInbound, connection: StreamServer.Connection, io: std.Io) bool {
+        const head = self.head.load(.acquire);
+        const tail = self.tail.load(.acquire);
+        const next = if (head + 1 == self.capacity) 0 else head + 1;
+        if (next == tail) return false;
+        self.storage[head] = connection;
+        self.head.store(next, .release);
+        self.available.post(io);
+        return true;
+    }
+
+    fn pop(self: *WorkerInbound) ?StreamServer.Connection {
+        const tail = self.tail.load(.acquire);
+        const head = self.head.load(.acquire);
+        if (tail == head) return null;
+        const result = self.storage[tail];
+        self.tail.store(if (tail + 1 == self.capacity) 0 else tail + 1, .release);
+        return result;
+    }
+};
 
 /// Validates worker limits and initializes the TCP/TLS transport.
 pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server {
@@ -33,11 +77,12 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server 
         }),
         .context = context,
         .allocator = allocator,
+        .admission = .{ .permits = context.config.max_clients },
     };
 }
 
 /// Starts the listener and worker runtimes, then joins started workers on shutdown.
-pub fn run(self: *Server, io: std.Io) void {
+pub fn run(self: *Server, io: std.Io) !void {
     self.context.resources.logger.info("# starting zcached server on tcp://{any} | workers={}", .{
         self.context.config.address,
         self.context.config.workers,
@@ -47,28 +92,52 @@ pub fn run(self: *Server, io: std.Io) void {
             "# startup failed: listener on tcp://{any}: {any}",
             .{ self.context.config.address, err },
         );
-        return;
+        return err;
     };
 
     const workers = self.allocator.alloc(runtime_io.Worker, self.context.config.workers) catch |err| {
         self.context.resources.logger.err("# failed to allocate server workers: {any}", .{err});
-        return;
+        return error.OutOfMemory;
     };
     defer self.allocator.free(workers);
+    const queues = self.allocator.alloc(WorkerInbound, workers.len) catch |err| {
+        self.context.resources.logger.err("# failed to allocate worker inboxes: {any}", .{err});
+        return error.OutOfMemory;
+    };
+    defer self.allocator.free(queues);
+    var initialized: usize = 0;
+    defer for (queues[0..initialized]) |*queue| queue.deinit();
+    const queue_capacity = std.math.divCeil(usize, self.context.config.max_clients, workers.len) catch unreachable;
+    for (queues) |*queue| {
+        const capacity = std.math.add(usize, queue_capacity, 1) catch {
+            self.context.resources.logger.err("# worker inbox capacity overflow", .{});
+            return error.CapacityOverflow;
+        };
+        queue.* = WorkerInbound.init(self.allocator, capacity) catch |err| {
+            self.context.resources.logger.err("# failed to initialize worker inbox: {any}", .{err});
+            return err;
+        };
+        initialized += 1;
+    }
     var started: usize = 0;
     defer {
         self.context.running.store(false, .seq_cst);
         for (workers[0..started]) |*worker| worker.join();
     }
 
-    for (workers) |*worker| {
+    for (workers, 0..) |*worker, worker_index| {
         worker.* = .{};
-        worker.start(io, self.allocator, runWorker, .{self}) catch |err| {
+        worker.start(
+            io,
+            self.allocator,
+            runWorker,
+            .{ self, &queues[worker_index] },
+        ) catch |err| {
             self.context.resources.logger.err(
                 "# startup failed: worker {}/{} runtime: {any}",
                 .{ started + 1, self.context.config.workers, err },
             );
-            return;
+            return err;
         };
         started += 1;
     }
@@ -81,55 +150,130 @@ pub fn run(self: *Server, io: std.Io) void {
         },
     );
 
-    while (self.context.running.load(.seq_cst)) {
-        io.sleep(.fromMilliseconds(100), .awake) catch |err| {
-            self.context.resources.logger.err("# supervisor stopped: sleep failed: {any}", .{err});
-            return;
-        };
+    self.acceptAndDispatch(io, queues);
+    for (queues) |*queue| queue.available.post(io);
+    for (workers[0..started]) |*worker| worker.join();
+    started = 0;
+    for (queues) |*queue| {
+        while (queue.pop()) |connection| {
+            var stream = connection.stream;
+            stream.close();
+            self.admission.post(io);
+        }
     }
 
     self.context.resources.logger.info("# zcached shutting down; stopping network workers", .{});
+    if (self.failed.load(.acquire)) return error.WorkerFailed;
 }
 
 /// Runs the per-worker accept task and supervises it until shutdown.
-fn runWorker(io: std.Io, self: *Server) void {
+fn runWorker(io: std.Io, self: *Server, inbound: *WorkerInbound) void {
     var listener: std.Io.Group = .init;
     defer listener.cancel(io);
-    listener.concurrent(io, acceptConnections, .{ self, io }) catch |err| {
-        self.context.resources.logger.err("# failed to start worker listener: {any}", .{err});
+    listener.concurrent(io, consumeConnections, .{ self, io, inbound }) catch |err| {
+        self.context.resources.logger.err("# failed to start worker consumer: {any}", .{err});
         self.context.running.store(false, .seq_cst);
+        self.failed.store(true, .release);
         return;
     };
     while (self.context.running.load(.seq_cst)) {
         io.sleep(.fromMilliseconds(100), .awake) catch |err| {
             self.context.resources.logger.err("# worker supervisor sleep failed: {any}", .{err});
             self.context.running.store(false, .seq_cst);
+            self.failed.store(true, .release);
             return;
         };
     }
 }
 
-/// Accepts clients concurrently while limiting active connections with a semaphore.
-pub fn acceptConnections(self: *Server, io: std.Io) std.Io.Cancelable!void {
-    var slots: std.Io.Semaphore = .{ .permits = self.context.config.max_clients };
-    var connections: std.Io.Group = .init;
-    defer connections.cancel(io);
-
+fn acceptAndDispatch(self: *Server, io: std.Io, queues: []WorkerInbound) void {
+    defer self.context.running.store(false, .seq_cst);
+    const Result = union(enum) {
+        accepted: std.Io.net.Server.AcceptError!StreamServer.Connection,
+        tick: std.Io.Cancelable!void,
+    };
+    var next_worker: usize = 0;
     while (self.context.running.load(.seq_cst)) {
-        try slots.wait(io);
-        const incoming = self.transport.accept(io) catch |err| {
-            slots.post(io);
-            if (err == error.Canceled) return error.Canceled;
-            if (err == error.ConnectionAborted) continue;
-            self.context.resources.logger.err("# accept failed: {any}", .{err});
+        self.admission.wait(io) catch |err| {
+            if (err == error.Canceled) return;
+            self.context.resources.logger.err("# admission wait failed: {any}", .{err});
             self.context.running.store(false, .seq_cst);
+            self.failed.store(true, .release);
             return;
         };
-
-        connections.concurrent(io, serve, .{ self, io, incoming, &slots }) catch |err| {
-            var stream = incoming.stream;
+        var results: [2]Result = undefined;
+        var select = std.Io.Select(Result).init(io, &results);
+        defer select.cancelDiscard();
+        select.concurrent(.accepted, StreamServer.accept, .{ &self.transport, io }) catch |err| {
+            self.admission.post(io);
+            self.context.resources.logger.err("# failed to schedule accept: {any}", .{err});
+            self.context.running.store(false, .seq_cst);
+            self.failed.store(true, .release);
+            return;
+        };
+        select.concurrent(.tick, std.Io.sleep, .{ io, .fromMilliseconds(100), .awake }) catch |err| {
+            self.admission.post(io);
+            self.context.resources.logger.err("# failed to schedule accept timeout: {any}", .{err});
+            self.context.running.store(false, .seq_cst);
+            self.failed.store(true, .release);
+            return;
+        };
+        const event = select.await() catch |err| {
+            self.admission.post(io);
+            self.context.resources.logger.err("# acceptor wait failed: {any}", .{err});
+            self.context.running.store(false, .seq_cst);
+            self.failed.store(true, .release);
+            return;
+        };
+        const connection = switch (event) {
+            .accepted => |result| result catch |err| {
+                self.admission.post(io);
+                if (err == error.Canceled) return;
+                if (err == error.ConnectionAborted) continue;
+                self.context.resources.logger.err("# accept failed: {any}", .{err});
+                self.context.running.store(false, .seq_cst);
+                self.failed.store(true, .release);
+                return;
+            },
+            .tick => |result| {
+                self.admission.post(io);
+                result catch |err| {
+                    if (err == error.Canceled) return;
+                };
+                continue;
+            },
+        };
+        var dispatched = false;
+        for (0..queues.len) |_| {
+            if (queues[next_worker].tryPush(connection, io)) {
+                dispatched = true;
+                next_worker = (next_worker + 1) % queues.len;
+                break;
+            }
+            next_worker = (next_worker + 1) % queues.len;
+        }
+        if (!dispatched) {
+            var stream = connection.stream;
             stream.close();
-            slots.post(io);
+            self.admission.post(io);
+            self.context.resources.logger.warn("# accepted connection dropped: all worker inboxes are full", .{});
+        }
+    }
+}
+
+fn consumeConnections(self: *Server, io: std.Io, inbound: *WorkerInbound) std.Io.Cancelable!void {
+    var connections: std.Io.Group = .init;
+    defer connections.cancel(io);
+    while (self.context.running.load(.seq_cst)) {
+        try inbound.available.wait(io);
+        if (!self.context.running.load(.seq_cst)) break;
+        const connection = inbound.pop() orelse continue;
+        var accepted = connection;
+        accepted.stream.io = io;
+        connections.concurrent(io, serve, .{ self, io, accepted }) catch |err| {
+            var stream = accepted.stream;
+            stream.close();
+            self.admission.post(io);
             if (err == error.Canceled) return error.Canceled;
             self.context.resources.logger.err("# failed to start connection task: {any}", .{err});
         };
@@ -137,10 +281,10 @@ pub fn acceptConnections(self: *Server, io: std.Io) std.Io.Cancelable!void {
 }
 
 /// Applies access and TLS checks, then processes framed requests until the client closes.
-fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection, slots: *std.Io.Semaphore) std.Io.Cancelable!void {
+fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Cancelable!void {
     const deadline = @import("socket.zig").deadline;
     const network = self.context.config.network;
-    defer slots.post(io);
+    defer self.admission.post(io);
     var accepted = incoming;
     defer accepted.stream.close();
 

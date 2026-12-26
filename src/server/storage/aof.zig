@@ -221,21 +221,27 @@ pub fn start(self: *Self) !void {
 /// Scheduled callback that flushes pending bytes and logs failures.
 fn flushQueued(self: *Self) void {
     self.flush() catch |err| {
+        self.context.running.store(false, .release);
         self.context.resources.logger.err("# failed to flush AOF file: {any}", .{err});
     };
 }
 
 /// Replays terminated journal records into memory without recursively journaling them.
 /// An incomplete tail is truncated before new records can be appended.
-/// Malformed records are skipped; file, allocation, and protocol initialization failures propagate.
+/// Malformed records reject the entire replay; the live memory remains unchanged.
 pub fn replay(self: *Self) !void {
     if (self.strategy == .no) return;
 
     const memory = self.context.resources.memory;
-    memory.fabric.replaying = true;
-    defer {
-        memory.fabric.replaying = false;
-        memory.purgeExpired();
+    var staged = try @import("memory.zig").init(self.allocator, memory.config, memory.persister);
+    defer staged.deinit();
+    staged.fabric.replaying = true;
+    for (memory.fabric.shards) |*source_shard| {
+        source_shard.lock.lockShared();
+        defer source_shard.lock.unlockShared();
+        var iterator = source_shard.map.iterator();
+        while (iterator.next()) |entry|
+            try staged.putExpiring(entry.key_ptr.*, entry.value_ptr.value, entry.value_ptr.expired_at);
     }
 
     const journal = try fs.cwd().openFile(self.path, .{ .mode = .read_only });
@@ -263,6 +269,7 @@ pub fn replay(self: *Self) !void {
 
     var replay_context = self.context;
     replay_context.resources.aof = null;
+    replay_context.resources.memory = &staged;
     var handler: Commands.Handler = .init(self.allocator, replay_context);
     handler.replaying = true;
 
@@ -294,8 +301,8 @@ pub fn replay(self: *Self) !void {
             if (error.EndOfStream == err) {
                 break;
             }
-            malformed_commands += 1;
-            continue;
+            self.context.resources.logger.err("# invalid record framing in AOF replay", .{});
+            return error.InvalidFile;
         };
 
         defer self.allocator.free(command_bytes);
@@ -303,26 +310,33 @@ pub fn replay(self: *Self) !void {
 
         var command_stream = fixed_buffer_stream.fixedBufferStream(command_bytes);
         const command_set = protocol.serialize(command_stream.reader()) catch {
-            malformed_commands += 1;
-            continue;
+            self.context.resources.logger.err("# malformed complete record in AOF replay", .{});
+            return error.InvalidFile;
         };
 
         if (std.meta.activeTag(command_set) != .array) {
-            malformed_commands += 1;
-            continue;
+            var invalid = command_set;
+            types.ztype_free(&invalid, self.allocator);
+            self.context.resources.logger.err("# non-array record in AOF replay", .{});
+            return error.InvalidFile;
         }
 
         defer command_set.array.deinit();
 
         var cmd_result = handler.process(&command_set.array);
         if (cmd_result != .ok) {
-            malformed_commands += 1;
-            continue;
+            self.context.resources.logger.err("# invalid command in AOF replay: {any}", .{cmd_result.err});
+            return error.InvalidFile;
         }
 
         defer handler.free(&command_set.array, &cmd_result);
         replayed_commands += 1;
     }
+    staged.fabric.replaying = false;
+    staged.purgeExpired();
+    const installed = memory.fabric;
+    memory.fabric = staged.fabric;
+    staged.fabric = installed;
 
     self.context.resources.logger.log(
         .Info,

@@ -1,6 +1,7 @@
 //! Defines executable, test, install, benchmark, and profiling steps for zcached.
 
 const std = @import("std");
+const version = @import("src/version.zig");
 
 comptime {
     if (@import("builtin").zig_version.order(.{ .major = 0, .minor = 17, .patch = 1 }) == .lt) {
@@ -13,6 +14,7 @@ comptime {
 /// are installed only when `-Dtls-enabled` is selected.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
+    const is_windows = target.result.os.tag == .windows;
     const optimize = b.standardOptimizeOption(.{});
     const tls_enabled = b.option(bool, "tls-enabled", "Enable TLS") orelse false;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Enable ThreadSanitizer") orelse false;
@@ -30,6 +32,18 @@ pub fn build(b: *std.Build) void {
     openssl_headers.linkSystemLibrary("ssl", .{});
     openssl_headers.linkSystemLibrary("crypto", .{});
     const openssl = openssl_headers.createModule();
+    const tls_openssl = b.createModule(.{
+        .root_source_file = b.path("src/tls/openssl.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    if (!is_windows) tls_openssl.addImport("openssl", openssl);
+    const tls_stream = b.createModule(.{
+        .root_source_file = b.path("src/tls/stream.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "openssl", .module = tls_openssl }},
+    });
     const client_headers = b.addTranslateC(.{
         .root_source_file = b.path("include/zcached.h"),
         .target = target,
@@ -120,9 +134,15 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    client.addImport("openssl", openssl);
-    client.linkSystemLibrary("ssl", .{});
-    client.linkSystemLibrary("crypto", .{});
+    if (!is_windows) {
+        client.linkSystemLibrary("ssl", .{});
+        client.linkSystemLibrary("crypto", .{});
+    } else {
+        runtime_io.linkSystemLibrary("ws2_32", .{});
+        runtime_io.linkSystemLibrary("mswsock", .{});
+    }
+    client.addImport("tls_openssl", tls_openssl);
+    client.addImport("tls_stream", tls_stream);
     client.sanitize_thread = sanitize_thread;
     const reliability = b.addExecutable(.{
         .name = "zcached-reliability",
@@ -137,7 +157,11 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    const client_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0 };
+    const client_version: std.SemanticVersion = .{
+        .major = version.major,
+        .minor = version.minor,
+        .patch = version.patch,
+    };
     const client_static = b.addLibrary(.{
         .name = "zcached",
         .linkage = .static,
@@ -169,7 +193,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const install_client_static = b.addInstallArtifact(client_static, .{
-        .dest_sub_path = "libzcached-0.1.0.a",
+        .dest_sub_path = if (is_windows) "libzcached-1.0.0.lib" else "libzcached-1.0.0.a",
     });
     const install_client_shared = b.addInstallArtifact(client_shared, .{});
     const install_client_header = b.addInstallFile(b.path("include/zcached.h"), "include/zcached.h");
@@ -219,8 +243,16 @@ pub fn build(b: *std.Build) void {
         module.addOptions("build_options", options);
     }
     exe_tls.root_module.addOptions("build_options", tls_options);
-    exe_tls.root_module.addImport("openssl", openssl);
-    server.addImport("openssl", openssl);
+    if (!is_windows) {
+        exe_tls.root_module.linkSystemLibrary("ssl", .{});
+        exe_tls.root_module.linkSystemLibrary("crypto", .{});
+    }
+    server.addImport("tls_openssl", tls_openssl);
+    server.addImport("tls_stream", tls_stream);
+    for ([_]*std.Build.Module{ exe.root_module, exe_tls.root_module, e2e.root_module, unit_tests.root_module }) |module| {
+        module.addImport("tls_openssl", tls_openssl);
+        module.addImport("tls_stream", tls_stream);
+    }
     e2e.root_module.addImport("server", server);
 
     for ([_]*std.Build.Module{ exe.root_module, exe_tls.root_module, e2e.root_module, unit_tests.root_module }) |module| {
@@ -229,13 +261,17 @@ pub fn build(b: *std.Build) void {
     }
     reliability.root_module.sanitize_thread = sanitize_thread;
     for ([_]*std.Build.Module{ runtime_io, fs, sync }) |module| module.sanitize_thread = sanitize_thread;
-    for ([_]*std.Build.Module{ exe_tls.root_module, e2e.root_module }) |module| {
-        module.linkSystemLibrary("ssl", .{});
-        module.linkSystemLibrary("crypto", .{});
+    if (!is_windows) {
+        for ([_]*std.Build.Module{ exe_tls.root_module, e2e.root_module }) |module| {
+            module.linkSystemLibrary("ssl", .{});
+            module.linkSystemLibrary("crypto", .{});
+        }
     }
     if (tls_enabled) {
-        unit_tests.root_module.linkSystemLibrary("crypto", .{});
-        unit_tests.root_module.linkSystemLibrary("ssl", .{});
+        if (!is_windows) {
+            unit_tests.root_module.linkSystemLibrary("crypto", .{});
+            unit_tests.root_module.linkSystemLibrary("ssl", .{});
+        }
         b.installArtifact(exe_tls);
     }
 
@@ -368,4 +404,17 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_client_tests.step);
     test_step.dependOn(&run_capi_tests.step);
     b.step("test-io", "Run native I/O backend tests").dependOn(&run_io_tests.step);
+    const compile_windows_tests = b.step("test-windows", "Compile Windows server and client tests");
+    if (!is_windows) {
+        compile_windows_tests.dependOn(&b.addFail("test-windows requires a Windows -Dtarget").step);
+    } else {
+        compile_windows_tests.dependOn(&unit_tests.step);
+        compile_windows_tests.dependOn(&io_tests.step);
+        compile_windows_tests.dependOn(&client_tests.step);
+        compile_windows_tests.dependOn(&capi_tests.step);
+        compile_windows_tests.dependOn(&cli_tests.step);
+        compile_windows_tests.dependOn(&e2e.step);
+        compile_windows_tests.dependOn(&client_integration.step);
+        compile_windows_tests.dependOn(&reliability.step);
+    }
 }

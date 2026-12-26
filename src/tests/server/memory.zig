@@ -25,7 +25,7 @@ test "fabric routes to independently owned heaps and aggregates all shards" {
         try fabric.put(key, .{ .str = "value" });
         try std.testing.expectEqual(@as(u32, 1), shard.map.count());
         try std.testing.expectEqual(@as(usize, 5), try fabric.valueSize(key));
-        try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&shard.heap)), shard.map.allocator.ptr);
+        try std.testing.expectEqual(@as(*anyopaque, @ptrCast(shard)), shard.map.allocator.ptr);
         if (index > 0) try std.testing.expect(shard.map.allocator.ptr != fabric.shards[0].map.allocator.ptr);
     }
     try std.testing.expectEqual(@as(usize, 3), fabric.size());
@@ -319,6 +319,21 @@ test "should return error.MemoryLimitExceeded" {
 
     fixture.memory.?.fabric.limit = fixture.memory.?.fabric.memoryUsed();
     try std.testing.expectEqual(fixture.memory.?.put("test key", value), error.MemoryLimitExceeded);
+}
+
+test "memory limit rejects a single allocation that would exceed the remaining capacity" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+
+    const memory = &fixture.memory.?;
+    try memory.put("existing", .{ .str = "small" });
+    const before = memory.memoryUsed();
+    memory.fabric.limit = before + 8;
+
+    try std.testing.expectError(error.MemoryLimitExceeded, memory.put("oversized", .{ .str = "this value cannot fit" }));
+    try std.testing.expectError(error.NotFound, memory.get("oversized"));
+    try std.testing.expect(memory.memoryUsed() <= memory.fabric.limit);
 }
 
 test "should not return error.MemoryLimitExceed when max but deleted some" {

@@ -33,6 +33,11 @@ the only newly validated save.
 The current AOF format is **AOF v1**. It is intentionally headerless for
 compatibility with existing files. It consists of serialized command arrays,
 each terminated by the byte `0x03`. An empty file is a valid empty journal.
+Mutation records are encoded and allocated before changing memory. A failed
+preflight therefore leaves storage untouched. A commit or flush failure is
+fatal: the server rejects the command and begins shutdown instead of continuing
+with a RAM/AOF divergence. Multi-key `MSET` stages all values and reserves all
+destination shard capacity before installing any key.
 
 An AOF rewrite creates a full-state baseline beginning with `FLUSH`, followed
 by `SET` records for stored values. Values with an expiry use the `PXAT`

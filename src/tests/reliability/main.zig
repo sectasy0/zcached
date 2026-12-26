@@ -389,9 +389,14 @@ fn createConfig(io: Io, root: []const u8, port: u16) !void {
 
 fn stopServer(io: Io, process: *std.process.Child) !void {
     const pid = process.id orelse return;
-    try std.posix.kill(pid, .TERM);
+    if (@import("builtin").os.tag == .windows) {
+        process.kill(io);
+    } else {
+        try std.posix.kill(pid, .TERM);
+    }
     const term = try process.wait(io);
-    if (term != .exited or term.exited != 0) return error.ServerExitedUncleanly;
+    if (@import("builtin").os.tag != .windows and (term != .exited or term.exited != 0))
+        return error.ServerExitedUncleanly;
 }
 
 fn expectMemoryBounded(result: WorkloadResult, max_growth_mib: usize) !void {

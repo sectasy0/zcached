@@ -106,8 +106,8 @@ partial-pipeline failures.
 
 `zig build client` and the default install step produce:
 
-- `lib/libzcached-0.1.0.a`
-- `lib/libzcached.so.0.1.0` on Linux or `lib/libzcached.0.1.0.dylib` on
+- `lib/libzcached-1.0.0.a`
+- `lib/libzcached.so.1.0.0` on Linux or `lib/libzcached.1.0.0.dylib` on
   macOS, with the conventional unversioned/major symlinks
 - `include/zcached.h`
 
@@ -150,7 +150,7 @@ cc examples/capi.c -Izig-out/include -Lzig-out/lib -lzcached -o capi-example
 When linking the static library directly, add the OpenSSL dependency:
 
 ```sh
-cc examples/capi.c -Izig-out/include zig-out/lib/libzcached-0.1.0.a \
+cc examples/capi.c -Izig-out/include zig-out/lib/libzcached-1.0.0.a \
   -lssl -lcrypto -o capi-example
 ```
 

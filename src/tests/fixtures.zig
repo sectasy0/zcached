@@ -19,7 +19,7 @@ const Memory = @import("../server/storage/memory.zig");
 const Metrics = @import("../server/metrics.zig");
 const Auth = @import("../server/auth.zig");
 
-var running: std.atomic.Value(bool) = .init(true);
+pub var running: std.atomic.Value(bool) = .init(true);
 
 pub const DiskFull = struct {
     threadlocal var active: ?*DiskFull = null;
@@ -80,6 +80,7 @@ pub const ContextFixture = struct {
     agent: Agent,
 
     pub fn init() !ContextFixture {
+        running.store(true, .seq_cst);
         const allocator: std.mem.Allocator = std.testing.allocator;
         var config = try Config.load(allocator, null, null);
         config.tls.enabled = false;
@@ -230,7 +231,7 @@ pub const ConnectionFixture = struct {
     pub fn init(allocator: std.mem.Allocator) !ConnectionFixture {
         const incoming = server.Connection{
             .stream = Stream{ .io = std.testing.io, .socket = .{ .socket = .{
-                .handle = 1,
+                .handle = if (@import("builtin").os.tag == .windows) @ptrFromInt(1) else 1,
                 .address = .{ .ip4 = .loopback(1234) },
             } } },
             .address = @import("../server/network/address.zig").Address.initIp4(.{ 192, 168, 0, 1 }, 1234),

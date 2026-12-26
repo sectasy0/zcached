@@ -27,7 +27,7 @@ sequence below: candidate publication, external feedback, and tagging 1.0.0.
   multiple-key operations, and the newly added `GSET`.
 - ✅ Command syntax, behavior, complexity, responses, and validation errors are
   documented in [commands.md](internals/commands.md).
-- 🧪 CI runs unit and E2E suites on Linux and macOS.
+- 🧪 CI runs unit and E2E suites on Linux, macOS, and Windows.
 - ✅ Froze the RESP-compatible request and response format in the
   [wire protocol specification](internals/protocol.md).
 - ✅ Command errors return stable codes without descriptive or request-provided
@@ -265,15 +265,16 @@ Acceptance criteria:
 
 - 🧪 Unit, native I/O, benchmark, profiler, network, and E2E tests are in the
   build/test system.
-- 🧪 Tests and E2E suites run on Linux and macOS in GitHub Actions.
+- 🧪 Tests and E2E suites run on Linux, macOS, and Windows in GitHub Actions.
 - ✅ Benchmark and profiling tools are implemented and documented.
-- ✅ Linux and macOS plaintext/TLS builds run in CI.
+- ✅ Linux, macOS, and Windows plaintext/TLS builds run in CI.
 - ✅ Run unit, protocol, network, AOF, snapshot, E2E, Zig client, and C API
   suites in CI, including plaintext/TLS client integration.
 - ✅ Added ThreadSanitizer stress coverage plus debug-allocator and clean-shutdown
   leak detection in Debug/ReleaseSafe server builds.
 - ✅ Add long-running soak tests and high-concurrency stress tests.
-- ✅ Test Linux and macOS on x86_64 and aarch64 in native CI.
+- ✅ Test Linux, macOS, and Windows on x86_64 and aarch64 in CI or native
+  cross-compilation.
 - ✅ Test Debug, ReleaseSafe, and ReleaseFast builds, including TLS.
 - ✅ Published benchmark methodology and regression thresholds in
   [benchmarking.md](benchmarking.md).
@@ -295,12 +296,12 @@ Acceptance criteria:
 
 **Status:** ✅ complete
 
-- ✅ Native Linux/macOS build workflows exist.
+- ✅ Native Linux/macOS/Windows build workflows exist.
 - ✅ Docker packaging and Docker image publishing on releases exist.
 - ✅ Installation, command, type, network, and benchmark documentation exists.
-- ✅ Release workflows package Linux and macOS archives and publish a combined
+- ✅ Release workflows package Linux, macOS, and Windows archives and publish a combined
   SHA-256 manifest named `SHA256SUMS`.
-- ✅ Release workflows publish Linux/macOS x86_64 and aarch64 archives plus a
+- ✅ Release workflows publish Linux/macOS and Windows x86_64/aarch64 archives plus a
   multi-platform official Docker image.
 - ✅ Release archives contain the C header, versioned shared/static libraries,
   an example, and a downstream static-link smoke test.
