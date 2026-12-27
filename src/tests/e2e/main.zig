@@ -134,7 +134,19 @@ fn runServer(tls: bool, config_path: ?[]const u8, log_path: ?[]const u8) !std.pr
         "--log-path",
         log_path orelse "",
     };
-    const child = try std.process.spawn(runtime_io.get(), .{ .argv = if (config_path != null) &argv else argv[0..1] });
+    const server_args = if (config_path != null) &argv else argv[0..1];
+    const child = if (@import("builtin").os.tag == .windows) child: {
+        const executable = try std.process.executablePathAlloc(runtime_io.get(), std.heap.page_allocator);
+        defer std.heap.page_allocator.free(executable);
+        var wrapper_args: [argv.len + 2][]const u8 = undefined;
+        wrapper_args[0] = executable;
+        wrapper_args[1] = "--server-wrapper";
+        @memcpy(wrapper_args[2..][0..server_args.len], server_args);
+        break :child try std.process.spawn(runtime_io.get(), .{
+            .argv = wrapper_args[0 .. server_args.len + 2],
+            .stdin = .pipe,
+        });
+    } else try std.process.spawn(runtime_io.get(), .{ .argv = server_args });
 
     // std.debug.print("Server started with PID: {}, TLS: {}\n", .{ child.id, tls });
 
@@ -215,16 +227,84 @@ pub fn connectUnsecure(T: type) !T {
 fn stopServer(child: *std.process.Child) !std.process.Child.Term {
     const pid = child.id orelse return error.ChildAlreadyWaited;
     if (@import("builtin").os.tag == .windows) {
-        child.kill(runtime_io.get());
-        return .{ .unknown = @truncate(@intFromPtr(pid)) };
+        try (child.stdin orelse return error.MissingServerControlPipe).writeStreamingAll(runtime_io.get(), "G");
+    } else {
+        try std.posix.kill(pid, .TERM);
     }
-    try std.posix.kill(pid, .TERM);
     return child.wait(runtime_io.get());
 }
 
 fn cleanStop(term: std.process.Child.Term) bool {
-    return @import("builtin").os.tag == .windows or (term == .exited and term.exited == 0);
+    return term == .exited and term.exited == 0;
 }
+
+const WindowsServerWrapper = if (@import("builtin").os.tag == .windows) struct {
+    const windows = std.os.windows;
+
+    extern "kernel32" fn FreeConsole() callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn AllocConsole() callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn SetStdHandle(windows.DWORD, windows.HANDLE) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn SetConsoleCtrlHandler(?*const fn (windows.DWORD) callconv(.winapi) windows.BOOL, windows.BOOL) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn GenerateConsoleCtrlEvent(windows.DWORD, windows.DWORD) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn TerminateProcess(windows.HANDLE, windows.UINT) callconv(.winapi) windows.BOOL;
+    extern "kernel32" fn WaitForSingleObject(windows.HANDLE, windows.DWORD) callconv(.winapi) windows.DWORD;
+    extern "kernel32" fn GetExitCodeProcess(windows.HANDLE, *windows.DWORD) callconv(.winapi) windows.BOOL;
+
+    fn handleControl(event: windows.DWORD) callconv(.winapi) windows.BOOL {
+        return if (event == 1) .TRUE else .FALSE;
+    }
+
+    fn win32Failure(err: anyerror) anyerror {
+        std.debug.print("Windows server wrapper: {s} (Win32 error {d})\n", .{ @errorName(err), @backingInt(windows.GetLastError()) });
+        return err;
+    }
+
+    fn run(args: []const []const u8) !u8 {
+        const io = runtime_io.get();
+        const input = std.Io.File.stdin();
+        const output = std.Io.File.stdout();
+        const err_output = std.Io.File.stderr();
+
+        // A private console prevents CTRL+BREAK from reaching the test runner.
+        if (FreeConsole() == .FALSE or AllocConsole() == .FALSE) return win32Failure(error.ConsoleAllocationFailed);
+        if (SetStdHandle(@bitCast(@as(i32, -10)), input.handle) == .FALSE or
+            SetStdHandle(@bitCast(@as(i32, -11)), output.handle) == .FALSE or
+            SetStdHandle(@bitCast(@as(i32, -12)), err_output.handle) == .FALSE)
+            return win32Failure(error.ConsoleStandardHandleFailed);
+        if (SetConsoleCtrlHandler(&handleControl, .TRUE) == .FALSE) return win32Failure(error.ConsoleHandlerFailed);
+
+        var server_process = try std.process.spawn(io, .{ .argv = args, .stdin = .ignore });
+        defer if (server_process.id != null) server_process.kill(io);
+
+        var command: [1]u8 = undefined;
+        if (try input.readStreaming(io, &.{&command}) != 1) return error.ServerControlPipeClosed;
+        const handle = server_process.id orelse return error.ChildAlreadyWaited;
+        switch (WaitForSingleObject(handle, 0)) {
+            258 => {},
+            0 => return error.ServerExitedBeforeSignal,
+            else => return win32Failure(error.ServerWaitFailed),
+        }
+        switch (command[0]) {
+            'G' => if (GenerateConsoleCtrlEvent(1, 0) == .FALSE) return win32Failure(error.ServerSignalFailed),
+            'K' => if (TerminateProcess(handle, 125) == .FALSE) return win32Failure(error.ServerTerminationFailed),
+            else => return error.InvalidServerControlCommand,
+        }
+
+        switch (WaitForSingleObject(handle, 30_000)) {
+            0 => {},
+            258 => return error.ServerShutdownTimedOut,
+            else => return win32Failure(error.ServerWaitFailed),
+        }
+        var exit_code: windows.DWORD = undefined;
+        if (GetExitCodeProcess(handle, &exit_code) == .FALSE) return win32Failure(error.ServerExitCodeFailed);
+        _ = try server_process.wait(io);
+        if (exit_code != if (command[0] == 'G') @as(windows.DWORD, 0) else 125) {
+            std.debug.print("Server exited with Windows code {d}\n", .{exit_code});
+            return error.ServerExitedUncleanly;
+        }
+        return 0;
+    }
+} else struct {};
 
 pub fn main(init: std.process.Init) !u8 {
     if (@import("builtin").os.tag == .windows) {
@@ -242,6 +322,10 @@ pub fn main(init: std.process.Init) !u8 {
     runtime_io.runtime = threaded_io.io();
 
     if (@import("builtin").os.tag == .windows) {
+        const args = try init.minimal.args.toSlice(init.arena.allocator());
+        if (args.len >= 3 and std.mem.eql(u8, args[1], "--server-wrapper"))
+            return WindowsServerWrapper.run(args[2..]);
+
         const system_root = init.environ_map.get("SystemRoot") orelse return error.MissingSystemRoot;
         const executable = try std.process.executablePathAlloc(runtime_io.get(), std.heap.page_allocator);
         defer std.heap.page_allocator.free(executable);
@@ -611,7 +695,13 @@ fn testCrashRecovery(mode: enum { snapshot, aof }) !void {
     for (0..3) |boot| {
         var child = try runServer(false, config_path, log_path);
         defer if (child.id != null) {
-            child.kill(io);
+            if (@import("builtin").os.tag == .windows) {
+                _ = stopServer(&child) catch |err| {
+                    std.debug.print("Failed to stop crash recovery server: {s}\n", .{@errorName(err)});
+                };
+            } else {
+                child.kill(io);
+            }
         };
         {
             var socket = try connectUnsecure(Stream);
@@ -630,15 +720,16 @@ fn testCrashRecovery(mode: enum { snapshot, aof }) !void {
                 }
             }
         }
-        const pid = child.id orelse return error.ChildAlreadyWaited;
         if (@import("builtin").os.tag == .windows) {
-            child.kill(runtime_io.get());
+            try (child.stdin orelse return error.MissingServerControlPipe).writeStreamingAll(io, "K");
+            const term = try child.wait(io);
+            if (!cleanStop(term)) return error.ServerNotKilled;
         } else {
+            const pid = child.id orelse return error.ChildAlreadyWaited;
             try std.posix.kill(pid, .KILL);
+            const term = try child.wait(io);
+            if (term != .signal or term.signal != .KILL) return error.ServerNotKilled;
         }
-        const term = try child.wait(io);
-        if (@import("builtin").os.tag != .windows and (term != .signal or term.signal != .KILL))
-            return error.ServerNotKilled;
 
         if (boot == 0) {
             var file_path_buf: [160]u8 = undefined;
