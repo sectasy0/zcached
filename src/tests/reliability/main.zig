@@ -92,7 +92,10 @@ const Worker = struct {
         const key = try std.fmt.allocPrint(allocator, "__reliability_worker_{d}__", .{self.id});
         defer allocator.free(key);
 
-        var zclient = try connect(self.shared);
+        var evented: runtime_io.Evented = undefined;
+        try evented.init(allocator);
+        defer evented.deinit();
+        var zclient = try connect(self.shared, evented.io());
         defer if (!zclient.closed) zclient.deinit();
         try setAndExpect(&zclient, key);
         self.announceReady();
@@ -110,7 +113,7 @@ const Worker = struct {
             if (connection_iterations == self.reconnect_every and self.deadline_ns != null) {
                 zclient.deinit();
                 connection_iterations = 0;
-                zclient = try connect(self.shared);
+                zclient = try connect(self.shared, evented.io());
             }
         }
         zclient.deinit();
@@ -190,10 +193,10 @@ fn parseBounded(comptime T: type, value: []const u8, minimum: T, maximum: T) !T 
     return parsed;
 }
 
-fn connect(shared: *Shared) !client.Client {
+fn connect(shared: *Shared, io: Io) !client.Client {
     try shared.connect_mutex.lock(shared.io);
     defer shared.connect_mutex.unlock(shared.io);
-    return client.Client.connect(allocator, shared.io, "127.0.0.1", shared.address.getPort(), null, .{
+    return client.Client.connect(allocator, io, "127.0.0.1", shared.address.getPort(), null, .{
         .connect_timeout_ms = 0,
         .read_timeout_ms = 30_000,
         .write_timeout_ms = 30_000,
@@ -202,7 +205,10 @@ fn connect(shared: *Shared) !client.Client {
 }
 
 fn readUsedMemory(shared: *Shared) !usize {
-    var zclient = try connect(shared);
+    var evented: runtime_io.Evented = undefined;
+    try evented.init(allocator);
+    defer evented.deinit();
+    var zclient = try connect(shared, evented.io());
     defer zclient.deinit();
     var response = try zclient.info();
     defer response.deinit();
@@ -264,7 +270,10 @@ fn runIteration(zclient: *client.Client, key: []const u8) !void {
 }
 
 fn initializeCounter(shared: *Shared) !void {
-    var zclient = try connect(shared);
+    var evented: runtime_io.Evented = undefined;
+    try evented.init(allocator);
+    defer evented.deinit();
+    var zclient = try connect(shared, evented.io());
     defer zclient.deinit();
     var response = try zclient.set("__reliability_counter__", .{ .int = 0 });
     defer response.deinit();
@@ -272,7 +281,10 @@ fn initializeCounter(shared: *Shared) !void {
 }
 
 fn verifyCounter(shared: *Shared, expected: i64) !void {
-    var zclient = try connect(shared);
+    var evented: runtime_io.Evented = undefined;
+    try evented.init(allocator);
+    defer evented.deinit();
+    var zclient = try connect(shared, evented.io());
     defer zclient.deinit();
     var response = try zclient.get("__reliability_counter__");
     defer response.deinit();
@@ -345,22 +357,25 @@ fn reservePort(io: Io) !Io.net.IpAddress {
 }
 
 fn waitForServer(shared: *Shared) !void {
+    var evented: runtime_io.Evented = undefined;
+    try evented.init(allocator);
+    defer evented.deinit();
     const deadline = std.Io.Clock.awake.now(shared.io).nanoseconds + 10 * std.time.ns_per_s;
     while (std.Io.Clock.awake.now(shared.io).nanoseconds < deadline) {
-        if (connect(shared)) |connected| {
-            var zclient = connected;
-            defer zclient.deinit();
-            var response = zclient.ping() catch {
+        var zclient = connect(shared, evented.io()) catch |err| switch (err) {
+            error.ConnectionRefused => {
                 try shared.io.sleep(.fromMilliseconds(50), .awake);
                 continue;
-            };
-            defer response.deinit();
-            try expectValue(response, .{ .sstr = "PONG" });
-            return;
-        } else |_| {
-            try shared.io.sleep(.fromMilliseconds(50), .awake);
-        }
+            },
+            else => return err,
+        };
+        defer zclient.deinit();
+        var response = try zclient.ping();
+        defer response.deinit();
+        try expectValue(response, .{ .sstr = "PONG" });
+        return;
     }
+    std.debug.print("Server did not accept connections on port {d}\n", .{shared.address.getPort()});
     return error.ServerStartupTimeout;
 }
 
@@ -391,11 +406,12 @@ fn stopServer(io: Io, process: *std.process.Child) !void {
     const pid = process.id orelse return;
     if (@import("builtin").os.tag == .windows) {
         process.kill(io);
+        return;
     } else {
         try std.posix.kill(pid, .TERM);
     }
     const term = try process.wait(io);
-    if (@import("builtin").os.tag != .windows and (term != .exited or term.exited != 0))
+    if (term != .exited or term.exited != 0)
         return error.ServerExitedUncleanly;
 }
 
@@ -528,7 +544,7 @@ fn runReliability(init: std.process.Init) !void {
         .argv = &argv,
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = .inherit,
     });
     var stopped = false;
     defer if (!stopped) process.kill(io);

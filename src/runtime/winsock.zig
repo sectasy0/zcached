@@ -472,7 +472,7 @@ pub fn errorFromCode(code: c_int) anyerror {
         10054, 10053 => error.ConnectionResetByPeer,
         10057 => error.SocketUnconnected,
         10060 => error.Timeout,
-        10061 => error.ConnectionRefused,
+        1225, 10061 => error.ConnectionRefused, // Win32 IOCP and WinSock, respectively.
         10064, 10065 => error.HostUnreachable,
         10056 => error.SocketConnected,
         10037 => error.ConnectionPending,
