@@ -41,7 +41,7 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
             .AFNOSUPPORT => return error.AddressFamilyUnsupported,
             else => return posix.unexpectedErrno(err),
         }
-        try Scheduler.parkSocket(self, .{ .fd = fd, .interest = .write }, if (deadline) |timestamp| .{ .deadline = timestamp } else .none);
+        try parkSocket(self, .{ .fd = fd, .interest = .write }, if (deadline) |timestamp| .{ .deadline = timestamp } else .none);
         if (deadline) |timestamp| if (timestamp.durationFromNow(self.io()).raw.nanoseconds <= 0) return error.Timeout;
         var socket_error: i32 = 0;
         var error_length: posix.socklen_t = @sizeOf(i32);
@@ -74,7 +74,7 @@ pub fn accept(self: anytype, fd: Io.net.Socket.Handle, _: Io.net.Server.AcceptOp
                 return .{ .handle = incoming, .address = Io.Threaded.addressFromPosix(&address) };
             },
             .INTR => continue,
-            .AGAIN => try Scheduler.parkSocket(self, .{ .fd = fd, .interest = .read }, .none),
+            .AGAIN => try parkSocket(self, .{ .fd = fd, .interest = .read }, .none),
             .CONNABORTED => return error.ConnectionAborted,
             .INVAL => return error.SocketNotListening,
             .MFILE => return error.ProcessFdQuotaExceeded,
@@ -112,7 +112,14 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead) (Io.Cancelable
         switch (posix.errno(result)) {
             .SUCCESS => return .{ .data_len = @intCast(result), .control_len = @intCast(message.controllen), .control_truncated = message.flags & posix.MSG.CTRUNC != 0 },
             .INTR => continue,
-            .AGAIN => try Scheduler.parkSocket(self, .{ .fd = operation.socket_handle, .interest = .read }, .none),
+            .AGAIN => try parkSocket(
+                self,
+                .{
+                    .fd = operation.socket_handle,
+                    .interest = .read,
+                },
+                .none,
+            ),
             .NOBUFS, .NOMEM => return error.SystemResources,
             .NOTCONN, .PIPE => return error.SocketUnconnected,
             .CONNRESET => return error.ConnectionResetByPeer,
@@ -155,7 +162,7 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite) (Io.Cancelab
         switch (posix.errno(result)) {
             .SUCCESS => return @intCast(result),
             .INTR => continue,
-            .AGAIN => try Scheduler.parkSocket(self, .{ .fd = operation.socket_handle, .interest = .write }, .none),
+            .AGAIN => try parkSocket(self, .{ .fd = operation.socket_handle, .interest = .write }, .none),
             .NOBUFS, .NOMEM => return error.SystemResources,
             .NOTCONN, .PIPE => return error.SocketUnconnected,
             .CONNRESET => return error.ConnectionResetByPeer,
@@ -167,6 +174,17 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite) (Io.Cancelab
             else => |err| return posix.unexpectedErrno(err),
         }
     }
+}
+
+fn parkSocket(self: anytype, key: @import("../reactor.zig").Key, timeout: Io.Timeout) (Io.Cancelable || error{ SystemResources, Unexpected })!void {
+    Scheduler.parkSocket(self, key, timeout) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.OutOfMemory, error.SystemResources => return error.SystemResources,
+        else => {
+            std.log.err("socket readiness registration failed: {s}", .{@errorName(err)});
+            return error.Unexpected;
+        },
+    };
 }
 
 fn nonblocking(fd: posix.fd_t) !void {

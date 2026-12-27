@@ -266,31 +266,25 @@ test "enqueue allocated arg and free before execution" {
 }
 
 test "enqueue tasks with interval" {
+    const io = runtime_io.get();
     var agent: Agent = try .init(allocator, &running);
+    defer agent.deinit();
     var q = &agent.queue;
 
     const interval_sec = 1;
 
-    var counter: usize = 0;
+    var counter: std.atomic.Value(usize) = .init(0);
+    var completed: std.Io.Event = .unset;
     const Wrapper = struct {
-        pub fn foo(args: anytype) void {
-            std.debug.print("Task executed with {d}\n", .{args.value});
-            args.counter.* += args.value;
+        fn run(count: *std.atomic.Value(usize), done: *std.Io.Event) void {
+            if (count.fetchAdd(1, .monotonic) + 1 >= 2) done.set(runtime_io.get());
         }
     };
 
-    try q.enqueue(
-        allocator,
-        Wrapper.foo,
-        .{.{ .value = 1, .counter = &counter }},
-        .{ .interval = interval_sec },
-    );
-
+    try q.enqueue(allocator, Wrapper.run, .{ &counter, &completed }, .{ .interval = interval_sec });
     try agent.kickoff();
-
-    runtime_io.sleepNanoseconds(3 * std.time.ns_per_s);
-    agent.deinit();
-    try std.testing.expect(counter >= 2);
+    try completed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try std.testing.expect(counter.load(.monotonic) >= 2);
 }
 
 test "cyclic reschedule fails when enqueueInner times out" {

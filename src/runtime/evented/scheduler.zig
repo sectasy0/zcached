@@ -318,11 +318,11 @@ pub fn checkCancel(self: anytype) Io.Cancelable!void {
     return self.checkCancelScheduler();
 }
 
-pub fn parkSocket(self: anytype, key: Reactor.Key, timeout: Io.Timeout) Io.Cancelable!void {
+pub fn parkSocket(self: anytype, key: Reactor.Key, timeout: Io.Timeout) anyerror!void {
     return self.parkSchedulerSocket(key, timeout);
 }
 
-pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {
+pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool, comptime socket_wait: bool) if (socket_wait) anyerror!void else Io.Cancelable!void {
     const fiber = self.active().?;
     if (cancelable) try checkCancel(self);
     self.mutex.lock();
@@ -340,8 +340,9 @@ pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool)
         self.reactor.arm(wait.socket) catch |err| {
             self.scheduler.removeSocketWaiter(fiber, wait.socket);
             self.mutex.unlock();
-            std.log.err("socket readiness registration failed: {s}", .{@errorName(err)});
-            @panic("socket readiness registration failed");
+            if (socket_wait) return err;
+
+            unreachable;
         };
     }
     fiber.wait = wait;

@@ -12,6 +12,7 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
     const mode, const protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
     const socket = winsock.makeSocket(storage.any.family, @intCast(mode), @intCast(protocol)) catch |err| return connectError(err);
     errdefer self.closeWindowsSocket(winsock.toHandle(socket));
+
     winsock.setNonblocking(socket) catch |err| return connectError(err);
     const deadline = options.timeout.toTimestamp(self.io());
     var local_storage: Io.Threaded.PosixAddress = undefined;
@@ -19,18 +20,32 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
         .ip4 => .{ .ip4 = .unspecified(0) },
         .ip6 => .{ .ip6 = .unspecified(0) },
     };
+
     const local_length = Io.Threaded.addressToPosix(&local_address, &local_storage);
     winsock.bindSocket(socket, &local_storage.any, local_length) catch |err| return connectError(err);
     const encoded: []const u8 = @as([*]const u8, @ptrCast(&storage.any))[0..length];
     self.reactor.prepareConnect(winsock.toHandle(socket), encoded) catch |err| return connectError(err);
+
     while (true) {
         const handle = winsock.toHandle(socket);
         const key: Reactor.Key = .{ .fd = handle, .interest = .write };
-        try Scheduler.parkSocket(self, key, if (deadline) |timestamp| .{ .deadline = timestamp } else .none);
+        Scheduler.parkSocket(self, key, if (deadline) |timestamp| .{ .deadline = timestamp } else .none) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+
+            const mapped = connectError(err);
+            logRegistrationError(err, mapped);
+            return mapped;
+        };
+
         if (self.reactor.completionError(key)) |err| return connectError(err);
+
         if (deadline) |timestamp| if (timestamp.durationFromNow(self.io()).raw.nanoseconds <= 0) return error.Timeout;
+
         const socket_error = winsock.socketError(socket) catch |err| return connectError(err);
-        if (socket_error == 0 or socket_error == winsock.WSAEISCONN) return .{ .handle = handle, .address = address.* };
+        if (socket_error == 0 or socket_error == winsock.WSAEISCONN) {
+            return .{ .handle = handle, .address = address.* };
+        }
+
         switch (socket_error) {
             winsock.WSAEINPROGRESS, winsock.WSAEWOULDBLOCK, winsock.WSAEALREADY => continue,
             else => return connectCode(socket_error),
@@ -40,20 +55,30 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
 
 pub fn listen(self: anytype, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ListenOptions) Io.net.IpAddress.ListenError!Io.net.Socket {
     if (options.mode != .stream) return error.SocketModeUnsupported;
+
     var storage: Io.Threaded.PosixAddress = undefined;
     var length = Io.Threaded.addressToPosix(address, &storage);
     const mode, const protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
     const socket = winsock.makeSocket(storage.any.family, @intCast(mode), @intCast(protocol)) catch |err| return listenError(err);
     errdefer winsock.close(socket);
-    if (options.reuse_address) winsock.setReuseAddress(socket) catch |err| return listenError(err);
+
+    if (options.reuse_address) {
+        winsock.setReuseAddress(socket) catch |err| return listenError(err);
+    }
+
     winsock.bindSocket(socket, &storage.any, length) catch |err| return listenError(err);
     winsock.listenSocket(socket, options.kernel_backlog) catch |err| return listenError(err);
+
     var native_length: c_int = @intCast(length);
     winsock.localAddress(socket, &storage.any, &native_length) catch |err| return listenError(err);
     length = @intCast(native_length);
     winsock.setNonblocking(socket) catch |err| return listenError(err);
+
     _ = self;
-    return .{ .handle = winsock.toHandle(socket), .address = Io.Threaded.addressFromPosix(&storage) };
+    return .{
+        .handle = winsock.toHandle(socket),
+        .address = Io.Threaded.addressFromPosix(&storage),
+    };
 }
 
 pub fn accept(self: anytype, listener: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
@@ -85,7 +110,13 @@ pub fn accept(self: anytype, listener: Io.net.Socket.Handle, options: Io.net.Ser
         const socket = winsock.acceptSocket(winsock.fromHandle(listener), &storage.any, &length) catch |err| switch (err) {
             error.Interrupted => continue,
             error.WouldBlock => {
-                try Scheduler.parkSocket(self, key, .none);
+                Scheduler.parkSocket(self, key, .none) catch |park_err| {
+                    if (park_err == error.Canceled) return error.Canceled;
+
+                    const mapped = acceptError(park_err);
+                    logRegistrationError(park_err, mapped);
+                    return mapped;
+                };
                 continue;
             },
             error.ConnectionResetByPeer => continue,
@@ -107,7 +138,13 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead) (Io.Cancelable
                 error.Interrupted => continue,
                 error.WouldBlock => {
                     const key: Reactor.Key = .{ .fd = operation.socket_handle, .interest = .read };
-                    try Scheduler.parkSocket(self, key, .none);
+                    Scheduler.parkSocket(self, key, .none) catch |park_err| {
+                        if (park_err == error.Canceled) return error.Canceled;
+
+                        const mapped = netError(park_err);
+                        logRegistrationError(park_err, mapped);
+                        return mapped;
+                    };
                     if (self.reactor.completionError(key)) |completion_err| return netError(completion_err);
                     continue;
                 },
@@ -137,7 +174,13 @@ fn writeBuffer(self: anytype, handle: Io.net.Socket.Handle, buffer: []const u8) 
             error.WouldBlock => {
                 const key: Reactor.Key = .{ .fd = handle, .interest = .write };
                 self.reactor.prepareWrite(handle, buffer) catch return error.SystemResources;
-                try Scheduler.parkSocket(self, key, .none);
+                Scheduler.parkSocket(self, key, .none) catch |park_err| {
+                    if (park_err == error.Canceled) return error.Canceled;
+
+                    const mapped = writeError(park_err);
+                    logRegistrationError(park_err, mapped);
+                    return mapped;
+                };
                 if (self.reactor.completionError(key)) |completion_err| return writeError(completion_err);
                 return self.reactor.takeWrite(handle) orelse error.Unexpected;
             },
@@ -149,6 +192,15 @@ fn writeBuffer(self: anytype, handle: Io.net.Socket.Handle, buffer: []const u8) 
 
 pub fn close(sockets: []const Io.net.Socket) void {
     for (sockets) |socket| winsock.close(winsock.fromHandle(socket.handle));
+}
+
+fn logRegistrationError(err: anyerror, mapped: anyerror) void {
+    if (mapped == error.Unexpected) {
+        std.log.err(
+            "socket readiness registration failed: {s}",
+            .{@errorName(err)},
+        );
+    }
 }
 
 fn listenError(err: anyerror) Io.net.IpAddress.ListenError {
@@ -166,6 +218,8 @@ fn listenError(err: anyerror) Io.net.IpAddress.ListenError {
 }
 
 fn connectError(err: anyerror) Io.net.IpAddress.ConnectError {
+    if (err == error.ConnectionResetByPeer) return error.ConnectionResetByPeer;
+
     return connectCode(switch (err) {
         error.WouldBlock => winsock.WSAEWOULDBLOCK,
         error.ConnectionRefused => 10061,
@@ -175,7 +229,7 @@ fn connectError(err: anyerror) Io.net.IpAddress.ConnectError {
         error.Timeout => 10060,
         error.AddressUnavailable => 10049,
         error.AccessDenied => 10013,
-        error.SystemResources => 10055,
+        error.SystemResources, error.OutOfMemory => 10055,
         else => 0,
     });
 }
@@ -197,7 +251,8 @@ fn connectCode(code: c_int) Io.net.IpAddress.ConnectError {
 fn acceptError(err: anyerror) Io.net.Server.AcceptError {
     return switch (err) {
         error.AccessDenied => error.BlockedByFirewall,
-        error.SystemResources => error.SystemResources,
+        error.SystemResources, error.OutOfMemory => error.SystemResources,
+        error.ConnectionResetByPeer => error.ConnectionAborted,
         error.FileDescriptorInvalid => error.SocketNotListening,
         else => error.Unexpected,
     };
@@ -209,7 +264,7 @@ fn netError(err: anyerror) Io.Operation.NetRead.Error {
         error.SocketUnconnected => error.SocketUnconnected,
         error.Timeout => error.ConnectionTimedOut,
         error.NetworkDown => error.NetworkDown,
-        error.SystemResources => error.SystemResources,
+        error.SystemResources, error.OutOfMemory => error.SystemResources,
         else => error.Unexpected,
     };
 }
@@ -223,7 +278,7 @@ fn writeError(err: anyerror) Io.Operation.NetWrite.Error {
         error.NetworkDown => error.NetworkDown,
         error.NetworkUnreachable => error.NetworkUnreachable,
         error.HostUnreachable => error.HostUnreachable,
-        error.SystemResources => error.SystemResources,
+        error.SystemResources, error.OutOfMemory => error.SystemResources,
         else => error.Unexpected,
     };
 }

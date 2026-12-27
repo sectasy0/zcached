@@ -829,7 +829,7 @@ fn swapCancelProtection(userdata: ?*anyopaque, protection: Io.CancelProtection) 
 /// Socket watches are shared among matching fibers and disarmed only when the
 /// final waiter leaves; cancellation is checked before and after the wait.
 fn park(self: *Evented, wait: Wait, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {
-    return Scheduler.park(self, wait, timeout, cancelable);
+    return Scheduler.park(self, wait, timeout, cancelable, false);
 }
 
 /// Waits until a futex word changes, times out, or the fiber is canceled.
@@ -999,8 +999,14 @@ pub fn parkScheduler(self: *Evented, wait: Wait, timeout: Io.Timeout, cancelable
     return self.park(wait, timeout, cancelable);
 }
 
-pub fn parkSchedulerSocket(self: *Evented, key: Reactor.Key, timeout: Io.Timeout) Io.Cancelable!void {
-    return self.park(.{ .socket = key }, timeout, true);
+pub fn parkSchedulerSocket(self: *Evented, key: Reactor.Key, timeout: Io.Timeout) anyerror!void {
+    return Scheduler.park(
+        self,
+        Wait{ .socket = key },
+        timeout,
+        true,
+        true,
+    );
 }
 
 pub fn yieldReadyScheduler(self: *Evented) void {

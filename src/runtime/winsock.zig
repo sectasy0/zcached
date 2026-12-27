@@ -469,7 +469,7 @@ pub fn errorFromCode(code: c_int) anyerror {
         10049 => error.AddressUnavailable,
         10050 => error.NetworkDown,
         10051 => error.NetworkUnreachable,
-        10054, 10053 => error.ConnectionResetByPeer,
+        64, 10054, 10053 => error.ConnectionResetByPeer, // Win32 IOCP and WinSock, respectively.
         10057 => error.SocketUnconnected,
         10060 => error.Timeout,
         1225, 10061 => error.ConnectionRefused, // Win32 IOCP and WinSock, respectively.

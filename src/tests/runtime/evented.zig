@@ -16,6 +16,67 @@ test "Windows reactor wake and one-shot readiness" {
     try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
 }
 
+test "socket readiness registration errors reach the waiting fiber" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    const Check = struct {
+        fn run(evented: *Evented) !void {
+            const invalid: Io.net.Socket.Handle = if (builtin.os.tag == .windows)
+                @ptrFromInt(std.math.maxInt(usize))
+            else
+                -1;
+            try evented.parkSchedulerSocket(.{ .fd = invalid, .interest = .read }, .none);
+        }
+    };
+    for (0..2) |_| {
+        var future = try io.concurrent(Check.run, .{&backend});
+        try std.testing.expectError(error.FileDescriptorInvalid, future.await(io));
+    }
+}
+
+test "Windows evented read reports a reset while waiting" {
+    if (builtin.os.tag != .windows) return;
+    const WinSock = struct {
+        const Linger = extern struct { enabled: u16, seconds: u16 };
+        extern "ws2_32" fn setsockopt(usize, c_int, c_int, *const Linger, c_int) callconv(.winapi) c_int;
+    };
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const peer = try listener.accept(io);
+    var peer_open = true;
+    defer if (peer_open) peer.close(io);
+    const linger: WinSock.Linger = .{ .enabled = 1, .seconds = 0 };
+    if (WinSock.setsockopt(@intFromPtr(peer.socket.handle), 0xffff, 0x0080, &linger, @sizeOf(WinSock.Linger)) != 0)
+        return error.SocketOptionFailed;
+
+    const Reader = struct {
+        fn run(interface: Io, stream: Io.net.Stream) !void {
+            var byte: [1]u8 = undefined;
+            var buffers = [_][]u8{&byte};
+            const result = try interface.operateTimeout(.{ .net_read = .{
+                .socket_handle = stream.socket.handle,
+                .data = &buffers,
+            } }, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+            _ = try result.net_read;
+        }
+    };
+    var reader = try io.concurrent(Reader.run, .{ io, client });
+    defer reader.cancel(io) catch {};
+    try io.sleep(.fromMilliseconds(20), .awake);
+    peer.close(io);
+    peer_open = false;
+    try std.testing.expectError(error.ConnectionResetByPeer, reader.await(io));
+}
+
 test "Windows reactor rearms a socket after completion and cancellation" {
     if (builtin.os.tag != .windows) return;
     var backend: Evented = undefined;
