@@ -57,9 +57,16 @@ pub fn ctxFree(ctx: *SSL_CTX) void {
 
 pub fn ctxSetMinProtocol(ctx: *SSL_CTX, version: c_int) c_long {
     return if (builtin.os.tag == .windows)
-        WindowsApi.instance.ctxCtrl(ctx, 130, version, null)
+        WindowsApi.instance.ctxCtrl(ctx, WindowsApi.ssl_ctrl_set_min_proto_version, version, null)
     else
         native.SSL_CTX_set_min_proto_version(ctx, version);
+}
+
+pub fn ctxGetMinProtocol(ctx: *SSL_CTX) c_long {
+    return if (builtin.os.tag == .windows)
+        WindowsApi.instance.ctxCtrl(ctx, WindowsApi.ssl_ctrl_get_min_proto_version, 0, null)
+    else
+        native.SSL_CTX_get_min_proto_version(ctx);
 }
 
 pub fn ctxSetVerify(ctx: *SSL_CTX, mode: c_int) void {
@@ -227,6 +234,8 @@ pub fn bioWrite(bio: *BIO, buffer: []const u8) c_int {
 const WindowsApi = if (builtin.os.tag == .windows) struct {
     const windows = std.os.windows;
     const Handle = windows.HMODULE;
+    const ssl_ctrl_set_min_proto_version = 123;
+    const ssl_ctrl_get_min_proto_version = 130;
     extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.winapi) ?Handle;
     extern "kernel32" fn GetProcAddress(handle: Handle, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
 

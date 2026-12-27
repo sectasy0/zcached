@@ -2,6 +2,18 @@ const std = @import("std");
 const Address = @import("../../server/network/address.zig").Address;
 const StreamServer = @import("../../server/network/stream_server.zig");
 const Stream = @import("../../server/network/stream.zig").StreamT(false);
+const openssl = @import("tls_openssl");
+
+test "Windows TLS contexts retain the configured minimum protocol" {
+    if (@import("builtin").os.tag != .windows) return;
+    try openssl.init();
+    for ([_]?*const openssl.SSL_METHOD{ openssl.tlsClientMethod(), openssl.tlsServerMethod() }) |method| {
+        const ctx = openssl.ctxNew(method) orelse return error.SSLContextFailure;
+        defer openssl.ctxFree(ctx);
+        try std.testing.expectEqual(@as(c_long, 1), openssl.ctxSetMinProtocol(ctx, openssl.TLS1_3_VERSION));
+        try std.testing.expectEqual(@as(c_long, openssl.TLS1_3_VERSION), openssl.ctxGetMinProtocol(ctx));
+    }
+}
 
 test "StreamServer listens on an ephemeral port and closes cleanly" {
     var server = try StreamServer.init(std.testing.io, .{ .reuse_address = true });
