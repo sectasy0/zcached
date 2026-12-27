@@ -164,7 +164,7 @@ pub fn verifyParamSetIp(param: *VerifyParam, address: [*:0]const u8) c_int {
 
 pub fn sslSetHost(ssl: *SSL, host: [*:0]const u8) c_int {
     return if (builtin.os.tag == .windows)
-        WindowsApi.instance.verifyParamSetHost(WindowsApi.instance.sslGet0Param(ssl), host)
+        WindowsApi.instance.sslSetHost(ssl, host)
     else
         native.SSL_set1_host(ssl, host);
 }
@@ -257,7 +257,7 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
         sslSetAcceptState: *const fn (*SSL) callconv(.c) void,
         sslGet0Param: *const fn (*SSL) callconv(.c) *VerifyParam,
         verifyParamSetIp: *const fn (*VerifyParam, [*:0]const u8) callconv(.c) c_int,
-        verifyParamSetHost: *const fn (*VerifyParam, [*:0]const u8) callconv(.c) c_int,
+        sslSetHost: *const fn (*SSL, [*:0]const u8) callconv(.c) c_int,
         sslCtrl: *const fn (*SSL, c_int, c_long, ?*anyopaque) callconv(.c) c_long,
         sslHandshake: *const fn (*SSL) callconv(.c) c_int,
         sslError: *const fn (*SSL, c_int) callconv(.c) c_int,
@@ -311,7 +311,7 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
             .sslSetAcceptState = try lookup(ssl_handle, @TypeOf(instance.sslSetAcceptState), "SSL_set_accept_state"),
             .sslGet0Param = try lookup(ssl_handle, @TypeOf(instance.sslGet0Param), "SSL_get0_param"),
             .verifyParamSetIp = try lookup(crypto_handle, @TypeOf(instance.verifyParamSetIp), "X509_VERIFY_PARAM_set1_ip_asc"),
-            .verifyParamSetHost = try lookup(crypto_handle, @TypeOf(instance.verifyParamSetHost), "X509_VERIFY_PARAM_set1_host"),
+            .sslSetHost = try lookup(ssl_handle, @TypeOf(instance.sslSetHost), "SSL_set1_host"),
             .sslCtrl = try lookup(ssl_handle, @TypeOf(instance.sslCtrl), "SSL_ctrl"),
             .sslHandshake = try lookup(ssl_handle, @TypeOf(instance.sslHandshake), "SSL_do_handshake"),
             .sslError = try lookup(ssl_handle, @TypeOf(instance.sslError), "SSL_get_error"),

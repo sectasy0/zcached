@@ -128,27 +128,30 @@ fn testZigTls(io: Io) !void {
             },
         ),
     );
-    var zclient = try client.Client.connect(
-        std.heap.page_allocator,
-        io,
-        "127.0.0.1",
-        17557,
-        null,
-        .{
-            .reconnect_attempts = 0,
-            .tls = .{
-                .enabled = true,
-                .verify_mode = .ca_and_host,
-                .ca_path = "./src/tests/e2e/certificate.pem",
-                .cert_path = "./src/tests/e2e/certificate.pem",
-                .key_path = "./src/tests/e2e/private_key.pem",
+    for ([_]?[]const u8{ null, "localhost" }) |server_name| {
+        var zclient = try client.Client.connect(
+            std.heap.page_allocator,
+            io,
+            "127.0.0.1",
+            17557,
+            null,
+            .{
+                .reconnect_attempts = 0,
+                .tls = .{
+                    .enabled = true,
+                    .verify_mode = .ca_and_host,
+                    .server_name = server_name,
+                    .ca_path = "./src/tests/e2e/certificate.pem",
+                    .cert_path = "./src/tests/e2e/certificate.pem",
+                    .key_path = "./src/tests/e2e/private_key.pem",
+                },
             },
-        },
-    );
-    defer zclient.deinit();
-    var ping = try zclient.ping();
-    defer ping.deinit();
-    try std.testing.expectEqualStrings("PONG", (try ping.expectValue()).sstr);
+        );
+        defer zclient.deinit();
+        var ping = try zclient.ping();
+        defer ping.deinit();
+        try std.testing.expectEqualStrings("PONG", (try ping.expectValue()).sstr);
+    }
 }
 
 fn configureC(port: u16, tls: bool) c.zcached_options {
