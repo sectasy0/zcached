@@ -211,6 +211,50 @@ fn testCli(io: Io) !void {
     if (result != .exited or result.exited != 0) return error.CliFailed;
 }
 
+fn testCliAuthReload(io: Io, binary: []const u8, paths: TestPaths) !void {
+    const auth_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}/auth.zon", .{paths.root});
+    defer std.heap.page_allocator.free(auth_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = auth_path, .data =
+        \\.{
+        \\    .principals = .{.{
+        \\        .id = "admin", .name = "admin",
+        \\        .token_sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b",
+        \\        .permissions = .{ .groups = .{ .all }, .admin = true },
+        \\    }},
+        \\}
+    });
+    const config = try std.fmt.allocPrint(std.heap.page_allocator,
+        \\.{{
+        \\    .address = "127.0.0.1", .port = 17556, .workers = 1,
+        \\    .tls = .{{ .enabled = false }},
+        \\    .auth = .{{ .enabled = true, .path = "{s}" }},
+        \\    .snapshot = .{{ .path = "{s}/snapshots", .interval_secs = 0 }},
+        \\    .aof = .{{ .flush_strategy = .no, .path = "{s}/aof.log" }},
+        \\    .whitelist = .{{ "127.0.0.1" }},
+        \\}}
+    , .{ auth_path, paths.root, paths.root });
+    defer std.heap.page_allocator.free(config);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = paths.config, .data = config });
+
+    var server_process = try startServer(io, binary, paths);
+    defer if (server_process.id != null) server_process.kill(io);
+    const argv = [_][]const u8{
+        if (@import("builtin").os.tag == .windows) "./zig-out/bin/zcached-cli.exe" else "./zig-out/bin/zcached-cli",
+        "auth",
+        "reload",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "17556",
+        "--token",
+        "secret",
+    };
+    var cli_process = try std.process.spawn(io, .{ .argv = &argv });
+    const result = try cli_process.wait(io);
+    if (result != .exited or result.exited != 0) return error.CliAuthReloadFailed;
+    try stopServer(io, &server_process);
+}
+
 fn testCTls(io: Io, binary: []const u8, paths: TestPaths, process: *std.process.Child) !void {
     var options = configureC(17557, true);
     options.tls_server_name = "wrong.example";
@@ -338,6 +382,7 @@ pub fn main(init: std.process.Init) !void {
 
     try createConfig(io, paths, false);
     var process = try startServer(io, arguments[1], paths);
+    defer if (process.id != null) process.kill(io);
     var evented: Evented = undefined;
     try evented.init(std.heap.page_allocator);
     try testZigPlain(evented.io());
@@ -346,6 +391,7 @@ pub fn main(init: std.process.Init) !void {
     try testCli(io);
     try stopServer(io, &process);
     try testCReconnect(io, arguments[1], paths);
+    try testCliAuthReload(io, arguments[1], paths);
 
     try createConfig(io, paths, true);
     process = try startServer(io, arguments[2], paths);

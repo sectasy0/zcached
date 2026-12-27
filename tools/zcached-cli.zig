@@ -334,9 +334,12 @@ fn runClient(args: []const [:0]const u8) !void {
     }
     if (options.token == null) options.token = envToken();
     if (command_start >= args.len) return error.MissingCommand;
+    var evented: runtime_io.Evented = undefined;
+    try evented.init(std.heap.page_allocator);
+    defer evented.deinit();
     var client = try Client.Client.connect(
         std.heap.page_allocator,
-        runtime_io.get(),
+        evented.io(),
         options.host,
         options.port,
         options.token,
@@ -362,9 +365,12 @@ fn envToken() ?[]const u8 {
 
 fn reloadRemote(options: Options) !void {
     const token = options.token orelse return error.MissingToken;
+    var evented: runtime_io.Evented = undefined;
+    try evented.init(std.heap.page_allocator);
+    defer evented.deinit();
     var client = try Client.Client.connect(
         std.heap.page_allocator,
-        runtime_io.get(),
+        evented.io(),
         options.host,
         options.port,
         token,
