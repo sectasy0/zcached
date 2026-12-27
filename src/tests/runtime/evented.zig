@@ -18,9 +18,13 @@ test "Windows reactor wake and one-shot readiness" {
 
 test "Windows reactor rearms a socket after completion and cancellation" {
     if (builtin.os.tag != .windows) return;
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
     var reactor = try Evented.Reactor.init(std.testing.allocator);
     defer reactor.deinit();
-    const io = std.testing.io;
+    // The Windows reactor requires WinSock sockets, not Threaded's AFD handles.
+    const io = backend.io();
     const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
