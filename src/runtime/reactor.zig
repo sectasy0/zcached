@@ -255,7 +255,9 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
             }
 
             if (completion_error) |code| {
-                self.completion_errors.putAssumeCapacity(pending.key, winsock.errorFromCode(code));
+                const err = winsock.errorFromCode(code);
+                if (err == error.Unexpected) std.log.err("IOCP operation failed with code {d}", .{code});
+                self.completion_errors.putAssumeCapacity(pending.key, err);
             }
 
             if (pending.key.interest == .write and bytes > 0) {

@@ -256,10 +256,23 @@ test "connect failures use exponential reconnect backoff" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
-    const io = backend.io();
-    var listener = try listen(io);
-    const port = listener.socket.address.ip4.port;
-    listener.deinit(io);
+    const Mock = struct {
+        threadlocal var attempts: usize = 0;
+        threadlocal var timestamps: [3]Io.Timestamp = undefined;
+        threadlocal var io: Io = undefined;
+
+        fn connect(_: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            if (attempts < timestamps.len) timestamps[attempts] = .now(io, .awake);
+            attempts += 1;
+            return error.ConnectionRefused;
+        }
+    };
+    Mock.attempts = 0;
+    const base = backend.io();
+    Mock.io = base;
+    var vtable = base.vtable.*;
+    vtable.netConnectIp = Mock.connect;
+    const io: Io = .{ .userdata = base.userdata, .vtable = &vtable };
 
     const started = Io.Clock.awake.now(io);
     try std.testing.expectError(
@@ -268,7 +281,7 @@ test "connect failures use exponential reconnect backoff" {
             std.testing.allocator,
             io,
             "127.0.0.1",
-            port,
+            7556,
             null,
             .{
                 .connect_timeout_ms = 100,
@@ -278,6 +291,9 @@ test "connect failures use exponential reconnect backoff" {
             },
         ),
     );
+    try std.testing.expectEqual(@as(usize, 3), Mock.attempts);
+    try std.testing.expect(Mock.timestamps[1].nanoseconds - Mock.timestamps[0].nanoseconds >= 10 * std.time.ns_per_ms);
+    try std.testing.expect(Mock.timestamps[2].nanoseconds - Mock.timestamps[1].nanoseconds >= 20 * std.time.ns_per_ms);
     try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() >= 30);
 }
 

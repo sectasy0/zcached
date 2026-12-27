@@ -103,7 +103,11 @@ test "Server expires idle clients and enforces a deadline across request fragmen
         result: anyerror!void = undefined,
 
         fn run(io: std.Io, state: *@This()) void {
-            state.result = check(io);
+            state.result = check(io) catch |err| {
+                if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+                state.result = err;
+                return;
+            };
         }
 
         fn check(io: std.Io) !void {
@@ -177,7 +181,11 @@ fn expectClosed(io: std.Io, stream: std.Io.net.Stream, ms: i64) !void {
         .socket_handle = stream.socket.handle,
         .data = &buffers,
     } }, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } });
-    try std.testing.expectEqual(@as(usize, 0), (try result.net_read).data_len);
+    const read = result.net_read catch |err| switch (err) {
+        error.ConnectionResetByPeer => return,
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(usize, 0), read.data_len);
 }
 
 test "Server resumes accepting after its client limit is released" {

@@ -340,41 +340,43 @@ test "cyclic reschedule fails when enqueueInner times out" {
 }
 
 test "cyclic reschedule succeeds after retries" {
+    const io = runtime_io.get();
     var agent: Agent = try .init(allocator, &running);
+    defer agent.deinit();
     var q = &agent.queue;
 
-    q.capacity = 2;
+    agent.reschedule_retries = 200;
+    agent.reschedule_retry_delay_ms = 50;
 
-    agent.reschedule_retry_delay_ms = 5;
-
-    var counter: usize = 0;
-
+    var counter: std.atomic.Value(usize) = .init(0);
+    var completed: std.Io.Event = .unset;
     const Wrapper = struct {
-        pub fn foo(args: anytype) void {
-            args.counter.* += 1;
+        fn run(count: *std.atomic.Value(usize), done: *std.Io.Event) void {
+            if (count.fetchAdd(1, .monotonic) + 1 >= 2) done.set(runtime_io.get());
         }
     };
 
-    // Enqueue one cyclic task
-    try q.enqueue(
-        allocator,
-        Wrapper.foo,
-        .{.{ .counter = &counter }},
-        .{ .interval = 1 },
-    );
-
-    // Start the worker
+    try q.enqueue(allocator, Wrapper.run, .{ &counter, &completed }, .{ .interval = 1 });
+    try q.enqueue(allocator, struct {
+        fn run() void {}
+    }.run, .{}, .{ .interval = 60 });
+    q.capacity = 1;
     try agent.kickoff();
 
-    // Give some time for the worker to attempt reschedule
-    runtime_io.sleepNanoseconds(100 * std.time.ns_per_ms);
-
+    const limit = runtime_io.timestampNanoseconds() + 5 * std.time.ns_per_s;
+    while (true) {
+        q.lock.lock();
+        const remaining = q.delayed.count();
+        q.lock.unlock();
+        if (remaining == 1) break;
+        if (runtime_io.timestampNanoseconds() >= limit) return error.TaskNotDequeued;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try io.sleep(.fromMilliseconds(150), .awake);
+    q.lock.lock();
     q.capacity = null;
+    q.lock.unlock();
 
-    runtime_io.sleepNanoseconds(2 * std.time.ns_per_s);
-
-    agent.deinit();
-
-    // Task should execute multiple times
-    try std.testing.expect(counter >= 2);
+    try completed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    try std.testing.expect(counter.load(.monotonic) >= 2);
 }
