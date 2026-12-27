@@ -1,4 +1,4 @@
-name: zcached tests
+name: zcached build and tests
 
 on:
   push:
@@ -9,21 +9,33 @@ on:
   pull_request:
 
 jobs:
-  tests:
-    name: Tests (${{ matrix.platform }})
+  build-and-test:
+    name: Build and test (${{ matrix.platform }}, ${{ matrix.optimize }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
+        runner:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - macos-15
+          - windows-latest
+        optimize:
+          - Debug
+          - ReleaseSafe
+          - ReleaseFast
         include:
-          - platform: linux-x86_64
-            runner: ubuntu-latest
-          - platform: linux-aarch64
-            runner: ubuntu-24.04-arm
-          - platform: macos-x86_64
-            runner: macos-13
-          - platform: macos-aarch64
-            runner: macos-15
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-aarch64
+          - runner: macos-15-intel
+            platform: macos-x86_64
+          - runner: macos-15
+            platform: macos-aarch64
+          - runner: windows-latest
+            platform: windows-x86_64
 
     steps:
       - name: Checkout repository
@@ -40,13 +52,56 @@ jobs:
 
       - name: Configure macOS SDK
         if: runner.os == 'macOS'
-        run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> $GITHUB_ENV
+        run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
       - name: Lint code
         uses: ./.github/actions/lint
 
-      - name: Run tests
-        run: zig build test
+      - name: Build and run tests
+        if: matrix.optimize == 'Debug'
+        run: zig build -Doptimize=${{ matrix.optimize }} install test
+
+      - name: Build
+        if: matrix.optimize != 'Debug'
+        run: zig build -Doptimize=${{ matrix.optimize }}
+
+      - name: Run Windows evented I/O tests
+        if: runner.os == 'Windows' && matrix.optimize == 'Debug'
+        run: zig build test-io
+
+      - name: Build TLS
+        if: runner.os == 'Linux'
+        run: zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
+
+      - name: Build TLS (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          OPENSSL_DIR="$(brew --prefix openssl)"
+          [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
+          export OPENSSL_DIR
+          zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
+
+      - name: Build TLS (Windows)
+        if: runner.os == 'Windows'
+        run: zig build -Dtls-enabled=true -Doptimize=${{ matrix.optimize }}
+
+  build-windows-arm64:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        optimize:
+          - Debug
+          - ReleaseSafe
+          - ReleaseFast
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: ./.github/actions/install
+
+      - name: Compile Windows ARM64
+        run: zig build -Dtarget=aarch64-windows-gnu -Doptimize=${{ matrix.optimize }} test-windows
 
   race-linux:
     runs-on: ubuntu-latest
@@ -59,21 +114,3 @@ jobs:
 
       - name: Run ThreadSanitizer stress smoke test
         run: zig build -Dsanitize-thread=true test-race -- --stress-clients 16 --requests 100
-
-  tests-windows:
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Zig
-        uses: ./.github/actions/install
-
-      - name: Lint code
-        uses: ./.github/actions/lint
-
-      - name: Run Windows tests
-        run: zig build test
-
-      - name: Run Windows evented I/O tests
-        run: zig build test-io
