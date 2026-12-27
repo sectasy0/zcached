@@ -85,18 +85,38 @@ test "scheduled snapshots use configured directory and prune only older snapshot
     try fixture.agent.kickoff();
     try persister.start(&fixture.agent, memory);
     const io = runtime_io.get();
-    const limit = runtime_io.timestampNanoseconds() + 5 * std.time.ns_per_s;
+    const limit = runtime_io.timestampNanoseconds() + 10 * std.time.ns_per_s;
     while (memory.last_save.load(.monotonic) == 0 and runtime_io.timestampNanoseconds() < limit)
         try io.sleep(.fromMilliseconds(10), .awake);
+    const first_save = memory.last_save.load(.monotonic);
+    try std.testing.expect(first_save > 2);
+    while (memory.last_save.load(.monotonic) == first_save and runtime_io.timestampNanoseconds() < limit)
+        try io.sleep(.fromMilliseconds(10), .awake);
     persister.stop();
-    try std.testing.expect(memory.last_save.load(.monotonic) > 2);
-    const removed = dir.openFile("dump_1.zcpf", .{});
-    if (removed) |file| file.close() else |_| {}
-    try std.testing.expectError(error.FileNotFound, removed);
-    for ([_][]const u8{ "dump_2.zcpf", "unrelated.zcpf" }) |name| {
-        const file = try dir.openFile(name, .{});
-        file.close();
+    const last_save = memory.last_save.load(.monotonic);
+    try std.testing.expect(last_save > first_save);
+    for ([_][]const u8{ "dump_1.zcpf", "dump_2.zcpf" }) |name| {
+        const removed = dir.openFile(name, .{});
+        if (removed) |file| file.close() else |_| {}
+        try std.testing.expectError(error.FileNotFound, removed);
     }
+    const unrelated = try dir.openFile("unrelated.zcpf", .{});
+    unrelated.close();
+    var count: usize = 0;
+    var newest: i64 = 0;
+    var iter = dir.iterate();
+    while (try iter.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, "unrelated.zcpf")) continue;
+        try std.testing.expectEqual(.file, entry.kind);
+        try std.testing.expect(std.mem.startsWith(u8, entry.name, "dump_"));
+        try std.testing.expect(std.mem.endsWith(u8, entry.name, ".zcpf"));
+        const timestamp = try std.fmt.parseInt(i64, entry.name["dump_".len .. entry.name.len - ".zcpf".len], 10);
+        try std.testing.expect(timestamp > 2);
+        newest = @max(newest, timestamp);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(last_save, newest);
     memory.flush();
     try persister.load(memory);
     try std.testing.expectEqual(@as(i64, 12), (try memory.get("scheduled")).int);
