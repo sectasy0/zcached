@@ -34,6 +34,8 @@ main_fiber: Fiber,
 scheduler_context: Io.fiber.Context,
 /// Guarded scheduler stack and storage for the scheduler's launch closure.
 scheduler_stack: []align(16) u8,
+/// Coalesces wake-pipe writes while one notification is already pending.
+wake_pending: std.atomic.Value(bool) = .init(false),
 /// Completed fiber awaiting scheduler bookkeeping and possible reclamation.
 finished: ?*Fiber = null,
 /// Requests scheduler shutdown during backend deinitialization.
@@ -103,7 +105,7 @@ const Wait = union(enum) {
 const Fiber = struct {
     /// Saved machine state used when this fiber is suspended.
     context: Io.fiber.Context = undefined,
-    /// Owned execution stack; allocated on task creation and freed on completion.
+    /// Execution stack, returned to the scheduler after the task finishes.
     stack: ?[]align(16) u8 = null,
     /// Aligned copy of callback arguments retained until task destruction.
     arguments: ?[]align(64) u8 = null,
@@ -208,6 +210,22 @@ pub fn deinit(self: *Evented) void {
     Scheduler.freeStack(self.scheduler_stack);
     self.blocking.deinit();
     self.* = undefined;
+}
+
+/// Sets the maximum number of completed fiber stacks retained by this backend.
+pub fn setStackPoolCapacity(self: *Evented, capacity: usize) void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    self.scheduler.setStackPoolCapacity(capacity);
+}
+
+/// Sets the guarded stack size used for subsequently allocated fibers.
+pub fn setStackPoolSize(self: *Evented, stack_size: usize) !void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    try self.scheduler.setStackPoolSize(stack_size);
 }
 
 /// Builds the I/O interface whose task operations use this fiber scheduler.
@@ -474,6 +492,8 @@ fn notify(self: *Evented) void {
         return;
     }
 
+    if (self.wake_pending.swap(true, .acq_rel)) return;
+
     const byte = [_]u8{1};
     while (true) {
         const result = posix.system.write(self.scheduler.wake_pipe[1], &byte, byte.len);
@@ -481,6 +501,7 @@ fn notify(self: *Evented) void {
             .SUCCESS, .AGAIN => return,
             .INTR => continue,
             else => |err| {
+                self.wake_pending.store(false, .release);
                 std.log.err("reactor wake failed: {s}", .{@tagName(err)});
                 @panic("reactor wake failed");
             },
@@ -508,9 +529,21 @@ pub fn switchToFiber(self: *Evented, fiber: *Fiber) void {
 
 pub fn consumeWake(self: *Evented, key: Reactor.Key) bool {
     if (builtin.os.tag == .windows or key.fd != self.scheduler.wake_pipe[0]) return false;
+
     var bytes: [256]u8 = undefined;
-    while (posix.system.read(key.fd, &bytes, bytes.len) > 0) {}
-    self.reactor.arm(key) catch |err| {
+    while (true) {
+        const result = posix.system.read(key.fd, &bytes, bytes.len);
+        switch (posix.errno(result)) {
+            .SUCCESS, .AGAIN => break,
+            .INTR => continue,
+            else => |err| {
+                std.log.err("reactor wake drain failed: {s}", .{@tagName(err)});
+                @panic("reactor wake drain failed");
+            },
+        }
+    }
+    self.wake_pending.store(false, .release);
+    self.reactor.rearm(key) catch |err| {
         std.log.err("reactor wake registration failed: {s}", .{@errorName(err)});
         @panic("reactor wake registration failed");
     };
@@ -520,16 +553,32 @@ pub fn consumeWake(self: *Evented, key: Reactor.Key) bool {
 /// Allocates a fiber stack and aligned argument/result storage.
 /// Callback alignments above 64 bytes are rejected as unavailable.
 fn create(self: *Evented, result_len: usize, alignment: std.mem.Alignment, arguments: []const u8, arguments_alignment: std.mem.Alignment) !*Fiber {
-    if (alignment.compare(.gt, .@"64") or arguments_alignment.compare(.gt, .@"64")) return error.ConcurrencyUnavailable;
+    if (alignment.compare(.gt, .@"64") or arguments_alignment.compare(.gt, .@"64")) {
+        return error.ConcurrencyUnavailable;
+    }
+
     const fiber = try self.allocator.create(Fiber);
     errdefer self.allocator.destroy(fiber);
-    const stack = try Scheduler.allocateStack();
-    errdefer Scheduler.freeStack(stack);
+
+    self.mutex.lock();
+    const stack = self.scheduler.acquireStack() catch |err| {
+        self.mutex.unlock();
+        return err;
+    };
+    self.mutex.unlock();
+    errdefer {
+        self.mutex.lock();
+        self.scheduler.releaseStack(stack);
+        self.mutex.unlock();
+    }
+
     const args = try self.allocator.alignedAlloc(u8, .@"64", @max(arguments.len, 1));
     errdefer self.allocator.free(args);
+
     const result = try self.allocator.alignedAlloc(u8, .@"64", @max(result_len, 1));
     fiber.* = .{ .stack = stack, .arguments = args, .result = result };
     @memcpy(args[0..arguments.len], arguments);
+
     const closure: *Closure = @ptrCast(@alignCast(stack[stack.len - @sizeOf(Closure) ..].ptr));
     closure.* = .{ .backend = self, .fiber = fiber };
     fiber.context = contextFor(closure);
@@ -613,19 +662,25 @@ fn cancelFuture(userdata: ?*anyopaque, future: *Io.AnyFuture, result: []u8, alig
 /// Adds a group task and increments group accounting before scheduling it.
 fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, arguments: []const u8, alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
     const self = from(userdata);
-    const fiber = self.create(0, .@"1", arguments, alignment) catch return error.ConcurrencyUnavailable;
+    const fiber = self.create(0, .@"1", arguments, alignment) catch {
+        return error.ConcurrencyUnavailable;
+    };
+
     fiber.group_start = start;
     fiber.group = group;
     self.mutex.lock();
+
     self.scheduler.addGroupMember(self.allocator, fiber, group) catch {
-        self.mutex.unlock();
         self.destroy(fiber);
+        self.mutex.unlock();
         return error.ConcurrencyUnavailable;
     };
+
     group.state += 2;
     group.token.store(group, .release);
     fiber.cancel_requested = group.state & 1 != 0;
     fiber.next = self.scheduler.fibers;
+
     self.scheduler.fibers = fiber;
     self.enqueue(fiber);
     self.mutex.unlock();
@@ -634,7 +689,15 @@ fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, arguments: []const u
 
 /// Adds group work or runs the callback inline if fiber creation is unavailable.
 fn groupAsync(userdata: ?*anyopaque, group: *Io.Group, arguments: []const u8, alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) void {
-    groupConcurrent(userdata, group, arguments, alignment, start) catch start(arguments.ptr);
+    groupConcurrent(
+        userdata,
+        group,
+        arguments,
+        alignment,
+        start,
+    ) catch {
+        start(arguments.ptr);
+    };
 }
 
 /// Waits for group completion and propagates cancellation to group members when requested.

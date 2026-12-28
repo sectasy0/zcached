@@ -22,10 +22,117 @@ test "config default values ipv4" {
     try std.testing.expect(config.address.eql(address));
     try std.testing.expectEqual(config.max_clients, 512);
     try std.testing.expectEqual(config.workers, 4);
+    try std.testing.expectEqual(@as(usize, 2), config.io.fiber_stack_pool_capacity);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), config.io.fiber_stack_size);
+    try std.testing.expectEqual(@as(usize, 512 * 1024), config.memory.allocator_pool_size);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), config.memory.pool_growth_chunk);
+    try std.testing.expectEqual(@as(f64, 0.25), config.memory.pool_shrink_threshold);
+    try std.testing.expectEqual(@as(f64, 0.5), config.memory.pool_shrink_factor);
+    try std.testing.expectEqual(@as(u64, 30_000), config.memory.pool_shrink_interval);
     try std.testing.expectEqual(config.client_buffer, 4096);
     try std.testing.expect(!config.log_network_payloads);
     try std.testing.expectEqual(config.max_request_size, 10 * 1024 * 1024);
     try std.testing.expectEqual(config.max_memory, 0);
+}
+
+test "config loads fiber stack pool capacity including zero" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+    for ([_]struct { source: []const u8, capacity: usize }{
+        .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = 0 } }", .capacity = 0 },
+        .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = 5 } }", .capacity = 5 },
+    }) |case| {
+        try file.create(std.testing.allocator, case.source);
+        var config = try Config.load(std.testing.allocator, file.path, null);
+        defer config.deinit();
+        try std.testing.expectEqual(case.capacity, config.io.fiber_stack_pool_capacity);
+    }
+}
+
+test "config loads byte sizes from numbers and unit strings" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+    for ([_]struct { source: []const u8, expected: usize }{
+        .{ .source = ".{ .io = .{ .fiber_stack_size = 2097152 } }", .expected = 2 * 1024 * 1024 },
+        .{ .source = ".{ .io = .{ .fiber_stack_size = \"2 MiB\" } }", .expected = 2 * 1024 * 1024 },
+        .{ .source = ".{ .max_memory = \"1GiB\", .max_request_size = \"10 MiB\", .client_buffer = \"4KiB\" }", .expected = 1024 * 1024 * 1024 },
+        .{ .source = ".{ .memory = .{ .limit = \"512MiB\" }, .network = .{ .max_pending_response_bytes = \"1MiB\", .max_response_bytes = \"8MiB\" } }", .expected = 512 * 1024 * 1024 },
+        .{ .source = ".{ .aof = .{ .rewrite_min_size = \"64MiB\", .rewrite_buffer_size = \"64KiB\", .rewrite_buffer_max_size = \"256KiB\" } }", .expected = 64 * 1024 * 1024 },
+    }) |case| {
+        try file.create(std.testing.allocator, case.source);
+        var config = try Config.load(std.testing.allocator, file.path, null);
+        defer config.deinit();
+        if (std.mem.indexOf(u8, case.source, ".fiber_stack_size") != null) {
+            try std.testing.expectEqual(case.expected, config.io.fiber_stack_size);
+        } else if (std.mem.indexOf(u8, case.source, ".max_memory") != null) {
+            try std.testing.expectEqual(case.expected, config.max_memory);
+            try std.testing.expectEqual(@as(usize, 10 * 1024 * 1024), config.max_request_size);
+            try std.testing.expectEqual(@as(usize, 4 * 1024), config.client_buffer);
+        } else if (std.mem.indexOf(u8, case.source, ".memory") != null) {
+            try std.testing.expectEqual(case.expected, config.memory.limit);
+            try std.testing.expectEqual(@as(usize, 1024 * 1024), config.network.max_pending_response_bytes);
+            try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), config.network.max_response_bytes);
+        } else {
+            try std.testing.expectEqual(case.expected, config.aof.rewrite_min_size);
+            try std.testing.expectEqual(@as(usize, 64 * 1024), config.aof.rewrite_buffer_size);
+            try std.testing.expectEqual(@as(usize, 256 * 1024), config.aof.rewrite_buffer_max_size);
+        }
+    }
+}
+
+test "config rejects invalid byte size strings" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+    for ([_][]const u8{
+        ".{ .max_request_size = \"10MB\" }",
+        ".{ .io = .{ .fiber_stack_size = \"four MiB\" } }",
+        ".{ .memory = .{ .limit = \"18446744073709551615GiB\" } }",
+    }) |source| {
+        try file.create(std.testing.allocator, source);
+        try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, file.path, null));
+    }
+}
+
+test "config loads per-shard allocator pool size" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+    try file.create(std.testing.allocator, ".{ .memory = .{ .allocator_pool_size = \"1MiB\" } }");
+    var config = try Config.load(std.testing.allocator, file.path, null);
+    defer config.deinit();
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), config.memory.allocator_pool_size);
+}
+
+test "config loads maintenance, daemon, log and network extensions" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+    try file.create(std.testing.allocator,
+        \\.{
+        \\    .network = .{ .write_timeout_ms = 2500, .accept_backlog = 256 },
+        \\    .maintenance = .{ .expired_key_purge_interval_ms = 250, .shutdown_timeout_ms = 8000, .save_on_shutdown = false, .flush_aof_on_shutdown = false },
+        \\    .daemon = .{ .enabled = true, .pid_path = "./tmp/zcached.pid", .working_directory = "./tmp" },
+        \\    .log = .{ .level = .warning, .path = "./tmp/zcached.log", .stdout = true, .flush_interval_ms = 250, .buffer_size = "8KiB", .batch_size = "32KiB", .max_buffer_size = "128KiB" },
+        \\}
+    );
+
+    var config = try Config.load(std.testing.allocator, file.path, null);
+    defer config.deinit();
+
+    try std.testing.expectEqual(@as(u32, 2500), config.network.write_timeout_ms);
+    try std.testing.expectEqual(@as(u31, 256), config.network.accept_backlog);
+    try std.testing.expectEqual(@as(u32, 250), config.maintenance.expired_key_purge_interval_ms);
+    try std.testing.expectEqual(@as(u32, 8000), config.maintenance.shutdown_timeout_ms);
+    try std.testing.expect(!config.maintenance.save_on_shutdown);
+    try std.testing.expect(!config.maintenance.flush_aof_on_shutdown);
+    try std.testing.expect(config.daemon.enabled);
+    try std.testing.expectEqualStrings("./tmp/zcached.pid", config.daemon.pid_path.?);
+    try std.testing.expectEqualStrings("./tmp", config.daemon.working_directory.?);
+    try std.testing.expectEqual(.warning, config.log.level);
+    try std.testing.expectEqualStrings("./tmp/zcached.log", config.log.path.?);
+    try std.testing.expect(config.log.stdout);
+    try std.testing.expectEqual(@as(u32, 250), config.log.flush_interval_ms);
+    try std.testing.expectEqual(@as(usize, 8 * 1024), config.log.buffer_size);
+    try std.testing.expectEqual(@as(usize, 32 * 1024), config.log.batch_size);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), config.log.max_buffer_size);
 }
 
 test "config can enable network payload logging explicitly" {
@@ -142,9 +249,19 @@ test "config rejects invalid operational settings" {
     const allocator = std.testing.allocator;
     for ([_]struct { source: []const u8, failure: anyerror }{
         .{ .source = ".{ .network = .{ .request_timeout_ms = -1 } }", .failure = error.ParseZon },
+        .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = -1 } }", .failure = error.ParseZon },
         .{ .source = ".{ .network = .{ .idle_timeout_ms = 4294967296 } }", .failure = error.ParseZon },
         .{ .source = ".{ .snapshot = .{ .path = \"\" } }", .failure = error.InvalidSnapshotPath },
         .{ .source = ".{ .auth = .{ .path = \"\" } }", .failure = error.InvalidAuthPath },
+        .{ .source = ".{ .memory = .{ .allocator_pool_size = \"513KiB\" } }", .failure = error.InvalidAllocatorPoolSize },
+        .{ .source = ".{ .memory = .{ .pool_growth_chunk = \"127KiB\" } }", .failure = error.InvalidPoolGrowthChunk },
+        .{ .source = ".{ .memory = .{ .pool_shrink_threshold = 1.1 } }", .failure = error.InvalidPoolShrinkSettings },
+        .{ .source = ".{ .memory = .{ .pool_shrink_threshold = 0.5, .pool_shrink_factor = 0 } }", .failure = error.InvalidPoolShrinkSettings },
+        .{ .source = ".{ .memory = .{ .allocator_pool_size = \"512KiB\", .pool_growth_chunk = \"128KiB\", .huge_pages = true } }", .failure = error.InvalidHugePageConfiguration },
+        .{ .source = ".{ .network = .{ .accept_backlog = 0 } }", .failure = error.InvalidAcceptBacklog },
+        .{ .source = ".{ .log = .{ .buffer_size = \"0B\" } }", .failure = error.InvalidLogBufferSettings },
+        .{ .source = ".{ .maintenance = .{ .expired_key_purge_interval_ms = 0 } }", .failure = error.InvalidMaintenanceSettings },
+        .{ .source = ".{ .aof = .{ .buffer_size = \"0B\" } }", .failure = error.InvalidAOFBufferSettings },
         .{ .source = ".{ .snapshot = .{ .path = \"./persist\" }, .log = .{ .level = .verbose } }", .failure = error.ParseZon },
     }) |case| {
         try file.create(allocator, case.source);

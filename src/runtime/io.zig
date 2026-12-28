@@ -19,28 +19,47 @@ pub const Worker = struct {
     /// Starts the worker, waits for initialization, then invokes `function`.
     /// The callback receives the worker's I/O interface; startup errors are
     /// returned, while the callback runs until it returns.
-    pub fn start(self: *Worker, io: std.Io, allocator: std.mem.Allocator, comptime function: anytype, args: anytype) !void {
+    pub fn start(self: *Worker, io: std.Io, allocator: std.mem.Allocator, stack_pool_capacity: usize, stack_size: usize, comptime function: anytype, args: anytype) !void {
         std.debug.assert(self.thread == null);
         self.* = .{};
         const Entry = struct {
             /// Initializes the worker backend, binds its thread-local interface,
             /// and runs the requested callback on this thread.
-            fn run(worker: *Worker, parent_io: std.Io, alloc: std.mem.Allocator, arguments: @TypeOf(args)) void {
+            fn run(worker: *Worker, parent_io: std.Io, alloc: std.mem.Allocator, capacity: usize, configured_stack_size: usize, arguments: @TypeOf(args)) void {
                 worker.backend.init(alloc) catch |err| {
                     worker.init_error = err;
                     worker.ready.set(parent_io);
                     return;
                 };
                 defer worker.backend.deinit();
+
+                worker.backend.setStackPoolCapacity(capacity);
+                worker.backend.setStackPoolSize(configured_stack_size) catch |err| {
+                    worker.init_error = err;
+                    worker.ready.set(parent_io);
+                    return;
+                };
+
                 const worker_io = worker.backend.io();
                 const previous_io = thread_runtime;
+
                 thread_runtime = worker_io;
                 defer thread_runtime = previous_io;
+
                 worker.ready.set(parent_io);
                 @call(.auto, function, .{worker_io} ++ arguments);
             }
         };
-        self.thread = try std.Thread.spawn(.{}, Entry.run, .{ self, io, allocator, args });
+
+        self.thread = try std.Thread.spawn(.{}, Entry.run, .{
+            self,
+            io,
+            allocator,
+            stack_pool_capacity,
+            stack_size,
+            args,
+        });
+
         self.ready.waitUncancelable(io);
         if (self.init_error) |err| {
             self.join();

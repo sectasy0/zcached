@@ -375,6 +375,37 @@ test "everysec preserves pending bytes beyond the retained buffer threshold" {
     try std.testing.expectEqualStrings("\x03last\x03", bytes[6 + payload.len ..]);
 }
 
+test "AOF uses configured buffer and rewrite sizes" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+
+    fixture.config.aof.buffer_size = 1024;
+    fixture.config.aof.buffer_max_size = 2048;
+    fixture.config.aof.auto_flush_threshold = 16;
+    fixture.config.aof.rewrite_buffer_size = 512;
+    fixture.config.aof.rewrite_buffer_max_size = 1024;
+
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .auto);
+
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+
+    try std.testing.expect(aof.buffer.capacity >= 1024);
+    try std.testing.expect(aof.rewrite_buffer.capacity >= 512);
+    try std.testing.expectEqual(@as(usize, 2048), aof.buffer_max_size);
+    try std.testing.expectEqual(@as(usize, 1024), aof.rewrite_buffer_max_size);
+    try std.testing.expectEqual(@as(usize, 16), aof.auto_flush_threshold);
+
+    try aof.append("x");
+    try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
+    try aof.append("123456789012345");
+    try std.testing.expect((try fileSize(path)) > 0);
+}
+
 // Checks automatic flushing occurs only when the configured buffer threshold is reached.
 test "auto strategy flushes when the buffer threshold is reached" {
     var fixture = try ContextFixture.init();

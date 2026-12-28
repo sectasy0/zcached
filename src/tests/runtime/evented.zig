@@ -305,7 +305,7 @@ test "evented synchronization wakes fibers on another reactor thread" {
     try std.testing.expectEqual(@as(usize, 4000), shared.count);
 }
 
-test "evented completed group members release stacks before the group is canceled" {
+test "evented completed group members return stacks before the group is canceled" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
@@ -330,8 +330,158 @@ test "evented completed group members release stacks before the group is cancele
     try completed.waitTimeout(interface, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
     try std.testing.expect(backend.scheduler.fibers != null);
     try std.testing.expect(backend.scheduler.fibers.?.next == null);
+    try std.testing.expectEqual(@as(usize, 2), backend.scheduler.stack_pool.cached_count);
     group.cancel(interface);
     try std.testing.expect(backend.scheduler.fibers == null);
+}
+
+test "evented reuses a completed future's stack before it is awaited" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const interface = backend.io();
+    var completed: Io.Event = .unset;
+    const Work = struct {
+        fn run(io_arg: Io, event: *Io.Event) usize {
+            event.set(io_arg);
+            return 42;
+        }
+    };
+    var first = try interface.concurrent(Work.run, .{ interface, &completed });
+    defer _ = first.cancel(interface);
+    const original_stack = backend.scheduler.fibers.?.stack.?.ptr;
+    try completed.waitTimeout(interface, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+    try std.testing.expect(backend.scheduler.fibers.?.stack == null);
+    try std.testing.expectEqual(@as(usize, 1), backend.scheduler.stack_pool.cached_count);
+
+    var second = try interface.concurrent(Work.run, .{ interface, &completed });
+    defer _ = second.cancel(interface);
+    try std.testing.expectEqual(original_stack, backend.scheduler.fibers.?.stack.?.ptr);
+    try std.testing.expectEqual(@as(usize, 0), backend.scheduler.stack_pool.cached_count);
+    try std.testing.expectEqual(@as(usize, 42), second.await(interface));
+    try std.testing.expectEqual(@as(usize, 42), first.await(interface));
+}
+
+test "evented stack pool honors capacity changes and can be disabled" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const interface = backend.io();
+    const Work = struct {
+        fn run() void {}
+    };
+
+    backend.setStackPoolCapacity(5);
+    var group: Io.Group = .init;
+    defer group.cancel(interface);
+    for (0..5) |_| try group.concurrent(interface, Work.run, .{});
+    try group.await(interface);
+    try std.testing.expectEqual(@as(usize, 5), backend.scheduler.stack_pool.cached_count);
+
+    backend.setStackPoolCapacity(1);
+    try std.testing.expectEqual(@as(usize, 1), backend.scheduler.stack_pool.cached_count);
+    backend.setStackPoolCapacity(0);
+    try std.testing.expectEqual(@as(usize, 0), backend.scheduler.stack_pool.cached_count);
+    var future = try interface.concurrent(Work.run, .{});
+    future.await(interface);
+    try std.testing.expectEqual(@as(usize, 0), backend.scheduler.stack_pool.cached_count);
+}
+
+test "evented stack pool uses configurable guarded stack sizes" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const interface = backend.io();
+
+    const stack_size = 2 * std.heap.pageSize();
+    try backend.setStackPoolSize(stack_size);
+    var future = try interface.concurrent(struct {
+        fn run() void {}
+    }.run, .{});
+    try std.testing.expectEqual(stack_size, backend.scheduler.fibers.?.stack.?.len);
+    future.await(interface);
+    try std.testing.expectEqual(@as(usize, 1), backend.scheduler.stack_pool.cached_count);
+
+    try backend.setStackPoolSize(4 * 1024 * 1024);
+    try std.testing.expectEqual(@as(usize, 0), backend.scheduler.stack_pool.cached_count);
+    try std.testing.expectError(error.InvalidFiberStackSize, backend.setStackPoolSize(std.heap.pageSize() + 1));
+}
+
+test "worker applies its configured fiber stack pool capacity" {
+    const Worker = @import("runtime_io").Worker;
+    const State = struct {
+        worker: *Worker,
+        capacity: usize = undefined,
+        cached: usize = undefined,
+        failure: ?anyerror = null,
+
+        fn run(io_arg: Io, state: *@This()) void {
+            state.work(io_arg) catch |err| {
+                state.failure = err;
+            };
+        }
+
+        fn work(state: *@This(), io_arg: Io) !void {
+            const Work = struct {
+                fn run() void {}
+            };
+            var group: Io.Group = .init;
+            defer group.cancel(io_arg);
+            for (0..3) |_| try group.concurrent(io_arg, Work.run, .{});
+            try group.await(io_arg);
+            state.capacity = state.worker.backend.scheduler.stack_pool.capacity;
+            state.cached = state.worker.backend.scheduler.stack_pool.cached_count;
+        }
+    };
+    for ([_]struct { capacity: usize, cached: usize }{
+        .{ .capacity = 0, .cached = 0 },
+        .{ .capacity = 5, .cached = 3 },
+    }) |case| {
+        var worker: Worker = .{};
+        var state: State = .{ .worker = &worker };
+        try worker.start(std.testing.io, std.testing.allocator, case.capacity, 4 * 1024 * 1024, State.run, .{&state});
+        worker.join();
+        if (state.failure) |err| return err;
+        try std.testing.expectEqual(case.capacity, state.capacity);
+        try std.testing.expectEqual(case.cached, state.cached);
+    }
+}
+
+test "evented reuses stacks while a foreign thread schedules futures" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const interface = backend.io();
+    const Work = struct {
+        fn value() usize {
+            return 42;
+        }
+        fn run(io_arg: Io) !void {
+            for (0..128) |_| {
+                var future = try io_arg.concurrent(value, .{});
+                try std.testing.expectEqual(@as(usize, 42), future.await(io_arg));
+            }
+        }
+    };
+    const Foreign = struct {
+        io: Io,
+        done: Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            Work.run(self.io) catch |err| {
+                self.failure = err;
+            };
+            self.done.set(self.io);
+        }
+    };
+    var foreign: Foreign = .{ .io = interface };
+    const thread = try std.Thread.spawn(.{}, Foreign.run, .{&foreign});
+    defer thread.join();
+    const owner_result = Work.run(interface);
+    try foreign.done.waitTimeout(interface, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    if (foreign.failure) |err| return err;
+    try owner_result;
 }
 
 test "evented cancellation protection, cleanup and recancel" {

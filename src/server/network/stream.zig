@@ -54,12 +54,16 @@ pub fn StreamT(comptime tls_enabled: bool) type {
 
         /// Writes some bytes to the stream; an empty input succeeds without I/O.
         pub fn write(self: *Self, bytes: []const u8) WriteError!usize {
+            return self.writeTimed(bytes, .none);
+        }
+
+        pub fn writeTimed(self: *Self, bytes: []const u8, timeout: std.Io.Timeout) WriteError!usize {
             if (self.closed) return error.StreamClosed;
             if (bytes.len == 0) return 0;
             if (tls_enabled) {
-                if (self.ctx) |*ctx| return ctx.write(self.socket, bytes);
+                if (self.ctx) |*ctx| return ctx.writeTimed(self.socket, bytes, timeout);
             }
-            return socket_io.write(self.io, self.socket, bytes);
+            return socket_io.writeTimed(self.io, self.socket, bytes, timeout);
         }
 
         /// Repeats writes until all bytes are sent or an error interrupts progress.

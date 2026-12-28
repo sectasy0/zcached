@@ -47,6 +47,55 @@ test "fabric routes to independently owned heaps and aggregates all shards" {
     for (keys.items) |key| try std.testing.expectError(error.NotFound, fabric.get(key.str));
 }
 
+test "shard allocator pool reuses buddy blocks and falls back to debug heap" {
+    var fabric = try Fabric.init(std.testing.allocator, .{
+        .shard_count = 1,
+        .default_capacity = 0,
+        .allocator_pool_size = 64 * 1024,
+    });
+    defer fabric.deinit();
+
+    const shard = &fabric.shards[0];
+    const allocator = shard.pool.allocator();
+    const first = try allocator.alloc(u8, 100);
+    try std.testing.expect(shard.pool.contains(first.ptr));
+    allocator.free(first);
+
+    const reused = try allocator.alloc(u8, 100);
+    try std.testing.expectEqual(first.ptr, reused.ptr);
+    allocator.free(reused);
+
+    const overflow = try allocator.alloc(u8, 256 * 1024);
+    try std.testing.expect(!shard.pool.contains(overflow.ptr));
+    allocator.free(overflow);
+    try std.testing.expectEqual(@as(usize, 0), shard.pool.allocated_blocks);
+}
+
+test "shard allocator pool grows by configured chunks" {
+    var fabric = try Fabric.init(std.testing.allocator, .{
+        .shard_count = 1,
+        .default_capacity = 0,
+        .allocator_pool_size = 128,
+        .pool_growth_chunk = 128,
+    });
+    defer fabric.deinit();
+
+    const shard = &fabric.shards[0];
+    const allocator = shard.pool.allocator();
+    const first = try allocator.alloc(u8, 128);
+    const second = try allocator.alloc(u8, 128);
+    try std.testing.expect(shard.pool.contains(first.ptr));
+    try std.testing.expect(shard.pool.contains(second.ptr));
+    allocator.free(first);
+    allocator.free(second);
+    try std.testing.expectEqual(@as(usize, 256), shard.pool.total_capacity);
+    const cooldown = @as(i96, @intCast(shard.pool.shrink_interval_ns));
+    shard.pool.maybeShrink(shard.pool.last_growth_ns + cooldown - 1);
+    try std.testing.expectEqual(@as(usize, 256), shard.pool.total_capacity);
+    shard.pool.maybeShrink(shard.pool.last_growth_ns + cooldown);
+    try std.testing.expectEqual(@as(usize, 128), shard.pool.total_capacity);
+}
+
 test "fabric copy and rename preserve ownership within and across shards" {
     for ([_]usize{ 1, 3 }) |shard_count| {
         var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = shard_count, .default_capacity = 0 });
@@ -86,6 +135,8 @@ test "memory accepts legacy and section limits and rejects invalid shard setting
     try fixture.memory.?.put("allowed", .{ .int = 1 });
     try std.testing.expectError(error.InvalidShardCount, Fabric.init(std.testing.allocator, .{ .shard_count = 0 }));
     try std.testing.expectError(error.InvalidCapacity, Fabric.init(std.testing.allocator, .{ .default_capacity = std.math.maxInt(u32) }));
+    try std.testing.expectError(error.InvalidPoolCapacity, Fabric.init(std.testing.allocator, .{ .allocator_pool_size = 513 * 1024 }));
+    try std.testing.expectError(error.InvalidPoolCapacity, Fabric.init(std.testing.allocator, .{ .pool_growth_chunk = 513 * 1024 }));
 }
 
 fn initializeReservedShards(allocator: std.mem.Allocator) !void {

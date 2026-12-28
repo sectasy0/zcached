@@ -36,6 +36,17 @@ For a one-time environment:
 Create the directories before starting and do not share snapshot/AOF paths
 between multiple server instances.
 
+`.io.fiber_stack_pool_capacity` sets the number of completed fiber stacks retained
+per runtime backend (default 2); set it to 0 to disable reuse. The main backend
+and each worker have separate pool allocators. Each pooled stack reserves 4 MiB
+plus a guard page, may retain resident memory, and retains commit charge on
+Windows. `.io.fiber_stack_size` controls the fiber stack size in bytes (default
+4 MiB); it must be page-aligned.
+
+Byte-size configuration fields accept either an integer or a quoted value with a
+binary unit, for example `"4KiB"`, `"64 MiB"`, or `"1GiB"`. Supported units are
+`B`, `KiB`, `MiB`, `GiB`, and `TiB`.
+
 ## Basic use
 
 Use the official CLI so command encoding and response framing are handled

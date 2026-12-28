@@ -84,3 +84,28 @@ test "rapid cancellation generations never deliver an old watch" {
     try std.testing.expectEqual(key, events[0]);
     try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
 }
+
+test "deferred rearm is submitted by wait and can be canceled first" {
+    var reactor = try init(std.testing.allocator);
+    defer reactor.deinit();
+    const fds = try testPipe();
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    const key: Key = .{ .fd = fds[0], .interest = .read };
+    var events: [1]Key = undefined;
+
+    try reactor.arm(key);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(fds[1], "x", 1));
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
+
+    try reactor.rearm(key);
+    try reactor.disarm(key);
+    try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
+
+    try reactor.arm(key);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(fds[1], "y", 1));
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try std.testing.expectEqual(key, events[0]);
+}

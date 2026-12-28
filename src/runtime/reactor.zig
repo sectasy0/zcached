@@ -356,6 +356,10 @@ const Native = switch (builtin.os.tag) {
     .windows => void,
     else => @compileError("The native reactor supports macOS, Linux, and Windows"),
 };
+const PendingChanges = if (builtin.os.tag == .macos) struct {
+    items: [64]std.c.Kevent = undefined,
+    len: usize = 0,
+} else void;
 
 /// Allocator used for watch and generation maps for this reactor's lifetime.
 allocator: std.mem.Allocator,
@@ -367,6 +371,7 @@ watches: std.AutoHashMapUnmanaged(Key, Watch) = .empty,
 generations: std.AutoHashMapUnmanaged(u64, Key) = .empty,
 /// Next unique token; exhaustion is reported rather than reusing a generation.
 next_id: u64 = 1,
+pending_changes: PendingChanges = if (builtin.os.tag == .macos) .{} else {},
 overlapped: Overlapped = undefined,
 
 /// Creates the native event queue, failing when required OS capabilities are absent.
@@ -428,6 +433,16 @@ pub fn deinit(self: *Reactor) void {
 /// Registers `key` once; repeated registration is a no-op. The descriptor stays
 /// caller-owned, and invalid descriptors or exhausted generations are errors.
 pub fn arm(self: *Reactor, key: Key) !void {
+    return self.armInner(key, false);
+}
+
+/// Re-registers a one-shot watch for the next wait.
+/// On macOS the change is submitted together with the blocking `kevent` call.
+pub fn rearm(self: *Reactor, key: Key) !void {
+    return self.armInner(key, true);
+}
+
+fn armInner(self: *Reactor, key: Key, defer_change: bool) !void {
     if (self.watches.contains(key)) return;
 
     if (comptime builtin.os.tag != .windows) {
@@ -445,7 +460,14 @@ pub fn arm(self: *Reactor, key: Key) !void {
     try self.generations.ensureUnusedCapacity(self.allocator, 1);
 
     if (builtin.os.tag == .macos) {
-        try self.change(key, id, std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.ONESHOT);
+        const native_change = eventFor(key, id, std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.ONESHOT);
+        if (defer_change) {
+            if (self.pending_changes.len == self.pending_changes.items.len) {
+                return error.TooManyPendingChanges;
+            }
+            self.pending_changes.items[self.pending_changes.len] = native_change;
+            self.pending_changes.len += 1;
+        } else try self.applyChange(native_change);
     } else if (builtin.os.tag == .linux) {
         const mask: u32 = (if (key.interest == .read) @as(u32, linux.POLL.IN) else @as(u32, linux.POLL.OUT)) |
             linux.POLL.ERR | linux.POLL.HUP;
@@ -470,11 +492,13 @@ pub fn arm(self: *Reactor, key: Key) !void {
 pub fn disarm(self: *Reactor, key: Key) !void {
     const watch = self.watches.get(key) orelse return;
     if (builtin.os.tag == .macos) {
-        self.change(key, watch.id, std.c.EV.DELETE) catch |err| switch (err) {
-            // A closed fd or an already-emitted EV_ONESHOT is already deleted.
-            error.FileNotFound, error.FileDescriptorInvalid => {},
-            else => return err,
-        };
+        if (!self.removePendingChange(key, watch.id)) {
+            self.applyChange(eventFor(key, watch.id, std.c.EV.DELETE)) catch |err| switch (err) {
+                // A closed fd or an already-emitted EV_ONESHOT is already deleted.
+                error.FileNotFound, error.FileDescriptorInvalid => {},
+                else => return err,
+            };
+        }
     } else if (builtin.os.tag == .linux and !watch.ready) {
         while (true) {
             _ = self.native.poll_remove(0, watch.id) catch |err| switch (err) {
@@ -516,8 +540,6 @@ pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
         }
     }
 
-    try self.flush();
-
     var entered = false;
     while (true) {
         _ = try self.drain();
@@ -527,7 +549,16 @@ pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
         const remaining: ?u64 = if (deadline) |end| end -| try monotonic() else null;
         if (remaining == 0 and entered) return 0;
 
-        try self.enterWait(remaining);
+        const submitted = self.native.flush_sq();
+        const outcome = self.enterWait(submitted, remaining) catch |err| switch (err) {
+            error.CompletionQueueOvercommitted, error.SystemResources => {
+                if (try self.drain() == 0) return err;
+                continue;
+            },
+            else => return err,
+        };
+        if (outcome == .timed_out) return 0;
+        if (outcome == .interrupted) continue;
 
         entered = true;
     }
@@ -587,16 +618,31 @@ fn emit(self: *Reactor, events: []Key) usize {
 }
 
 /// Applies a single kqueue change, retrying interrupted syscalls.
-fn change(self: *Reactor, key: Key, id: u64, flags: u16) !void {
-    const changes = [1]std.c.Kevent{.{
+fn eventFor(key: Key, id: u64, flags: u16) std.c.Kevent {
+    return .{
         .ident = @intCast(key.fd),
         .filter = if (key.interest == .read) std.c.EVFILT.READ else std.c.EVFILT.WRITE,
         .flags = flags,
         .fflags = 0,
         .data = 0,
         .udata = @intCast(id),
-    }};
+    };
+}
 
+fn removePendingChange(self: *Reactor, key: Key, id: u64) bool {
+    const expected = eventFor(key, id, 0);
+    for (self.pending_changes.items[0..self.pending_changes.len], 0..) |change, index| {
+        if (change.ident != expected.ident or change.filter != expected.filter or change.udata != expected.udata) continue;
+
+        self.pending_changes.len -= 1;
+        self.pending_changes.items[index] = self.pending_changes.items[self.pending_changes.len];
+        return true;
+    }
+    return false;
+}
+
+fn applyChange(self: *Reactor, native_change: std.c.Kevent) !void {
+    const changes = [1]std.c.Kevent{native_change};
     var unused: [0]std.c.Kevent = .{};
     while (true) {
         const rc = std.c.kevent(
@@ -620,7 +666,6 @@ fn change(self: *Reactor, key: Key, id: u64, flags: u16) !void {
 fn waitKqueue(self: *Reactor, events: []Key, deadline: ?u64) !usize {
     var native_events: [128]std.c.Kevent = undefined;
 
-    const changes: [0]std.c.Kevent = .{};
     while (true) {
         var ts: std.c.timespec = undefined;
         if (deadline) |end| {
@@ -630,22 +675,25 @@ fn waitKqueue(self: *Reactor, events: []Key, deadline: ?u64) !usize {
                 .nsec = @intCast(ns % std.time.ns_per_s),
             };
         }
+
         const rc = std.c.kevent(
             self.native,
-            &changes,
-            0,
+            self.pending_changes.items[0..].ptr,
+            @intCast(self.pending_changes.len),
             &native_events,
             @intCast(
                 @min(events.len, native_events.len),
             ),
             if (deadline != null) &ts else null,
         );
+
         if (rc < 0) {
             const err = std.posix.errno(rc);
             if (err == .INTR) continue;
 
             return nativeError(err);
         }
+        self.pending_changes.len = 0;
         var count: usize = 0;
         for (native_events[0..@intCast(rc)]) |event| {
             const key = self.generations.get(event.udata) orelse continue;
@@ -731,8 +779,8 @@ fn complete(self: *Reactor, cqe: linux.io_uring_cqe) !void {
     _ = self.generations.remove(cqe.user_data);
 }
 
-/// Enters io_uring's wait syscall for completions, bounded by an optional duration.
-fn enterWait(self: *Reactor, remaining: ?u64) !void {
+/// Enters io_uring once to submit queued SQEs and wait for a completion.
+fn enterWait(self: *Reactor, to_submit: u32, remaining: ?u64) !enum { completed, interrupted, timed_out } {
     var ts: linux.kernel_timespec = undefined;
     var arg: linux.io_uring_getevents_arg = .{ .sigmask = 0, .sigmask_sz = 0, .pad = 0, .ts = 0 };
     var flags: u32 = linux.IORING_ENTER_GETEVENTS;
@@ -748,32 +796,31 @@ fn enterWait(self: *Reactor, remaining: ?u64) !void {
     const rc = linux.syscall6(
         .io_uring_enter,
         @as(u32, @bitCast(self.native.fd)),
-        0,
+        to_submit,
         if (remaining == 0) 0 else 1,
         flags,
         if (remaining != null) @intFromPtr(&arg) else 0,
         if (remaining != null) @sizeOf(linux.io_uring_getevents_arg) else 0,
     );
     switch (linux.errno(rc)) {
-        .SUCCESS, .TIME, .INTR => return, // outer loop recomputes the deadline
+        .SUCCESS => return .completed,
+        .INTR => return .interrupted,
+        .TIME => return .timed_out,
+        .AGAIN => return error.SystemResources,
+        .BUSY => return error.CompletionQueueOvercommitted,
         else => |err| return nativeError(err),
     }
 }
 
-/// Returns monotonic nanoseconds, retrying interrupted macOS clock queries.
+/// Returns monotonic nanoseconds using libc's vDSO path where available.
 fn monotonic() !u64 {
     var ts: std.c.timespec = undefined;
-    if (builtin.os.tag == .linux) {
-        const rc = linux.clock_gettime(.MONOTONIC, &ts);
-        if (linux.errno(rc) != .SUCCESS) return nativeError(linux.errno(rc));
-    } else {
-        while (true) {
-            const rc = std.c.clock_gettime(.MONOTONIC, &ts);
-            if (rc == 0) break;
-            const err = std.posix.errno(rc);
-            if (err == .INTR) continue;
-            return nativeError(err);
-        }
+    while (true) {
+        const rc = std.c.clock_gettime(.MONOTONIC, &ts);
+        if (rc == 0) break;
+        const err = std.posix.errno(rc);
+        if (err == .INTR) continue;
+        return nativeError(err);
     }
 
     return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(

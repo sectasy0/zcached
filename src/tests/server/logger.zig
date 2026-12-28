@@ -53,6 +53,30 @@ test "logger removes legacy decoration prefixes from messages" {
     try std.testing.expect(std.mem.indexOf(u8, buffer[0..read_size], "] * ") == null);
 }
 
+test "logger applies configured payload batch and retained buffer limits" {
+    const path = "./tmp/configured-logger-batch.log";
+    fs.cwd().deleteFile(path) catch {};
+    var running: std.atomic.Value(bool) = .init(true);
+    var agent = try Agent.init(std.testing.allocator, &running);
+    defer agent.deinit();
+    var logger = try Logger.init(std.testing.allocator, &agent, path, false);
+    defer {
+        logger.deinit();
+        fs.cwd().deleteFile(path) catch {};
+    }
+
+    logger.initial_buffer_size = 64;
+    logger.payload_batch_size = 16;
+    logger.retained_max_buffer_size = 32;
+    try logger.buffer.ensureUnusedCapacity(logger.initial_buffer_size);
+    logger.logEvent(.Request, "first");
+
+    try std.testing.expectEqual(@as(u64, 0), (try logger.file.stat()).size);
+    var task = agent.queue.dequeue();
+    task.executeAndDestroy(std.testing.allocator);
+    try std.testing.expect((try logger.file.stat()).size > 0);
+}
+
 test "queued logger dispatch preserves levels and owns event payloads" {
     const allocator = std.testing.allocator;
     const path = "./tmp/queued-network-payload.log";

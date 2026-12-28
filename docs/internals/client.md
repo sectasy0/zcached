@@ -29,6 +29,11 @@ connect/read/write deadlines, response limits, and reconnect backoff. The
 `execute` method sends one request and returns one ordered response. `pipeline`
 sends all requests before reading responses.
 
+The I/O backend must support concurrent network operations for configured
+deadlines. On Windows, Zig 0.17.1's `std.Io.Threaded` does not provide these
+operations; use the project's `runtime_io.Evented` backend instead. The CLI and
+C client use this backend for their connections.
+
 ```zig
 var client = try zcached.Client.connect(
     allocator,

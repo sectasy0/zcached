@@ -82,4 +82,8 @@ pub const StreamContext = struct {
     pub fn write(self: *StreamContext, socket: std.Io.net.Stream, bytes: []const u8) Error!usize {
         return self.stream.write(socket, bytes, .none);
     }
+
+    pub fn writeTimed(self: *StreamContext, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!usize {
+        return self.stream.write(socket, bytes, timeout);
+    }
 };

@@ -43,7 +43,17 @@ pub fn init(allocator: std.mem.Allocator, config: Config.Memory) !Fabric {
     errdefer for (shards[0..initialized]) |*shard| shard.deinit();
 
     for (shards) |*shard| {
-        try shard.init(allocator, budget, capacity);
+        try shard.init(
+            allocator,
+            budget,
+            capacity,
+            config.allocator_pool_size,
+            config.pool_growth_chunk,
+            config.huge_pages,
+            config.pool_shrink_threshold,
+            config.pool_shrink_factor,
+            config.pool_shrink_interval,
+        );
         initialized += 1;
     }
 

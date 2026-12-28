@@ -46,6 +46,10 @@ allocator: std.mem.Allocator,
 agent: ?*Agent,
 /// Minimum operational severity; payload logging is configured separately.
 level: LogLevel = .Debug,
+flush_interval_ms: u32 = 1000,
+initial_buffer_size: usize = 4096,
+payload_batch_size: usize = 64 * 1024,
+retained_max_buffer_size: usize = 256 * 1024,
 /// Periodic flush task, present after `start` succeeds.
 flush_task: ?Agent.ScheduledTask = null,
 /// Serializes access to the shared buffer and output files.
@@ -131,7 +135,8 @@ pub fn debug(self: *Logger, comptime format: []const u8, args: anytype) void {
 pub fn start(self: *Logger, agent: *Agent) !void {
     if (self.flush_task != null) return;
     self.agent = agent;
-    self.flush_task = try agent.scheduleCancelable(flushQueued, .{self}, 1);
+    const interval_seconds = self.flush_interval_ms / 1000 + @intFromBool(self.flush_interval_ms % 1000 != 0);
+    self.flush_task = try agent.scheduleCancelable(flushQueued, .{self}, @intCast(interval_seconds));
 }
 
 /// Scheduled callback that flushes buffered log output.
@@ -280,7 +285,7 @@ fn appendEvent(self: *Logger, etype: EType, payload: []const u8, batched: bool) 
             std.log.err("# failed to write network log to stdout: {any}", .{e});
         };
     }
-    if (!batched or self.buffer.items.len >= batch_size) self.flushLocked();
+    if (!batched or self.buffer.items.len >= self.payload_batch_size) self.flushLocked();
 }
 
 /// Formats a payload record, escaping embedded CRLF sequences.
@@ -321,7 +326,7 @@ fn flushLocked(self: *Logger) void {
         return;
     };
 
-    if (self.buffer.capacity > max_buffer_size) {
+    if (self.buffer.capacity > self.retained_max_buffer_size) {
         self.buffer.clearAndFree();
     } else {
         self.buffer.clearRetainingCapacity();

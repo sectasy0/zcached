@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const posix = std.posix;
 const Io = std.Io;
 const Reactor = @import("../reactor.zig");
-const stack_size = 4 * 1024 * 1024;
+const StackPool = @import("stack_pool.zig");
 
 pub fn State(comptime Fiber: type, comptime Key: type) type {
     return struct {
@@ -18,6 +18,7 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
         group_waiters: std.AutoHashMapUnmanaged(*Io.Group, Waiters) = .empty,
         group_members: std.AutoHashMapUnmanaged(*Io.Group, Waiters) = .empty,
         deadlines: std.ArrayListUnmanaged(*Fiber) = .empty,
+        stack_pool: StackPool.PoolAllocator = .{},
         current: *Fiber = undefined,
         wake_pipe: if (builtin.os.tag == .windows) void else [2]posix.fd_t,
 
@@ -33,11 +34,34 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             std.debug.assert(self.group_waiters.count() == 0);
             std.debug.assert(self.group_members.count() == 0);
             std.debug.assert(self.deadlines.items.len == 0);
+
             self.socket_waiters.deinit(allocator);
             self.future_waiters.deinit(allocator);
             self.group_waiters.deinit(allocator);
             self.group_members.deinit(allocator);
             self.deadlines.deinit(allocator);
+
+            self.stack_pool.deinit();
+        }
+
+        /// Caller holds the backend mutex.
+        pub fn acquireStack(self: *Self) ![]align(16) u8 {
+            return self.stack_pool.acquire();
+        }
+
+        /// Caller holds the backend mutex.
+        pub fn releaseStack(self: *Self, stack: []align(16) u8) void {
+            self.stack_pool.release(stack);
+        }
+
+        /// Caller holds the backend mutex.
+        pub fn setStackPoolCapacity(self: *Self, capacity: usize) void {
+            self.stack_pool.setCapacity(capacity);
+        }
+
+        /// Caller holds the backend mutex.
+        pub fn setStackPoolSize(self: *Self, stack_size: usize) !void {
+            try self.stack_pool.setStackSize(stack_size);
         }
 
         pub fn enqueue(self: *Self, fiber: *Fiber) void {
@@ -56,8 +80,7 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
         }
 
         pub fn destroy(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber) void {
-            _ = self;
-            freeStack(fiber.stack.?);
+            if (fiber.stack) |stack| self.releaseStack(stack);
             allocator.free(fiber.arguments.?);
             allocator.free(fiber.result.?);
             allocator.destroy(fiber);
@@ -264,43 +287,12 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
     };
 }
 
-extern "kernel32" fn VirtualAlloc(address: ?*anyopaque, size: usize, allocation_type: u32, protect: u32) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn VirtualProtect(address: *anyopaque, size: usize, new_protect: u32, old_protect: *u32) callconv(.winapi) std.os.windows.BOOL;
-extern "kernel32" fn VirtualFree(address: *anyopaque, size: usize, free_type: u32) callconv(.winapi) std.os.windows.BOOL;
-
 pub fn allocateStack() ![]align(16) u8 {
-    const guard = std.heap.pageSize();
-    if (builtin.os.tag == .windows) {
-        const MEM_COMMIT: u32 = 0x1000;
-        const MEM_RESERVE: u32 = 0x2000;
-        const PAGE_READWRITE: u32 = 0x0004;
-        const base = VirtualAlloc(null, stack_size + guard, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) orelse
-            return error.OutOfMemory;
-        var previous: u32 = undefined;
-        if (VirtualProtect(base, guard, 0x0001, &previous) == .FALSE) {
-            _ = VirtualFree(base, 0, 0x8000);
-            return error.StackGuardFailed;
-        }
-        return @alignCast(@as([*]align(16) u8, @ptrCast(@alignCast(base)))[guard .. guard + stack_size]);
-    }
-
-    const memory = std.heap.page_allocator.rawAlloc(stack_size + guard, .@"16", @returnAddress()) orelse
-        return error.OutOfMemory;
-    errdefer std.heap.page_allocator.rawFree(memory[0 .. stack_size + guard], .@"16", @returnAddress());
-    if (std.posix.errno(std.posix.system.mprotect(@ptrCast(@alignCast(memory)), guard, .{})) != .SUCCESS) {
-        return error.StackGuardFailed;
-    }
-    return @alignCast(memory[guard .. guard + stack_size]);
+    return StackPool.allocateStack(4 * 1024 * 1024);
 }
 
 pub fn freeStack(stack: []align(16) u8) void {
-    const guard = std.heap.pageSize();
-    if (builtin.os.tag == .windows) {
-        _ = VirtualFree(@ptrCast(@as([*]u8, @ptrCast(stack.ptr)) - guard), 0, 0x8000);
-        return;
-    }
-    const memory = stack.ptr - guard;
-    std.heap.page_allocator.rawFree(memory[0 .. stack.len + guard], .@"16", @returnAddress());
+    StackPool.freeStack(stack);
 }
 
 pub fn enqueue(self: anytype, fiber: anytype) void {
@@ -373,6 +365,8 @@ pub fn run(self: anytype) noreturn {
         self.mutex.lock();
         if (self.finished) |fiber| {
             self.finished = null;
+            self.scheduler.releaseStack(fiber.stack.?);
+            fiber.stack = null;
             fiber.done = true;
             if (fiber.group) |group| {
                 group.state -= 2;

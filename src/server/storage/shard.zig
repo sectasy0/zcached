@@ -4,6 +4,7 @@ const sync = @import("sync");
 const types = @import("../../protocol/types.zig");
 
 const Shard = @This();
+const PoolAllocator = @import("pool_allocator.zig").PoolAllocator;
 const Heap = std.heap.DebugAllocator(.{
     .thread_safe = false,
     .enable_memory_limit = true,
@@ -50,21 +51,42 @@ pub const Map = std.StringHashMap(Entry);
 map: Map,
 lock: sync.RwLock = .{},
 heap: Heap,
+pool: PoolAllocator = undefined,
 budget: *Budget,
 expiring: usize = 0,
 
 /// Initialize in place: the map's allocator points into this shard.
-pub fn init(self: *Shard, backing_allocator: std.mem.Allocator, budget: *Budget, capacity: u32) !void {
+pub fn init(
+    self: *Shard,
+    backing_allocator: std.mem.Allocator,
+    budget: *Budget,
+    capacity: u32,
+    pool_capacity: usize,
+    pool_growth_chunk: usize,
+    huge_pages: bool,
+    shrink_threshold: f64,
+    shrink_factor: f64,
+    shrink_interval: u64,
+) !void {
     self.* = .{
         .map = undefined,
         .heap = .{ .backing_allocator = backing_allocator },
         .budget = budget,
     };
+    errdefer _ = self.heap.deinit();
+
+    self.pool = try PoolAllocator.init(
+        self.heap.allocator(),
+        pool_capacity,
+        pool_growth_chunk,
+        huge_pages,
+        shrink_threshold,
+        shrink_factor,
+        shrink_interval,
+    );
+    errdefer self.pool.deinit();
     self.map = Map.init(self.allocator());
-    errdefer {
-        self.map.deinit();
-        _ = self.heap.deinit();
-    }
+    errdefer self.map.deinit();
     try self.map.ensureTotalCapacity(capacity);
 }
 
@@ -83,7 +105,7 @@ const allocator_vtable: std.mem.Allocator.VTable = .{
 fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     const self: *Shard = @ptrCast(@alignCast(context));
     if (!self.budget.reserve(len)) return null;
-    const result = self.heap.allocator().rawAlloc(len, alignment, ret_addr);
+    const result = self.pool.allocator().rawAlloc(len, alignment, ret_addr);
     if (result == null) self.budget.release(len);
     return result;
 }
@@ -91,12 +113,12 @@ fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr
 fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
     const self: *Shard = @ptrCast(@alignCast(context));
     if (new_len <= memory.len) {
-        if (!self.heap.allocator().rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if (!self.pool.allocator().rawResize(memory, alignment, new_len, ret_addr)) return false;
         self.budget.release(memory.len - new_len);
         return true;
     }
     if (!self.budget.reserve(new_len - memory.len)) return false;
-    if (self.heap.allocator().rawResize(memory, alignment, new_len, ret_addr)) return true;
+    if (self.pool.allocator().rawResize(memory, alignment, new_len, ret_addr)) return true;
     self.budget.release(new_len - memory.len);
     return false;
 }
@@ -104,19 +126,19 @@ fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_l
 fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
     const self: *Shard = @ptrCast(@alignCast(context));
     if (new_len <= memory.len) {
-        const result = self.heap.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+        const result = self.pool.allocator().rawRemap(memory, alignment, new_len, ret_addr);
         if (result != null) self.budget.release(memory.len - new_len);
         return result;
     }
     if (!self.budget.reserve(new_len - memory.len)) return null;
-    const result = self.heap.allocator().rawRemap(memory, alignment, new_len, ret_addr);
+    const result = self.pool.allocator().rawRemap(memory, alignment, new_len, ret_addr);
     if (result == null) self.budget.release(new_len - memory.len);
     return result;
 }
 
 fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
     const self: *Shard = @ptrCast(@alignCast(context));
-    self.heap.allocator().rawFree(memory, alignment, ret_addr);
+    self.pool.allocator().rawFree(memory, alignment, ret_addr);
     self.budget.release(memory.len);
 }
 
@@ -220,6 +242,7 @@ fn classifyAllocation(self: *Shard, err: anyerror) anyerror {
 pub fn deinit(self: *Shard) void {
     self.flush();
     self.map.deinit();
+    self.pool.deinit();
     const status = self.heap.deinit();
     std.debug.assert(status == .ok);
 }

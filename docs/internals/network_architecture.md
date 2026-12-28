@@ -212,9 +212,11 @@ cancellation check. Blocked cancellation protection retains the request until
 unblocked; delivery consumes it once, and `recancel` re-arms it. Future awaits
 and group cancellation wait for cleanup. A completed group member is destroyed
 immediately after switching off its stack; future result storage remains until
-await/cancel. Native batches use the same fiber scheduler and drain pending
-operations before returning a timeout/cancellation, so stack-owned operation
-buffers cannot outlive their caller.
+await/cancel. Finished fiber stacks are returned to a bounded backend-local
+pool allocator as soon as the scheduler resumes. Native batches use the same
+fiber scheduler and drain pending operations before returning a
+timeout/cancellation, so stack-owned operation buffers cannot outlive their
+caller.
 
 ### Backend boundaries and memory
 
@@ -227,21 +229,44 @@ buffers cannot outlive their caller.
 | Filesystem, processes, clocks, randomness, socket close/shutdown | Reused synchronous `std.Io.Threaded` platform services with `.concurrent_limit = .nothing`; its task scheduler is not used. |
 | DNS, UDP/datagram operations, Unix sockets, socketpair, sendfile | Not used by this server; explicitly logged and rejected rather than silently routed to a blocking network backend. |
 
+Each memory shard owns a debug allocator and an independent buddy pool. The pool
+uses `.memory.allocator_pool_size` bytes (default 512 KiB) for allocations from
+64 B through the configured pool capacity. When exhausted, it can allocate
+additional `.memory.pool_growth_chunk` chunks (default 128 KiB); allocations
+that do not fit a chunk fall back to the shard's backed allocator. Pool blocks
+are coalesced on free and the backed allocator verifies that backing chunks are
+released at teardown. Shrink checks run on release, no earlier than
+`.memory.pool_shrink_interval` after growth (default 30 seconds). A pass runs
+only below `.memory.pool_shrink_threshold` utilization (default 25%) and
+reclaims at most `.memory.pool_shrink_factor` of total capacity (default 50%),
+never removing a shard's initial pool chunk.
+The reserved pool capacity is allocator infrastructure, so it is not included
+in the live-byte `memory.limit`; allocations served by the pool still reserve
+their requested size in that limit.
+
 This is a **network-evented, synchronous-filesystem hybrid**, not an
 asynchronous disk engine or a complete implementation of every `std.Io`
 network facility. AOF `everysec` remains on the Agent queue; synchronous AOF
 append in a command can block the reactor.
 
 Each spawned fiber and the scheduler reserve a 4 MiB virtual stack plus one
-guard page. Page mappings are obtained without eager allocator poisoning:
-physical pages are committed as touched. Overflow hits the lower guard page.
+guard page. Fiber stacks are acquired and released through a backend-local
+pool allocator. It retains up to `.io.fiber_stack_pool_capacity` free blocks for
+reuse (default 2; 0 disables pooling), with a stack size set by
+`.io.fiber_stack_size` (default 4 MiB). The settings apply to the main backend
+and each worker. The stack size must be page-aligned. Changing it drains pooled
+blocks from the previous size; already-running stacks keep their original size.
+Additional stacks are released, and the pool is drained during backend teardown.
+Pooled stacks retain their guard pages and may retain resident memory. On
+Windows, the mappings also retain their commit charge. Overflow hits the lower
+guard page.
 Context switches explicitly save/restore the C ABI's callee-saved registers and
 floating-point control state on the suspended stack. They do not rely on the
 inline standard-library switch that failed optimized Zig 0.17 tests. Native
 regressions are exercised in both Debug and ReleaseSafe.
 Task arguments/results are separate allocator-owned copies; their referenced
-payloads remain governed by the existing caller/queue ownership rules. Active
-groups do not retain stacks from completed connection tasks.
+payloads remain governed by the existing caller/queue ownership rules. Completed
+group members and futures no longer own their execution stacks.
 
 `scheduler.State` owns the live-fiber list, FIFO ready queue, wake pipe,
 socket-waiter index, and deadline heap. Readiness dispatch is O(1) per key plus the number of waiters on that key, and
@@ -264,7 +289,7 @@ is no fallback to Threaded network tasks or epoll.
 | Receive and transmit arrays | `Connection`; created after admission and TLS upgrade, freed when `serve` exits. |
 | Parsing and snapshot arenas | The connection's `Processor.protocol`; reset after each command once encoding/log copies are complete, destroyed with the processor. |
 | Semaphore permit | Reserved before `accept`; held through access verification, handshake, processing, and teardown. |
-| Fiber stack / copied task closure | Evented backend; freed after task completion on the scheduler stack. |
+| Fiber stack / copied task closure | Evented backend; finished stacks are cached up to the per-backend limit or freed, while future results remain until await/cancel. |
 | Network logger records | A single aligned allocation contains metadata and the copied raw payload; ownership transfers to the queue only on successful enqueue, and its destructor also handles unexecuted tasks. Generic formatted logs retain the existing argument-cloning path. |
 | AOF scheduled callback | Non-owning AOF pointer protected by a cancelable task handle; cancellation waits for an executing callback. |
 
@@ -488,6 +513,11 @@ production client security policy.
 | Control | Implemented meaning |
 | --- | --- |
 | `workers` | Number of OS worker threads, each with its own reactor and a bounded connection inbox; default 4. |
+| `io.fiber_stack_pool_capacity` | Maximum free fiber stack blocks retained by each main or worker backend pool; default 2, 0 disables pooling. |
+| `io.fiber_stack_size` | Page-aligned guarded stack size for newly allocated fibers; default 4 MiB. |
+
+Byte-size options accept raw integers or quoted binary-unit strings (`B`, `KiB`,
+`MiB`, `GiB`, `TiB`), with optional whitespace between the number and unit.
 | `max_clients` | Global active-connection permits owned by the main acceptor; default 512. Idle connections, queued sockets, and unfinished handshakes retain permits. |
 | Aggregate admitted connections | At most `max_clients` accepted sockets globally, including worker-inbox entries, pending TLS handshakes, and active connections. The main acceptor distributes round-robin. |
 | Listen backlog | Requested `StreamServer.Options.kernel_backlog` defaults to 128; the OS may apply its own limits. It is not the number of active application tasks. |
@@ -620,7 +650,7 @@ Relevant automated coverage:
 
 | Behavior | Tests |
 | --- | --- |
-| Actual native scheduling, same-thread futures, protected cancellation/recancel, external futex wakeups, immediate group stack release, TCP connect/accept/read/write, backpressure cancellation, batch deadlines | [Evented and reactor tests](../../src/tests/runtime/), run with `zig build test-io` |
+| Actual native scheduling, same-thread futures, protected cancellation/recancel, external futex wakeups, bounded group stack reuse, TCP connect/accept/read/write, backpressure cancellation, batch deadlines | [Evented and reactor tests](../../src/tests/runtime/), run with `zig build test-io` |
 | Native one-shot readiness, disarm/rearm, bounded waits | [runtime/reactor.zig](../../src/runtime/reactor.zig) |
 | Fragmented/pipelined requests, idle client cancellation, permit release | [tests/network/server.zig](../../src/tests/network/server.zig) |
 | Ephemeral-port binding, buffered reader behavior, transport errors | [tests/network/stream_server.zig](../../src/tests/network/stream_server.zig) |

@@ -143,3 +143,11 @@ pub fn writePending(self: *Self) !void {
     try self.stream.writeAll(self.tx_accumulator.items);
     self.tx_accumulator.clearRetainingCapacity();
 }
+
+pub fn writePendingTimed(self: *Self, timeout: std.Io.Timeout) !void {
+    var written: usize = 0;
+    while (written < self.tx_accumulator.items.len) {
+        written += try self.stream.writeTimed(self.tx_accumulator.items[written..], timeout);
+    }
+    self.tx_accumulator.clearRetainingCapacity();
+}

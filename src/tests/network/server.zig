@@ -26,7 +26,7 @@ test "Runtime worker passes native IO and joins after its futures finish" {
     };
     var state: State = .{};
     var worker: runtime_io.Worker = .{};
-    try worker.start(std.testing.io, std.testing.allocator, State.run, .{&state});
+    try worker.start(std.testing.io, std.testing.allocator, 2, 4 * 1024 * 1024, State.run, .{&state});
     worker.join();
     try std.testing.expect(state.failure == null);
     try std.testing.expect(state.completed);
@@ -144,7 +144,7 @@ test "Server expires idle clients and enforces a deadline across request fragmen
     };
     var check: Check = .{};
     var worker: runtime_io.Worker = .{};
-    try worker.start(std.testing.io, std.testing.allocator, Check.run, .{&check});
+    try worker.start(std.testing.io, std.testing.allocator, 2, 4 * 1024 * 1024, Check.run, .{&check});
     worker.join();
     try check.result;
 }

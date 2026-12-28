@@ -29,7 +29,7 @@ pub fn write(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8) Error!usi
     return writeTimed(io, socket, bytes, .none);
 }
 
-fn writeTimed(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!usize {
+pub fn writeTimed(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!usize {
     if (bytes.len == 0) return 0;
     if (timeout != .none and timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
     const vectors = [_][]const u8{bytes};

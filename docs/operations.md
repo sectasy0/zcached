@@ -24,6 +24,51 @@ numbers, empty required values, and malformed ZON abort startup with a non-zero
 exit status. Service managers can therefore rely on the process result instead
 of silently falling back to defaults.
 
+## Production tuning sections
+
+The configuration exposes dedicated sections for network writes, maintenance,
+logging, and daemon process metadata:
+
+```zon
+.network = .{
+    .write_timeout_ms = 5000,
+    .accept_backlog = 128,
+}
+
+.maintenance = .{
+    .expired_key_purge_interval_ms = 1000,
+    .shutdown_timeout_ms = 10000,
+    .save_on_shutdown = true,
+    .flush_aof_on_shutdown = true,
+}
+
+.log = .{
+    .level = .info,
+    .path = "/var/log/zcached/zcached.log",
+    .stdout = false,
+    .flush_interval_ms = 1000,
+    .buffer_size = "4KiB",
+    .batch_size = "64KiB",
+    .max_buffer_size = "256KiB",
+}
+
+.daemon = .{
+    .enabled = false,
+    .pid_path = "/run/zcached/zcached.pid",
+    .working_directory = "/var/lib/zcached",
+}
+```
+
+`write_timeout_ms` limits complete socket response writes. A zero value disables
+the deadline. `accept_backlog` sets the pending TCP accept queue.
+
+`expired_key_purge_interval_ms` controls background reclamation of expired keys.
+`save_on_shutdown` writes a snapshot during graceful shutdown.
+`flush_aof_on_shutdown` controls the final AOF flush; it is enabled by default
+for durable shutdowns.
+
+Log CLI options take precedence over `.log.path` and `.log.stdout`.
+
 ## Reliability tests
 
 Long-running tests are kept outside the default test step so routine builds
@@ -230,13 +275,13 @@ worst-case pipeline depth:
     .workers = 4,
     .max_clients = 1024,
     .memory = .{ .limit = 1073741824 },
-    .max_request_size = 10485760,
+    .max_request_size = "10MiB",
     .network = .{
         .idle_timeout_ms = 30000,
         .request_timeout_ms = 5000,
         .max_pipeline_commands = 256,
-        .max_pending_response_bytes = 1048576,
-        .max_response_bytes = 8388608,
+        .max_pending_response_bytes = "1MiB",
+        .max_response_bytes = "8MiB",
     },
 }
 ```
@@ -323,7 +368,7 @@ Configure the journal with a durability strategy:
     .flush_strategy = .everysec,
     .path = "/var/lib/zcached/appendonly.aof",
     .rewrite_percentage = 100,
-    .rewrite_min_size = 67108864,
+    .rewrite_min_size = "64MiB",
 },
 ```
 

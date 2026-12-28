@@ -145,7 +145,17 @@ pub fn main(init: std.process.Init) !void {
     };
     defer result.parser.deinit();
 
-    if (!handleArguments(result.args)) return;
+    var config = Config.load(
+        allocator,
+        result.args.@"config-path",
+        result.args.@"log-path",
+    ) catch |err| {
+        std.log.err("# startup failed: configuration load: {any}", .{err});
+        return err;
+    };
+    defer config.deinit();
+
+    if (!handleArguments(result.args, config)) return;
 
     var evented_io: runtime_io.Evented = undefined;
     evented_io.init(allocator) catch |err| {
@@ -162,11 +172,13 @@ pub fn main(init: std.process.Init) !void {
     var agent: Agent = try .init(allocator, &running);
     defer agent.deinit();
 
+    const log_path = result.args.@"log-path" orelse config.log.path;
+    const log_stdout = result.args.sout or config.log.stdout;
     var logger = log.Logger.init(
         allocator,
         null,
-        result.args.@"log-path",
-        result.args.sout,
+        log_path,
+        log_stdout,
     ) catch |err| {
         std.log.err("# startup failed: logger initialization: {any}", .{err});
         return err;
@@ -178,20 +190,25 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
-    var config = Config.load(
-        allocator,
-        result.args.@"config-path",
-        result.args.@"log-path",
-    ) catch |err| {
-        logger.err("# startup failed: configuration load: {any}", .{err});
+    evented_io.setStackPoolCapacity(config.io.fiber_stack_pool_capacity);
+    evented_io.setStackPoolSize(config.io.fiber_stack_size) catch |err| {
+        logger.err("# startup failed: invalid fiber stack size: {s}", .{@errorName(err)});
         return err;
     };
-    defer config.deinit();
+
     logger.level = switch (config.log.level) {
         .debug => .Debug,
         .info => .Info,
         .warning => .Warning,
         .@"error" => .Error,
+    };
+    logger.flush_interval_ms = config.log.flush_interval_ms;
+    logger.initial_buffer_size = config.log.buffer_size;
+    logger.payload_batch_size = config.log.batch_size;
+    logger.retained_max_buffer_size = config.log.max_buffer_size;
+    logger.buffer.ensureUnusedCapacity(config.log.buffer_size) catch |err| {
+        logger.err("# startup failed: invalid log buffer size: {any}", .{err});
+        return err;
     };
 
     var persister = snapshot.Handler.init(
@@ -276,7 +293,13 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
 
-    var expiry_task = agent.scheduleCancelable(Memory.purgeExpired, .{&memory}, 1) catch |err| {
+    const purge_ms = config.maintenance.expired_key_purge_interval_ms;
+    const expiry_purge_seconds: i64 = @intCast(purge_ms / 1000 + @intFromBool(purge_ms % 1000 != 0));
+    var expiry_task = agent.scheduleCancelable(
+        Memory.purgeExpired,
+        .{&memory},
+        expiry_purge_seconds,
+    ) catch |err| {
         logger.err("# startup failed: key-expiry scheduling: {any}", .{err});
         return err;
     };
@@ -305,11 +328,17 @@ pub fn main(init: std.process.Init) !void {
             .sigint => logger.info("# shutdown requested by SIGINT", .{}),
             .none => logger.info("# server supervisor stopped; beginning graceful shutdown", .{}),
         }
+
+        if (config.maintenance.save_on_shutdown) {
+            memory.save() catch |err| {
+                logger.err("# shutdown snapshot failed: {any}", .{err});
+            };
+        }
     }
 }
 
 /// Handles early-exit CLI options before server resources are initialized.
-fn handleArguments(args: cli.Args) bool {
+fn handleArguments(args: cli.Args, config: Config) bool {
     if (args.help) {
         cli.Parser.showHelp() catch |err| {
             std.log.err("# failed to show help: {any}", .{err});
@@ -326,12 +355,12 @@ fn handleArguments(args: cli.Args) bool {
         return false;
     }
 
-    if (args.daemon) {
+    if (args.daemon or config.daemon.enabled) {
         if (builtin.os.tag == .windows) {
             std.log.err("# --daemon is not supported on Windows; run through a service manager", .{});
             return false;
         }
-        const pid = args.pid orelse {
+        const pid = args.pid orelse config.daemon.pid_path orelse {
             std.log.err("# missing -pid file path", .{});
             return false;
         };

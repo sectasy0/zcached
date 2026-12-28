@@ -2,12 +2,15 @@
 
 const std = @import("std");
 const fs = @import("fs");
+const runtime_io = @import("runtime_io");
 const utils = @import("utils.zig");
 const Address = @import("network/address.zig").Address;
 
 pub const NetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
     request_timeout_ms: u32 = 0,
+    write_timeout_ms: u32 = 0,
+    accept_backlog: u31 = 128,
     /// Maximum complete commands processed before flushing a pipeline batch.
     /// Zero disables the command-count boundary.
     max_pipeline_commands: usize = 256,
@@ -17,14 +20,55 @@ pub const NetworkConfig = struct {
     max_response_bytes: usize = 8 * 1024 * 1024,
 };
 
+const RawNetworkConfig = struct {
+    idle_timeout_ms: u32 = 0,
+    request_timeout_ms: u32 = 0,
+    write_timeout_ms: u32 = 0,
+    accept_backlog: u31 = 128,
+    max_pipeline_commands: usize = 256,
+    max_pending_response_bytes: std.zig.Zoir.Node.Index = .root,
+    max_response_bytes: std.zig.Zoir.Node.Index = .root,
+};
+
 pub const SnapshotConfig = struct {
     path: ?[]const u8 = null,
     interval_secs: u32 = 0,
     keep_last: usize = 0,
 };
 
+pub const LogLevel = enum { debug, info, warning, @"error" };
+
 pub const LogConfig = struct {
-    level: enum { debug, info, warning, @"error" } = .debug,
+    level: LogLevel = .debug,
+    path: ?[]const u8 = null,
+    stdout: bool = false,
+    flush_interval_ms: u32 = 1000,
+    buffer_size: usize = 4096,
+    batch_size: usize = 64 * 1024,
+    max_buffer_size: usize = 256 * 1024,
+};
+
+const RawLogConfig = struct {
+    level: LogLevel = .debug,
+    path: ?[]const u8 = null,
+    stdout: bool = false,
+    flush_interval_ms: u32 = 1000,
+    buffer_size: std.zig.Zoir.Node.Index = .root,
+    batch_size: std.zig.Zoir.Node.Index = .root,
+    max_buffer_size: std.zig.Zoir.Node.Index = .root,
+};
+
+pub const MaintenanceConfig = struct {
+    expired_key_purge_interval_ms: u32 = 1000,
+    shutdown_timeout_ms: u32 = 10000,
+    save_on_shutdown: bool = true,
+    flush_aof_on_shutdown: bool = true,
+};
+
+pub const DaemonConfig = struct {
+    enabled: bool = false,
+    pid_path: ?[]const u8 = null,
+    working_directory: ?[]const u8 = null,
 };
 
 pub const AuthConfig = struct {
@@ -47,14 +91,44 @@ pub const Memory = struct {
     shard_count: usize = 16,
     /// Initial entry capacity per shard.
     default_capacity: usize = 64,
+    /// Fixed allocator pool size reserved independently for each shard.
+    allocator_pool_size: usize = 512 * 1024,
+    /// Additional buddy-pool chunk allocated when a shard pool is exhausted.
+    pool_growth_chunk: usize = 128 * 1024,
+    /// Pool utilization below which an empty growth chunk may be reclaimed.
+    pool_shrink_threshold: f64 = 0.25,
+    /// Maximum fraction of pool capacity removed by one shrink pass.
+    pool_shrink_factor: f64 = 0.5,
+    /// Cooldown and minimum interval between shrink attempts in milliseconds.
+    pool_shrink_interval: u64 = 30_000,
+    /// Requests transparent huge pages for shard pool chunks where supported.
+    huge_pages: bool = false,
     /// Global requested-byte limit; zero falls back to `max_memory`.
     limit: usize = 0,
 
     const Fields = enum {
         shard_count,
         default_capacity,
+        allocator_pool_size,
+        pool_growth_chunk,
+        pool_shrink_threshold,
+        pool_shrink_factor,
+        pool_shrink_interval,
+        huge_pages,
         limit,
     };
+};
+
+const RawMemory = struct {
+    shard_count: usize = 16,
+    default_capacity: usize = 64,
+    allocator_pool_size: std.zig.Zoir.Node.Index = .root,
+    pool_growth_chunk: std.zig.Zoir.Node.Index = .root,
+    pool_shrink_threshold: f64 = 0.25,
+    pool_shrink_factor: f64 = 0.5,
+    pool_shrink_interval: u64 = 30_000,
+    huge_pages: bool = false,
+    limit: std.zig.Zoir.Node.Index = .root,
 };
 
 /// Append-only-file persistence and rewrite settings.
@@ -89,6 +163,12 @@ pub const AOFConfig = struct {
     rewrite_buffer_size: usize = 64 * 1024, // 64KB
     /// Maximum buffer capacity used while rewriting the AOF.
     rewrite_buffer_max_size: usize = 256 * 1024, // 256KB
+    /// Initial size of the normal append buffer.
+    buffer_size: usize = 8 * 1024,
+    /// Maximum normal append-buffer capacity retained after a flush.
+    buffer_max_size: usize = 64 * 1024,
+    /// Minimum buffered bytes that trigger an automatic flush.
+    auto_flush_threshold: usize = 4 * 1024,
 
     /// Configuration keys recognized inside the AOF section.
     const Fields = enum {
@@ -96,7 +176,22 @@ pub const AOFConfig = struct {
         path,
         rewrite_percentage,
         rewrite_min_size,
+        buffer_size,
+        buffer_max_size,
+        auto_flush_threshold,
     };
+};
+
+const RawAOFConfig = struct {
+    flush_strategy: AOFConfig.FlushStrategy = .everysec,
+    path: ?[]const u8 = null,
+    rewrite_percentage: u32 = 100,
+    rewrite_min_size: std.zig.Zoir.Node.Index = .root,
+    rewrite_buffer_size: std.zig.Zoir.Node.Index = .root,
+    rewrite_buffer_max_size: std.zig.Zoir.Node.Index = .root,
+    buffer_size: std.zig.Zoir.Node.Index = .root,
+    buffer_max_size: std.zig.Zoir.Node.Index = .root,
+    auto_flush_threshold: std.zig.Zoir.Node.Index = .root,
 };
 
 /// Initial capacities and retry timing for background-agent queues.
@@ -172,6 +267,18 @@ pub const TLSConfig = struct {
     };
 };
 
+pub const IOConfig = struct {
+    /// Maximum number of completed fiber stacks pooled per evented backend.
+    fiber_stack_pool_capacity: usize = 2,
+    /// Guarded stack size in bytes for newly allocated fibers.
+    fiber_stack_size: usize = 4 * 1024 * 1024,
+};
+
+const RawIOConfig = struct {
+    fiber_stack_pool_capacity: usize = 2,
+    fiber_stack_size: std.zig.Zoir.Node.Index = .root,
+};
+
 /// Listening address, including its port.
 address: Address = Address.initIp4(.{ 127, 0, 0, 1 }, 7556),
 
@@ -195,6 +302,12 @@ aof: AOFConfig = .{},
 tls: TLSConfig = .{},
 /// Settings for background task queues.
 agent: AgentConfig = .{},
+/// Settings for maintenance and graceful shutdown behavior.
+maintenance: MaintenanceConfig = .{},
+/// Optional daemon process settings.
+daemon: DaemonConfig = .{},
+/// I/O configuration settings.
+io: IOConfig = .{},
 /// Sharding settings; a zero section limit falls back to `max_memory`.
 memory: Memory = .{},
 network: NetworkConfig = .{},
@@ -219,6 +332,9 @@ pub fn deinit(config: *const Config) void {
     if (config.aof.path != null) config.allocator.free(config.aof.path.?);
     if (config.snapshot.path) |path| config.allocator.free(path);
     if (config.auth.path) |path| config.allocator.free(path);
+    if (config.log.path) |path| config.allocator.free(path);
+    if (config.daemon.pid_path) |path| config.allocator.free(path);
+    if (config.daemon.working_directory) |path| config.allocator.free(path);
 }
 
 /// Returns the configured listening address by value.
@@ -233,21 +349,71 @@ const RawConfig = struct {
     address: []const u8 = "127.0.0.1",
     port: u16 = 7556,
     max_clients: usize = 512,
-    max_memory: usize = 0,
-    max_request_size: usize = 10 * 1024 * 1024,
+    max_memory: std.zig.Zoir.Node.Index = .root,
+    max_request_size: std.zig.Zoir.Node.Index = .root,
     workers: usize = 4,
-    client_buffer: usize = 4096,
+    client_buffer: std.zig.Zoir.Node.Index = .root,
     log_network_payloads: bool = false,
     tls: TLSConfig = .{},
-    aof: AOFConfig = .{},
-    memory: Memory = .{},
-    network: NetworkConfig = .{},
+    aof: RawAOFConfig = .{},
+    io: RawIOConfig = .{},
+    memory: RawMemory = .{},
+    network: RawNetworkConfig = .{},
     snapshot: SnapshotConfig = .{},
-    log: LogConfig = .{},
+    log: RawLogConfig = .{},
     auth: AuthConfig = .{},
     agent: AgentConfig = .{},
+    maintenance: MaintenanceConfig = .{},
+    daemon: DaemonConfig = .{},
     whitelist: []const []const u8 = &.{},
 };
+
+fn parseByteSize(
+    node: std.zig.Zoir.Node.Index,
+    default: usize,
+    zoir: *const std.zig.Zoir,
+    ast: *const std.zig.Ast,
+    arena: std.mem.Allocator,
+) error{ ParseZon, OutOfMemory }!usize {
+    if (node == .root) return default;
+    switch (node.get(zoir)) {
+        .int_literal => |literal| switch (literal) {
+            .small => |value| return std.math.cast(usize, value) orelse error.ParseZon,
+            .big => |value| return value.toInt(usize) catch error.ParseZon,
+        },
+        .string_literal => {
+            var diagnostics: std.zon.parse.Diagnostics = undefined;
+            const value = try std.zon.parse.fromZoir([]const u8, .{
+                .arena = arena,
+                .ast = ast,
+                .zoir = zoir,
+                .node = node,
+                .diagnostics = &diagnostics,
+            });
+            const text = std.mem.trim(u8, value, " \t");
+            var digit_count: usize = 0;
+            while (digit_count < text.len and std.ascii.isDigit(text[digit_count])) : (digit_count += 1) {}
+            if (digit_count == 0) return error.ParseZon;
+
+            const number = std.fmt.parseInt(usize, text[0..digit_count], 10) catch return error.ParseZon;
+            const unit = std.mem.trim(u8, text[digit_count..], " \t");
+            const multiplier: usize = if (std.mem.eql(u8, unit, "") or std.mem.eql(u8, unit, "B"))
+                1
+            else if (std.mem.eql(u8, unit, "KiB"))
+                1024
+            else if (std.mem.eql(u8, unit, "MiB"))
+                1024 * 1024
+            else if (std.mem.eql(u8, unit, "GiB"))
+                1024 * 1024 * 1024
+            else if (std.mem.eql(u8, unit, "TiB"))
+                1024 * 1024 * 1024 * 1024
+            else
+                return error.ParseZon;
+            return std.math.mul(usize, number, multiplier) catch error.ParseZon;
+        },
+        else => return error.ParseZon,
+    }
+}
 
 pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]const u8) !Config {
     var path: []const u8 = DEFAULT_PATH;
@@ -286,18 +452,27 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         0,
     );
     defer allocator.free(config_bytes);
+
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
+
     var diagnostics: std.zon.parse.Diagnostics = undefined;
     const source = try scratch.allocator().dupeSentinel(u8, config_bytes, 0);
     var ast = try std.zig.Ast.parse(allocator, source, .{ .mode = .zon });
     defer ast.deinit(allocator);
+
     if (ast.errors.len != 0) return error.ParseZon;
-    var zoir = std.zig.ZonGen.generate(allocator, ast, .{ .parse_str_lits = false }) catch |err| {
+
+    var zoir = std.zig.ZonGen.generate(
+        allocator,
+        ast,
+        .{ .parse_str_lits = false },
+    ) catch |err| {
         if (err != error.OutOfMemory) return error.ParseZon;
         return err;
     };
     defer zoir.deinit(allocator);
+
     if (whitelistNode(&zoir)) |node| switch (node.get(&zoir)) {
         .array_literal => {},
         else => return error.ParseZon,
@@ -313,14 +488,117 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
     };
     config.address = try Address.parseIp(raw.address, raw.port);
     config.max_clients = raw.max_clients;
-    config.max_memory = raw.max_memory;
-    config.max_request_size = raw.max_request_size;
+    config.max_memory = try parseByteSize(
+        raw.max_memory,
+        0,
+        &zoir,
+        &ast,
+        scratch.allocator(),
+    );
+    config.max_request_size = try parseByteSize(
+        raw.max_request_size,
+        10 * 1024 * 1024,
+        &zoir,
+        &ast,
+        scratch.allocator(),
+    );
     config.workers = raw.workers;
-    config.client_buffer = raw.client_buffer;
+    config.io = .{
+        .fiber_stack_pool_capacity = raw.io.fiber_stack_pool_capacity,
+        .fiber_stack_size = try parseByteSize(
+            raw.io.fiber_stack_size,
+            4 * 1024 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+    };
+    config.client_buffer = try parseByteSize(
+        raw.client_buffer,
+        4096,
+        &zoir,
+        &ast,
+        scratch.allocator(),
+    );
     config.log_network_payloads = raw.log_network_payloads;
-    config.memory = raw.memory;
-    config.network = raw.network;
-    config.log = raw.log;
+    config.memory = .{
+        .shard_count = raw.memory.shard_count,
+        .default_capacity = raw.memory.default_capacity,
+        .allocator_pool_size = try parseByteSize(
+            raw.memory.allocator_pool_size,
+            512 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .pool_growth_chunk = try parseByteSize(
+            raw.memory.pool_growth_chunk,
+            128 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .pool_shrink_threshold = raw.memory.pool_shrink_threshold,
+        .pool_shrink_factor = raw.memory.pool_shrink_factor,
+        .pool_shrink_interval = raw.memory.pool_shrink_interval,
+        .huge_pages = raw.memory.huge_pages,
+        .limit = try parseByteSize(
+            raw.memory.limit,
+            0,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+    };
+    config.network = .{
+        .idle_timeout_ms = raw.network.idle_timeout_ms,
+        .request_timeout_ms = raw.network.request_timeout_ms,
+        .write_timeout_ms = raw.network.write_timeout_ms,
+        .accept_backlog = raw.network.accept_backlog,
+        .max_pipeline_commands = raw.network.max_pipeline_commands,
+        .max_pending_response_bytes = try parseByteSize(
+            raw.network.max_pending_response_bytes,
+            1024 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .max_response_bytes = try parseByteSize(
+            raw.network.max_response_bytes,
+            8 * 1024 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+    };
+    config.log = .{
+        .level = raw.log.level,
+        .path = null,
+        .stdout = raw.log.stdout,
+        .flush_interval_ms = raw.log.flush_interval_ms,
+        .buffer_size = try parseByteSize(
+            raw.log.buffer_size,
+            4096,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .batch_size = try parseByteSize(
+            raw.log.batch_size,
+            64 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .max_buffer_size = try parseByteSize(
+            raw.log.max_buffer_size,
+            256 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+    };
+    config.log.path = try duplicateOptionalPath(allocator, raw.log.path);
     config.tls = raw.tls;
     config.tls.cert_path = null;
     config.tls.key_path = null;
@@ -328,7 +606,53 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
     config.tls.cert_path = try duplicateOptionalPath(allocator, raw.tls.cert_path);
     config.tls.key_path = try duplicateOptionalPath(allocator, raw.tls.key_path);
     config.tls.ca_path = try duplicateOptionalPath(allocator, raw.tls.ca_path);
-    config.aof = raw.aof;
+    config.aof = .{
+        .flush_strategy = raw.aof.flush_strategy,
+        .path = null,
+        .rewrite_percentage = raw.aof.rewrite_percentage,
+        .rewrite_min_size = try parseByteSize(
+            raw.aof.rewrite_min_size,
+            64 * 1024 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .rewrite_buffer_size = try parseByteSize(
+            raw.aof.rewrite_buffer_size,
+            64 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .rewrite_buffer_max_size = try parseByteSize(
+            raw.aof.rewrite_buffer_max_size,
+            256 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .buffer_size = try parseByteSize(
+            raw.aof.buffer_size,
+            8 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .buffer_max_size = try parseByteSize(
+            raw.aof.buffer_max_size,
+            64 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+        .auto_flush_threshold = try parseByteSize(
+            raw.aof.auto_flush_threshold,
+            4 * 1024,
+            &zoir,
+            &ast,
+            scratch.allocator(),
+        ),
+    };
     config.aof.path = null;
     config.aof.path = try duplicateOptionalPath(allocator, raw.aof.path);
     config.snapshot = raw.snapshot;
@@ -344,6 +668,12 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         return err;
     };
     config.agent = raw.agent;
+    config.maintenance = raw.maintenance;
+    config.daemon = .{
+        .enabled = raw.daemon.enabled,
+        .pid_path = try duplicateOptionalPath(allocator, raw.daemon.pid_path),
+        .working_directory = try duplicateOptionalPath(allocator, raw.daemon.working_directory),
+    };
     for (raw.whitelist) |address| try config.whitelist.append(try Address.parseIp(address, raw.port));
     try config.validate();
 
@@ -353,16 +683,22 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
 fn whitelistNode(zoir: *const std.zig.Zoir) ?std.zig.Zoir.Node.Index {
     const root = @as(std.zig.Zoir.Node.Index, .root).get(zoir);
     if (root != .struct_literal) return null;
+
     const start = @backingInt(root.struct_literal.vals.start);
     for (root.struct_literal.names, 0..) |name, offset| {
-        if (std.mem.eql(u8, name.get(zoir), "whitelist")) return @fromBackingInt(start + @as(u32, @intCast(offset)));
+        if (std.mem.eql(u8, name.get(zoir), "whitelist")) {
+            return @fromBackingInt(start + @as(u32, @intCast(offset)));
+        }
     }
     return null;
 }
 
 fn duplicateOptionalPath(allocator: std.mem.Allocator, path: ?[]const u8) !?[]const u8 {
     const value = path orelse return null;
-    if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidPath;
+    if (value.len == 0 or std.mem.indexOfScalar(u8, value, 0) != null) {
+        return error.InvalidPath;
+    }
+
     return try allocator.dupe(u8, value);
 }
 
@@ -370,6 +706,54 @@ fn validate(config: Config) !void {
     if (config.workers == 0) return error.InvalidWorkerCount;
     if (config.max_clients == 0) return error.InvalidClientLimit;
     if (config.client_buffer == 0) return error.InvalidClientBuffer;
+    if (config.network.accept_backlog == 0) return error.InvalidAcceptBacklog;
+    if (config.log.buffer_size == 0 or config.log.batch_size == 0 or config.log.max_buffer_size == 0)
+        return error.InvalidLogBufferSettings;
+    if (config.maintenance.expired_key_purge_interval_ms == 0)
+        return error.InvalidMaintenanceSettings;
+    if (config.aof.buffer_size == 0 or config.aof.buffer_max_size == 0 or config.aof.auto_flush_threshold == 0)
+        return error.InvalidAOFBufferSettings;
     if (config.memory.shard_count == 0) return error.InvalidShardCount;
+    if (config.memory.allocator_pool_size != 0 and
+        (config.memory.allocator_pool_size < 64 or
+            !std.math.isPowerOfTwo(config.memory.allocator_pool_size)))
+    {
+        return error.InvalidAllocatorPoolSize;
+    }
+
+    if (config.memory.pool_growth_chunk != 0 and
+        (config.memory.pool_growth_chunk < 64 or
+            !std.math.isPowerOfTwo(config.memory.pool_growth_chunk)))
+    {
+        return error.InvalidPoolGrowthChunk;
+    }
+
+    if (!std.math.isFinite(config.memory.pool_shrink_threshold) or
+        config.memory.pool_shrink_threshold < 0 or
+        config.memory.pool_shrink_threshold > 1 or
+        !std.math.isFinite(config.memory.pool_shrink_factor) or
+        config.memory.pool_shrink_factor < 0 or
+        config.memory.pool_shrink_factor > 1)
+    {
+        return error.InvalidPoolShrinkSettings;
+    }
+
+    if (config.memory.pool_shrink_threshold > 0 and
+        (config.memory.pool_shrink_factor == 0 or config.memory.pool_shrink_interval == 0))
+    {
+        return error.InvalidPoolShrinkSettings;
+    }
+
+    if (config.memory.huge_pages) {
+        const huge_page_size = 2 * 1024 * 1024;
+        if (config.memory.allocator_pool_size == 0 or
+            config.memory.allocator_pool_size % huge_page_size != 0 or
+            (config.memory.pool_growth_chunk != 0 and
+                config.memory.pool_growth_chunk % huge_page_size != 0))
+        {
+            return error.InvalidHugePageConfiguration;
+        }
+    }
+
     try config.tls.validate();
 }

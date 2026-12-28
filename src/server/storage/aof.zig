@@ -90,6 +90,14 @@ test_event: ?sync.Event = null,
 
 /// Flush policy captured from configuration at initialization.
 strategy: Strategy,
+/// Normal append-buffer sizes captured from configuration.
+buffer_size: usize,
+buffer_max_size: usize,
+auto_flush_threshold: usize,
+/// Rewrite buffer sizes captured from configuration.
+rewrite_buffer_size: usize,
+rewrite_buffer_max_size: usize,
+flush_aof_on_shutdown: bool,
 /// Execution context or environment.
 context: Context,
 
@@ -112,14 +120,20 @@ pub fn init(allocator: std.mem.Allocator, context: Context) !Self {
         .journal = journal,
         .path = path,
         .strategy = context.config.aof.flush_strategy,
+        .buffer_size = context.config.aof.buffer_size,
+        .buffer_max_size = context.config.aof.buffer_max_size,
+        .auto_flush_threshold = context.config.aof.auto_flush_threshold,
+        .rewrite_buffer_size = context.config.aof.rewrite_buffer_size,
+        .rewrite_buffer_max_size = context.config.aof.rewrite_buffer_max_size,
+        .flush_aof_on_shutdown = context.config.maintenance.flush_aof_on_shutdown,
         .context = context,
         .buffer = try std.array_list.Managed(u8).initCapacity(
             allocator,
-            BUFFER_SIZE,
+            context.config.aof.buffer_size,
         ),
         .rewrite_buffer = try std.array_list.Managed(u8).initCapacity(
             allocator,
-            REWRITE_BUFFER_SIZE,
+            context.config.aof.rewrite_buffer_size,
         ),
         .queue = try Queue.init(allocator),
         .allocator = allocator,
@@ -163,7 +177,7 @@ fn finishAppendLocked(self: *Self, appended_size: usize) !void {
     switch (self.strategy) {
         .always => try self.flushLocked(),
         .auto => {
-            const threshold_reached = self.buffer.items.len >= AUTO_FLUSH_THRESHOLD;
+            const threshold_reached = self.buffer.items.len >= self.auto_flush_threshold;
             if (threshold_reached) {
                 try self.flushLocked();
             }
@@ -363,14 +377,14 @@ pub fn rewrite(self: *Self) void {
     defer {
         self.rewrite_in_progress.store(false, .seq_cst);
 
-        if (self.rewrite_buffer.capacity > REWRITE_BUFFER_MAX_SIZE) {
+        if (self.rewrite_buffer.capacity > self.rewrite_buffer_max_size) {
             // If rewrite buffer exceeds max size, shrink it to the default size
             self.context.resources.logger.log(
                 .Debug,
                 "# AOF rewrite buffer size exceeded max size ({d}), shrinking from {d} to {d}",
-                .{ REWRITE_BUFFER_MAX_SIZE, self.rewrite_buffer.capacity, REWRITE_BUFFER_SIZE },
+                .{ self.rewrite_buffer_max_size, self.rewrite_buffer.capacity, self.rewrite_buffer_size },
             );
-            self.rewrite_buffer.shrinkRetainingCapacity(REWRITE_BUFFER_SIZE);
+            self.rewrite_buffer.shrinkRetainingCapacity(self.rewrite_buffer_size);
         }
 
         self.context.resources.logger.log(
@@ -593,7 +607,7 @@ fn flushLocked(self: *Self) !void {
     try self.journal.inner.sync(runtime_io.get());
     self.pending_flush_offset = null;
 
-    if (self.buffer.capacity > BUFFER_MAX_SIZE) {
+    if (self.buffer.capacity > self.buffer_max_size) {
         self.buffer.clearAndFree();
     } else {
         self.buffer.clearRetainingCapacity();
@@ -666,10 +680,12 @@ pub fn deinit(self: *Self) void {
     self.mutex.unlock();
     if (rewrite_thread) |thread| thread.join();
 
-    if (self.flush()) {
-        self.context.resources.logger.info("# AOF shutdown flush complete", .{});
-    } else |err| {
-        self.context.resources.logger.err("# shutdown incomplete: failed to flush AOF: {any}", .{err});
+    if (self.flush_aof_on_shutdown) {
+        if (self.flush()) {
+            self.context.resources.logger.info("# AOF shutdown flush complete", .{});
+        } else |err| {
+            self.context.resources.logger.err("# shutdown incomplete: failed to flush AOF: {any}", .{err});
+        }
     }
     self.buffer.deinit();
     self.rewrite_buffer.deinit();

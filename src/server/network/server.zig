@@ -73,6 +73,7 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server 
     return .{
         .transport = try StreamServer.init(io, .{
             .reuse_address = true,
+            .kernel_backlog = context.config.network.accept_backlog,
             .tls = context.config.tls,
         }),
         .context = context,
@@ -130,6 +131,8 @@ pub fn run(self: *Server, io: std.Io) !void {
         worker.start(
             io,
             self.allocator,
+            self.context.config.io.fiber_stack_pool_capacity,
+            self.context.config.io.fiber_stack_size,
             runWorker,
             .{ self, &queues[worker_index] },
         ) catch |err| {
@@ -338,7 +341,7 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
                     if (self.context.config.auth.enabled and !connection.auth.isAuthenticated()) {
                         self.context.resources.metrics.authTimeout();
                         processor.sendConnectionError(&connection, error.AuthTimeout);
-                        connection.writePending() catch |write_err|
+                        connection.writePendingTimed(deadline(io, network.write_timeout_ms)) catch |write_err|
                             self.context.resources.logger.debug("# failed to send auth timeout: {any}", .{write_err});
                     }
                     return;
@@ -364,7 +367,7 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
             if (connection.auth.isAuthenticated()) auth_deadline = .none;
             if (connection.tx_accumulator.items.len == 0) break;
             const batch_bytes = connection.tx_accumulator.items.len;
-            connection.writePending() catch |err| {
+            connection.writePendingTimed(deadline(io, network.write_timeout_ms)) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 self.context.resources.metrics.writeFailed();
                 self.context.resources.logger.err("# failed to write response: {any}", .{err});

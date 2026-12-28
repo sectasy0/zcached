@@ -117,6 +117,19 @@ test "Connection accumulates fragmented requests directly into its buffer" {
     try std.testing.expectEqualStrings("abc\x03", connection.accumulator.items);
 }
 
+test "Connection writePendingTimed propagates write timeout errors" {
+    var fixture = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    defer fixture.connection.deinit();
+    const connection = &fixture.connection;
+    try connection.out().writeAll("response");
+    const past = std.Io.Clock.Timestamp.now(connection.stream.io, .awake).addDuration(.{
+        .raw = .fromMilliseconds(-1),
+        .clock = .awake,
+    });
+    try std.testing.expectError(error.Timeout, connection.writePendingTimed(.{ .deadline = past }));
+    try std.testing.expectEqual(@as(usize, 8), connection.tx_accumulator.items.len);
+}
+
 test "Connection flushes responses larger than the old write chunk" {
     const io = runtime_io.get();
     var server = try StreamServer.init(io, .{});

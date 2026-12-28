@@ -7,8 +7,7 @@
 Welcome to `zcached`, a nimble and efficient in-memory caching system resembling databases like Redis. This README acts as a comprehensive guide, aiding in comprehension, setup, and optimal utilization.
 
 ![zig](https://img.shields.io/badge/Zig-v0.17.1-0074C1?logo=zig&logoColor=white&color=%230074C1)
-![tests](https://github.com/sectasy0/zcached/actions/workflows/zcached-tests.yml/badge.svg)
-![build](https://github.com/sectasy0/zcached/actions/workflows/zcached-build.yml/badge.svg)
+![build and tests](https://github.com/sectasy0/zcached/actions/workflows/zcached-tests.yml/badge.svg)
 
 ## Introduction
 `zcached` aims to offer rapid, in-memory caching akin to widely-used databases such as Redis. Its focus lies in user-friendliness, efficiency, and agility, making it suitable for various applications requiring swift data retrieval and storage.
@@ -63,9 +62,15 @@ logs, Docker, systemd, monitoring, and recovery checks.
 
 Storage uses `Memory -> Fabric -> Shard`. Fabric hashes keys onto
 `.memory.shard_count` shards (default 16); each shard owns a separate heap,
-map, and reader/writer lock. `.memory.default_capacity` (default 64) is the
-initial number of entries per shard. The shard count must be positive and
-is fixed for the lifetime of the store.
+debug-allocator-backed buddy pool, map, and reader/writer lock.
+`.memory.default_capacity` (default 64) is the initial number of entries per
+shard. `.memory.allocator_pool_size` reserves a reusable power-of-two pool per
+shard (default 512 KiB). `.memory.pool_growth_chunk` adds another backing chunk
+when an individual shard exhausts its pool (default 128 KiB); zero disables
+growth. Requests larger than a chunk fall back to that shard's debug allocator.
+After the configured 30-second cooldown, empty growth chunks can be reclaimed
+when pool utilization falls below 25%; one pass removes at most 50% of capacity.
+The shard count must be positive and is fixed for the lifetime of the store.
 
 `.memory.limit` limits live requested bytes across all shards, including
 map capacities but excluding allocator metadata. Zero falls back to the legacy
