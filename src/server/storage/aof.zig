@@ -424,7 +424,7 @@ fn rewriteChecked(self: *Self) !void {
     defer self.allocator.free(rewritten_path);
     const rewritten = fs.cwd().createFile(
         rewritten_path,
-        .{ .truncate = true },
+        .{ .read = true, .truncate = true },
     ) catch |err| {
         self.context.resources.logger.log(
             .Error,

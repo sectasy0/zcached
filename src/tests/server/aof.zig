@@ -56,7 +56,7 @@ fn processCommand(
     defer command.deinit();
     try command.appendSlice(items);
     var result = handler.process(&command);
-    try std.testing.expect(result == .ok);
+    if (result == .err) return result.err;
     handler.free(&command, &result);
 }
 
@@ -200,6 +200,10 @@ test "AOF baseline makes replay independent of a newer snapshot" {
     try std.testing.expect(!try aof.hasBaseline());
     try aof.ensureBaseline();
     try std.testing.expect(try aof.hasBaseline());
+    try aof.journal.seekFromEnd(-1);
+    var terminator: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try aof.journal.read(&terminator));
+    try std.testing.expectEqual(@as(u8, 3), terminator[0]);
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
     try fixture.memory.?.put("count", .{ .int = 9 });
     try aof.replay();
