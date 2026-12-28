@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const runtime_io = @import("runtime_io");
 
 const min_block_log2 = 6;
@@ -10,6 +11,7 @@ const FreeBlock = struct {
 
 const Chunk = struct {
     storage: []u8,
+    allocation: []u8,
     alignment: std.mem.Alignment,
     root_log2: u6,
     allocated_blocks: usize = 0,
@@ -31,6 +33,7 @@ pub const PoolAllocator = struct {
     last_growth_ns: i96 = 0,
     last_shrink_check_ns: i96 = std.math.minInt(i96),
     huge_pages: bool = false,
+    max_chunk_alignment: usize = if (builtin.os.tag == .windows) 64 * 1024 else std.math.maxInt(usize),
     free_lists: [max_order_count]?*FreeBlock = @splat(null),
     allocated_blocks: usize = 0,
 
@@ -65,7 +68,7 @@ pub const PoolAllocator = struct {
         std.debug.assert(self.allocated_blocks == 0);
         while (self.chunks) |chunk| {
             self.chunks = chunk.next;
-            self.backing.rawFree(chunk.storage, chunk.alignment, @returnAddress());
+            self.backing.rawFree(chunk.allocation, chunk.alignment, @returnAddress());
             self.backing.destroy(chunk);
         }
         self.* = undefined;
@@ -100,13 +103,18 @@ pub const PoolAllocator = struct {
         const chunk = try self.backing.create(Chunk);
         errdefer self.backing.destroy(chunk);
 
-        const alignment = std.mem.Alignment.fromByteUnits(capacity);
-        const ptr = self.backing.rawAlloc(capacity, alignment, @returnAddress()) orelse
+        const alignment_bytes = @min(capacity, self.max_chunk_alignment);
+        const alignment = std.mem.Alignment.fromByteUnits(alignment_bytes);
+        // Keep the original allocation for freeing after aligning the buddy root.
+        const allocation_size = std.math.add(usize, capacity, capacity - alignment_bytes) catch return error.OutOfMemory;
+        const allocation = self.backing.rawAlloc(allocation_size, alignment, @returnAddress()) orelse
             return error.OutOfMemory;
-        errdefer self.backing.rawFree(ptr[0..capacity], alignment, @returnAddress());
+        errdefer self.backing.rawFree(allocation[0..allocation_size], alignment, @returnAddress());
+        const ptr: [*]u8 = @ptrFromInt(std.mem.alignForward(usize, @intFromPtr(allocation), capacity));
 
         chunk.* = .{
             .storage = ptr[0..capacity],
+            .allocation = allocation[0..allocation_size],
             .alignment = alignment,
             .root_log2 = @intCast(std.math.log2_int(usize, capacity)),
             .shrinkable = shrinkable,
@@ -215,7 +223,7 @@ pub const PoolAllocator = struct {
             link = &candidate.next;
         }
         self.total_capacity -= chunk.storage.len;
-        self.backing.rawFree(chunk.storage, chunk.alignment, @returnAddress());
+        self.backing.rawFree(chunk.allocation, chunk.alignment, @returnAddress());
         self.backing.destroy(chunk);
         return true;
     }

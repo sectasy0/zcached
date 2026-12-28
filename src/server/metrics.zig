@@ -41,7 +41,12 @@ pub fn commandCompleted(self: *Metrics) void {
 pub fn commandFailed(self: *Metrics, err: anyerror) void {
     _ = self.command_errors_total.fetchAdd(1, .monotonic);
     switch (err) {
-        error.Unprocessable, error.InvalidLength, error.InvalidType, error.InvalidKey, error.PayloadExceeded => _ = self.malformed_requests_total.fetchAdd(1, .monotonic),
+        error.Unprocessable,
+        error.InvalidLength,
+        error.InvalidType,
+        error.InvalidKey,
+        error.PayloadExceeded,
+        => _ = self.malformed_requests_total.fetchAdd(1, .monotonic),
         error.MemoryLimitExceeded => _ = self.memory_limit_rejections_total.fetchAdd(1, .monotonic),
         error.ResponseTooLarge => _ = self.response_limit_rejections_total.fetchAdd(1, .monotonic),
         error.InvalidCredentials, error.AuthRateLimited, error.AuthTimeout, error.NoAuth => _ = self.auth_failures_total.fetchAdd(1, .monotonic),

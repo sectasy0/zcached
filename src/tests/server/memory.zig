@@ -96,6 +96,80 @@ test "shard allocator pool grows by configured chunks" {
     try std.testing.expectEqual(@as(usize, 128), shard.pool.total_capacity);
 }
 
+test "pool aligns large chunks when backing allocator limits alignment" {
+    const LimitedAlignmentAllocator = struct {
+        backing: std.mem.Allocator,
+
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = alloc,
+            .resize = resize,
+            .remap = remap,
+            .free = free,
+        };
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (alignment.toByteUnits() > 64 * 1024) return null;
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, len, ra);
+        }
+
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, len, ra);
+        }
+
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var limited: LimitedAlignmentAllocator = .{ .backing = std.testing.allocator };
+    const PoolAllocator = @import("../../server/storage/pool_allocator.zig").PoolAllocator;
+    var pool = try PoolAllocator.init(.{ .ptr = &limited, .vtable = &LimitedAlignmentAllocator.vtable }, 64, 512 * 1024, false, 0, 0, 0);
+    defer pool.deinit();
+    pool.max_chunk_alignment = 64 * 1024;
+    const allocator = pool.allocator();
+
+    const first = try allocator.alignedAlloc(u8, .fromByteUnits(128 * 1024), 128 * 1024);
+    const second = try allocator.alignedAlloc(u8, .fromByteUnits(256 * 1024), 256 * 1024);
+    try std.testing.expect(pool.contains(first.ptr));
+    try std.testing.expect(pool.contains(second.ptr));
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(first.ptr), 128 * 1024));
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(second.ptr), 256 * 1024));
+    allocator.free(first);
+    allocator.free(second);
+
+    const merged = try allocator.alloc(u8, 512 * 1024);
+    try std.testing.expect(pool.contains(merged.ptr));
+    allocator.free(merged);
+    pool.shrink_threshold = 1;
+    pool.shrink_factor = 1;
+    pool.maybeShrink(pool.last_growth_ns);
+    try std.testing.expectEqual(@as(usize, 64), pool.total_capacity);
+
+    const bytes = try std.testing.allocator.alloc(u8, 3 * 1024 * 1024);
+    defer std.testing.allocator.free(bytes);
+    const base = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), 512 * 1024) + 64 * 1024;
+    const backing_memory: [*]u8 = @ptrFromInt(base);
+    var fixed = std.heap.FixedBufferAllocator.init(backing_memory[0 .. 2 * 1024 * 1024]);
+    var fixed_limited: LimitedAlignmentAllocator = .{ .backing = fixed.allocator() };
+    var fixed_pool = try PoolAllocator.init(.{ .ptr = &fixed_limited, .vtable = &LimitedAlignmentAllocator.vtable }, 64, 512 * 1024, false, 0, 0, 0);
+    defer fixed_pool.deinit();
+    fixed_pool.max_chunk_alignment = 64 * 1024;
+    const fixed_allocator = fixed_pool.allocator();
+    const aligned = try fixed_allocator.alloc(u8, 512 * 1024);
+    try std.testing.expect(fixed_pool.contains(aligned.ptr));
+    try std.testing.expect(fixed_pool.chunks.?.allocation.ptr != fixed_pool.chunks.?.storage.ptr);
+    try std.testing.expect(std.mem.isAligned(@intFromPtr(aligned.ptr), 512 * 1024));
+    fixed_allocator.free(aligned);
+}
+
 test "fabric copy and rename preserve ownership within and across shards" {
     for ([_]usize{ 1, 3 }) |shard_count| {
         var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = shard_count, .default_capacity = 0 });
