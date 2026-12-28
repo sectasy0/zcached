@@ -330,9 +330,9 @@ pub fn main(init: std.process.Init) !void {
         }
 
         if (config.maintenance.save_on_shutdown) {
-            memory.save() catch |err| {
+            if (memory.save()) |_| {} else |err| {
                 logger.err("# shutdown snapshot failed: {any}", .{err});
-            };
+            }
         }
     }
 }
