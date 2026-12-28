@@ -88,6 +88,17 @@ test "Server handles fragmented and pipelined requests alongside an idle client"
     try writer.interface.writeAll(ping[0..8]);
     try writer.interface.writeAll(ping[8..] ++ ping);
     try expectResponseTimeout(io, client, pong ++ pong, 3000);
+    // Socket reads can finish before the server records the completed write.
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while ((fixture.metrics.connections_accepted.load(.monotonic) < 2 or
+        fixture.metrics.commands_total.load(.monotonic) < 2 or
+        fixture.metrics.request_bytes_total.load(.monotonic) < ping.len * 2 or
+        fixture.metrics.response_bytes_total.load(.monotonic) < pong.len * 2 or
+        fixture.metrics.response_batches_total.load(.monotonic) < 2) and
+        std.Io.Clock.awake.now(io).nanoseconds < deadline)
+    {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
     try std.testing.expectEqual(@as(usize, 2), fixture.metrics.connections_accepted.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 2), fixture.metrics.commands_total.load(.monotonic));
     try std.testing.expectEqual(@as(usize, ping.len * 2), fixture.metrics.request_bytes_total.load(.monotonic));
