@@ -49,6 +49,7 @@ const REWRITE_BUFFER_MAX_SIZE = 262144; // 256 KiB
 /// When reached, the buffer is written to disk.
 /// only applicable for `.auto` strategy.
 const AUTO_FLUSH_THRESHOLD = 4096; // 4 KiB
+const BASELINE = "*1\r\n$5\r\nFLUSH\r\n\x03";
 
 /// Configurable policy controlling when buffered journal entries reach disk.
 pub const Strategy = Config.AOFConfig.FlushStrategy;
@@ -79,9 +80,6 @@ last_rewrite_size: std.atomic.Value(usize) = .init(0),
 rewrite_mutex: sync.Mutex = .{},
 /// Thread performing a rewrite, joined before the handler is destroyed.
 rewrite_thread: ?std.Thread = null,
-/// Concurrently appended commands queued for merging into the rewrite snapshot.
-queue: Queue,
-
 /// Approximate journal byte count used to decide when compaction is needed.
 size: std.atomic.Value(usize) = .init(0),
 
@@ -135,7 +133,6 @@ pub fn init(allocator: std.mem.Allocator, context: Context) !Self {
             allocator,
             context.config.aof.rewrite_buffer_size,
         ),
-        .queue = try Queue.init(allocator),
         .allocator = allocator,
         .size = .init(current_size),
     };
@@ -168,12 +165,6 @@ pub fn append(self: *Self, command: []const u8) !void {
 fn finishAppendLocked(self: *Self, appended_size: usize) !void {
     _ = self.size.fetchAdd(appended_size, .seq_cst);
 
-    if (self.rewrite_in_progress.load(.seq_cst)) {
-        try self.queue.enqueue(self.buffer.items);
-        self.buffer.clearRetainingCapacity();
-        return;
-    }
-
     switch (self.strategy) {
         .always => try self.flushLocked(),
         .auto => {
@@ -189,22 +180,17 @@ fn finishAppendLocked(self: *Self, appended_size: usize) !void {
     }
 
     if (self.rewriteNeeded()) {
-        self.queue.enqueue(self.buffer.items) catch |err| {
-            self.context.resources.logger.log(
-                .Error,
-                "# Failed to enqueue AOF buffer: {}",
-                .{err},
-            );
-            return;
-        };
-
-        // rewrite in new thread, we don't wait for it
-        self.rewrite_thread = try std.Thread.spawn(
+        if (self.rewrite_thread) |thread| thread.join();
+        self.rewrite_thread = null;
+        self.rewrite_in_progress.store(true, .seq_cst);
+        self.rewrite_thread = std.Thread.spawn(
             .{},
             Self.rewrite,
             .{self},
-        );
-        self.size.store(0, .seq_cst);
+        ) catch |err| {
+            self.rewrite_in_progress.store(false, .seq_cst);
+            return err;
+        };
     }
 }
 
@@ -238,6 +224,21 @@ fn flushQueued(self: *Self) void {
         self.context.running.store(false, .release);
         self.context.resources.logger.err("# failed to flush AOF file: {any}", .{err});
     };
+}
+
+/// Reports whether the journal starts with a complete-state baseline.
+pub fn hasBaseline(self: *Self) !bool {
+    const journal = try fs.cwd().openFile(self.path, .{});
+    defer journal.close();
+    var prefix: [BASELINE.len]u8 = undefined;
+    if ((try journal.stat()).size < prefix.len) return false;
+    return try journal.readAll(&prefix) == prefix.len and std.mem.eql(u8, &prefix, BASELINE);
+}
+
+/// Installs a complete-state baseline before accepting new mutations.
+pub fn ensureBaseline(self: *Self) !void {
+    if (self.strategy == .no or try self.hasBaseline()) return;
+    self.rewriteChecked() catch return error.AofBaselineFailed;
 }
 
 /// Replays terminated journal records into memory without recursively journaling them.
@@ -359,14 +360,20 @@ pub fn replay(self: *Self) !void {
     );
 }
 
-/// Replaces the journal with a compact snapshot plus queued writes made during the rewrite.
+/// Replaces the journal with a compact snapshot while mutations are serialized.
 /// Rewrite failures are logged and may leave the current journal unmodified or the rewrite incomplete.
 pub fn rewrite(self: *Self) void {
-    self.rewrite_in_progress.store(true, .seq_cst);
-    self.mutex.lock();
-    defer self.mutex.unlock();
+    self.rewriteChecked() catch {};
+}
+
+fn rewriteChecked(self: *Self) !void {
     self.rewrite_mutex.lock();
     defer self.rewrite_mutex.unlock();
+    self.context.resources.memory.mutation_lock.lock();
+    defer self.context.resources.memory.mutation_lock.unlock();
+    self.mutex.lock();
+    defer self.mutex.unlock();
+    self.rewrite_in_progress.store(true, .seq_cst);
 
     self.context.resources.logger.log(
         .Info,
@@ -374,6 +381,7 @@ pub fn rewrite(self: *Self) void {
         .{self.size.load(.seq_cst)},
     );
 
+    var succeeded = false;
     defer {
         self.rewrite_in_progress.store(false, .seq_cst);
 
@@ -387,14 +395,21 @@ pub fn rewrite(self: *Self) void {
             self.rewrite_buffer.shrinkRetainingCapacity(self.rewrite_buffer_size);
         }
 
-        self.context.resources.logger.log(
+        if (succeeded) self.context.resources.logger.log(
             .Info,
             "# AOF rewrite completed successfully (last_rewrite_size updated to: {d})",
             .{self.rewrite_buffer.items.len},
         );
 
         self.rewrite_buffer.clearRetainingCapacity();
-        self.rewrite_thread = null;
+    }
+
+    if (self.pending_flush_offset != null or !self.context.running.load(.acquire)) {
+        self.context.resources.logger.err(
+            "# AOF rewrite skipped after a persistence failure",
+            .{},
+        );
+        return error.AofRewriteFailed;
     }
 
     if (self.test_event) |_| {
@@ -404,7 +419,7 @@ pub fn rewrite(self: *Self) void {
 
     const rewritten_path = std.fmt.allocPrint(self.allocator, "{s}.rewrite", .{self.path}) catch |err| {
         self.context.resources.logger.log(.Error, "# Failed to create rewrite path: {}", .{err});
-        return;
+        return error.AofRewriteFailed;
     };
     defer self.allocator.free(rewritten_path);
     const rewritten = fs.cwd().createFile(
@@ -416,7 +431,7 @@ pub fn rewrite(self: *Self) void {
             "# Failed to create rewritten AOF file: {}",
             .{err},
         );
-        return;
+        return error.AofRewriteFailed;
     };
     var rewrite_installed = false;
     defer if (!rewrite_installed) rewritten.close();
@@ -426,14 +441,14 @@ pub fn rewrite(self: *Self) void {
 
     var handler: Protocol = Protocol.init(self.allocator) catch |err| {
         self.context.resources.logger.log(.Error, "# Failed to initialize AOF rewrite serializer: {}", .{err});
-        return;
+        return error.AofRewriteFailed;
     };
     defer handler.deinit();
 
     // A compacted journal is a full baseline, not a delta on an older snapshot.
-    self.rewrite_buffer.appendSlice("*1\r\n$5\r\nFLUSH\r\n\x03") catch |err| {
+    self.rewrite_buffer.appendSlice(BASELINE) catch |err| {
         self.context.resources.logger.err("# Failed to append AOF baseline: {}", .{err});
-        return;
+        return error.AofRewriteFailed;
     };
     while (iterator.next()) |item| {
         const header = if (item.expired_at == 0) "*3\r\n$3\r\nSET\r\n" else "*5\r\n$3\r\nSET\r\n";
@@ -443,7 +458,7 @@ pub fn rewrite(self: *Self) void {
                 "# Failed to append command header to rewrite buffer: {}",
                 .{err},
             );
-            return;
+            return error.AofRewriteFailed;
         };
 
         const key_bytes = handler.deserialize(.{ .str = item.key_ptr.* }) catch |err| {
@@ -452,7 +467,7 @@ pub fn rewrite(self: *Self) void {
                 "# Failed to deserialize item key: {}",
                 .{err},
             );
-            return;
+            return error.AofRewriteFailed;
         };
         self.rewrite_buffer.appendSlice(key_bytes) catch |err| {
             self.context.resources.logger.log(
@@ -460,7 +475,7 @@ pub fn rewrite(self: *Self) void {
                 "# Failed to append item key to rewrite buffer: {}",
                 .{err},
             );
-            return;
+            return error.AofRewriteFailed;
         };
 
         const bytes = handler.deserialize(item.value_ptr.*) catch |err| {
@@ -469,7 +484,7 @@ pub fn rewrite(self: *Self) void {
                 "# Failed to deserialize item value: {}",
                 .{err},
             );
-            return;
+            return error.AofRewriteFailed;
         };
         self.rewrite_buffer.appendSlice(bytes) catch |err| {
             self.context.resources.logger.log(
@@ -477,13 +492,13 @@ pub fn rewrite(self: *Self) void {
                 "# Failed to append item value to rewrite buffer: {}",
                 .{err},
             );
-            return;
+            return error.AofRewriteFailed;
         };
 
         if (item.expired_at != 0) {
             self.rewrite_buffer.print("$4\r\nPXAT\r\n:{d}\r\n", .{item.expired_at}) catch |err| {
                 self.context.resources.logger.err("# Failed to append AOF expiry: {}", .{err});
-                return;
+                return error.AofRewriteFailed;
             };
         }
         self.rewrite_buffer.append(consts.EXT_CHAR) catch |err| {
@@ -492,20 +507,9 @@ pub fn rewrite(self: *Self) void {
                 "# Failed to append EXT_CHAR to rewrite buffer: {}",
                 .{err},
             );
-            return;
+            return error.AofRewriteFailed;
         };
     }
-
-    // merge with data appended during rewrite
-    const queue_items = self.queue.dequeueAll();
-    self.rewrite_buffer.appendSlice(queue_items) catch |err| {
-        self.context.resources.logger.log(
-            .Error,
-            "# Failed to append buffer items to rewrite buffer: {}",
-            .{err},
-        );
-        return;
-    };
 
     rewritten.writeAll(self.rewrite_buffer.items) catch |err| {
         self.context.resources.logger.log(
@@ -513,7 +517,7 @@ pub fn rewrite(self: *Self) void {
             "# Failed to write to rewritten AOF file: {}",
             .{err},
         );
-        return;
+        return error.AofRewriteFailed;
     };
     rewritten.inner.sync(runtime_io.get()) catch |err| {
         self.context.resources.logger.log(
@@ -521,7 +525,7 @@ pub fn rewrite(self: *Self) void {
             "# Failed to sync rewritten AOF file: {}",
             .{err},
         );
-        return;
+        return error.AofRewriteFailed;
     };
     const rewritten_size = self.rewrite_buffer.items.len;
 
@@ -532,7 +536,7 @@ pub fn rewrite(self: *Self) void {
             "# Failed to rename rewritten AOF file: {}",
             .{err},
         );
-        return;
+        return error.AofRewriteFailed;
     };
     old_journal.close();
 
@@ -542,6 +546,7 @@ pub fn rewrite(self: *Self) void {
     self.size.store(rewritten_size, .seq_cst);
     self.buffer.clearRetainingCapacity();
     self.pending_flush_offset = null;
+    succeeded = true;
 }
 
 /// Writes a command into bounded buffer chunks, ensuring the final record has a terminator.
@@ -587,15 +592,6 @@ pub fn flush(self: *Self) !void {
 /// Writes buffered bytes to disk; caller must hold `mutex`.
 fn flushLocked(self: *Self) !void {
     if (self.buffer.items.len == 0) return;
-
-    if (self.rewrite_in_progress.load(.seq_cst)) {
-        self.context.resources.logger.log(
-            .Debug,
-            "# AOF flush skipped, rewrite in progress",
-            .{},
-        );
-        return;
-    }
 
     if (self.pending_flush_offset) |offset| {
         try self.journal.inner.setLength(runtime_io.get(), offset);
@@ -689,44 +685,5 @@ pub fn deinit(self: *Self) void {
     }
     self.buffer.deinit();
     self.rewrite_buffer.deinit();
-    self.queue.deinit();
     self.journal.close();
 }
-
-/// Thread-safe byte queue used to carry mutations across an AOF rewrite.
-const Queue = struct {
-    /// Allocator-backed concatenation of queued, already-terminated command records.
-    items: std.array_list.Managed(u8),
-    /// Protects all access to `items`.
-    lock: sync.Mutex,
-
-    /// Creates an empty queue using the supplied allocator.
-    pub fn init(allocator: std.mem.Allocator) !Queue {
-        return .{
-            .items = std.array_list.Managed(u8).init(allocator),
-            .lock = .{},
-        };
-    }
-
-    /// Copies command bytes into the queue while holding its lock.
-    pub fn enqueue(self: *Queue, cmd: []u8) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
-        try self.items.appendSlice(cmd);
-    }
-
-    /// Returns the current backing slice and clears the queue while locked.
-    /// The slice remains backed by the queue and is valid only until subsequent queue mutation.
-    pub fn dequeueAll(self: *Queue) []u8 {
-        self.lock.lock();
-        defer self.lock.unlock();
-        const slice = self.items.items;
-        self.items.clearRetainingCapacity();
-        return slice;
-    }
-
-    /// Releases the queue's allocated storage.
-    pub fn deinit(self: *Queue) void {
-        self.items.deinit();
-    }
-};

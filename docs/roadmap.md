@@ -14,21 +14,22 @@ commit to a delivery date.
 - ❌ Not implemented or not yet proven complete
 - 🧪 Implemented with automated coverage
 
-**Overall status:** all pre-1.0 implementation, verification, and release
-packaging criteria are complete. The remaining work is the release-process
-sequence below: candidate publication, external feedback, and tagging 1.0.0.
+**Overall status:** release preparation is in progress. A release candidate,
+clean-install checks, long-running soak tests, platform coverage, and external
+review are still required. Legacy snapshot/AOF overlays may have ambiguous
+recovery results and must be verified by the operator.
 
 ## 1. Protocol and command stability
 
 **Status:** ✅ complete
 
-- ✅ A RESP-compatible command parser and the core command set are implemented.
+- ✅ A custom zcached protocol and the core command set are implemented.
 - 🧪 Unit and E2E coverage exists for commands, expiration, copy/rename,
   multiple-key operations, and the newly added `GSET`.
 - ✅ Command syntax, behavior, complexity, responses, and validation errors are
   documented in [commands.md](internals/commands.md).
 - 🧪 CI runs unit and E2E suites on Linux, macOS, and Windows.
-- ✅ Froze the RESP-compatible request and response format in the
+- ✅ Documented the custom request and response format in the
   [wire protocol specification](internals/protocol.md).
 - ✅ Command errors return stable codes without descriptive or request-provided
   text; diagnostic logs share the timestamp/severity format and strip legacy
@@ -42,8 +43,7 @@ sequence below: candidate publication, external feedback, and tagging 1.0.0.
   `MSETNX`, `INCR`, `DECR`, `APPEND`, and `SIZEOF` (zcached's string-size
   command).
 - ✅ Documented the scalar and compound values supported by the protocol and
-  storage, including unsupported empty/binary string parser cases and the lack
-  of set-specific member commands.
+  storage, including the ETX restriction and lack of set-specific member commands.
 - ✅ Established backward-compatibility rules for commands, response types,
   and configuration fields in the [compatibility policy](compatibility.md).
 
@@ -57,11 +57,17 @@ Acceptance criteria:
 
 ## 2. Storage and persistence
 
-**Status:** ✅ complete
+**Status:** ◐ implementation and verification in progress
 
 - ✅ Timestamped `.zcpf` snapshots with atomic replacement and retention.
 - ✅ Snapshot and AOF TTL metadata using absolute deadlines.
 - ✅ AOF flush strategies and background AOF rewrite.
+- ✅ Serialize AOF-enabled mutations with journal appends and rewrite; install
+  a complete-state baseline on startup before accepting new requests.
+- ◐ Legacy non-baseline AOF plus snapshots retain the old overlay behavior
+  with a startup warning; operators must verify potentially repeated mutations.
+- ◐ AOF rewrite syncs the replacement file but not its parent directory;
+  power-loss durability of the rename remains filesystem-dependent.
 - 🧪 Snapshot, replay, rewrite, expiry, and TTL unit/E2E coverage exists.
 - ✅ Documented the CRC-bearing `zcpf` snapshot format and the headerless AOF v1
   format, with 1.x compatibility and future format-change rules in the
@@ -88,10 +94,10 @@ Acceptance criteria:
 
 ## 3. Security and operational behavior
 
-**Status:** ✅ complete
+**Status:** ◐ external review pending
 
 - ✅ TLS support is available for server and E2E client builds.
-- ✅ Per-worker client limits, idle/request timeouts, and pending-response
+- ✅ Global client limits, idle/request timeouts, and pending-response
   limits are implemented.
 - ✅ IP whitelisting and configurable memory/request-related limits exist.
 - 🧪 Linux and macOS TLS builds and network timeout tests run in CI.
@@ -261,7 +267,7 @@ Acceptance criteria:
 
 ## 5. Reliability and performance
 
-**Status:** ✅ complete
+**Status:** ◐ release validation pending
 
 - 🧪 Unit, native I/O, benchmark, profiler, network, and E2E tests are in the
   build/test system.
@@ -273,8 +279,9 @@ Acceptance criteria:
 - ✅ Added ThreadSanitizer stress coverage plus debug-allocator and clean-shutdown
   leak detection in Debug/ReleaseSafe server builds.
 - ✅ Add long-running soak tests and high-concurrency stress tests.
-- ✅ Test Linux, macOS, and Windows on x86_64 and aarch64 in CI or native
-  cross-compilation.
+- ◐ CI runs native Linux x86_64/aarch64, macOS aarch64 and Windows x86_64
+  tests; Windows ARM64 is cross-compiled. Native macOS x86_64 and Windows
+  ARM64 test runs remain unverified.
 - ✅ Test Debug, ReleaseSafe, and ReleaseFast builds, including TLS.
 - ✅ Published benchmark methodology and regression thresholds in
   [benchmarking.md](benchmarking.md).
@@ -294,7 +301,7 @@ Acceptance criteria:
 
 ## 6. Packaging and documentation
 
-**Status:** ✅ complete
+**Status:** ◐ clean release validation pending
 
 - ✅ Native Linux/macOS/Windows build workflows exist.
 - ✅ Docker packaging and Docker image publishing on releases exist.

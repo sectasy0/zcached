@@ -146,8 +146,20 @@ pub const Handler = struct {
             return .{ .err = error.UnknownCommand };
         };
         if (isMutating(command_type)) {
-            self.prepared_pending = self.prepareCommand(command_set.items) catch |err|
+            self.prepared_pending = self.prepareCommand(command_set.items) catch |err| {
                 return .{ .err = err };
+            };
+        }
+
+        const ordered = self.context.resources.aof != null and !self.replaying and
+            (isMutating(command_type) or command_type == .GETEX);
+        if (ordered) {
+            self.context.resources.memory.mutation_lock.lock();
+        }
+        defer if (ordered) self.context.resources.memory.mutation_lock.unlock();
+
+        if (ordered and !self.context.running.load(.acquire)) {
+            return .{ .err = error.ServerShuttingDown };
         }
 
         try switch (command_type) {

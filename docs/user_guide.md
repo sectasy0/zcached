@@ -69,14 +69,16 @@ See [commands.md](internals/commands.md) for the complete command contract and
 `SAVE` writes a timestamped snapshot; `ASAVE` schedules the same operation
 without blocking the command connection. `LASTSAVE` reports completion time.
 The newest valid snapshot is restored first and AOF is replayed afterward.
+An AOF baseline supersedes the snapshot. Legacy journals without a baseline
+can replay mutations already present in a snapshot; heed the startup warning
+and verify restored data.
 
 Choose an AOF durability policy:
 
 - `.always`: sync after each write;
 - `.everysec`: sync periodically;
 - `.auto`: delegate flushing to runtime policy;
-- `.no`: write without automatic flush, suitable only for disposable or
-  externally managed environments.
+- `.no`: disable AOF writes and replay.
 
 Run `SAVE` before controlled maintenance, then stop the server with SIGTERM and
 verify the returned process status is zero.

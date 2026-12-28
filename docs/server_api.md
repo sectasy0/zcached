@@ -67,7 +67,7 @@ The production startup sequence is:
 2. Initialize logger and `Agent`.
 3. Load and validate `Config`.
 4. Restore snapshots and construct `Memory`.
-5. Initialize and replay AOF.
+5. Initialize and replay AOF, then install a full-state baseline if necessary.
 6. Start expiry, AOF, and snapshot scheduling.
 7. Initialize `NetworkServer`.
 8. Bind, start worker runtimes, and enter the single main acceptor loop.

@@ -29,6 +29,8 @@ pub const DiskFull = struct {
     previous: ?std.Io = null,
     remaining: usize,
     fail_sync: bool = false,
+    fail_rename: bool = false,
+    ignored_file: ?std.Io.File.Handle = null,
 
     pub fn start(self: *DiskFull) void {
         std.debug.assert(active == null);
@@ -37,6 +39,7 @@ pub const DiskFull = struct {
         self.vtable = self.base.vtable.*;
         self.vtable.operate = operate;
         self.vtable.fileSync = sync;
+        if (self.fail_rename) self.vtable.dirRename = rename;
         active = self;
         runtime_io.thread_runtime = .{ .userdata = self.base.userdata, .vtable = &self.vtable };
     }
@@ -50,6 +53,8 @@ pub const DiskFull = struct {
         const self = active.?;
         if (operation != .file_write_streaming) return self.base.vtable.operate(userdata, operation);
         const write = operation.file_write_streaming;
+        if (self.ignored_file != null and write.file.handle == self.ignored_file.?)
+            return self.base.vtable.operate(userdata, operation);
         std.debug.assert(write.header.len == 0 and write.data.len == 1 and write.splat == 1);
         if (self.remaining == 0) return .{ .file_write_streaming = error.NoSpaceLeft };
         const data = write.data[0][0..@min(self.remaining, write.data[0].len)];
@@ -63,8 +68,14 @@ pub const DiskFull = struct {
 
     fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
         const self = active.?;
+        if (self.ignored_file != null and file.handle == self.ignored_file.?)
+            return self.base.vtable.fileSync(userdata, file);
         if (self.fail_sync) return error.NoSpaceLeft;
         return self.base.vtable.fileSync(userdata, file);
+    }
+
+    fn rename(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
+        return error.AccessDenied;
     }
 };
 

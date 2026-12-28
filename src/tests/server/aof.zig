@@ -76,6 +76,175 @@ fn keyDeadline(fixture: *ContextFixture, key: []const u8) !i64 {
     return error.NotFound;
 }
 
+test "concurrent mutations replay in the same order as memory" {
+    const Gate = struct {
+        aof: *AOF,
+        calls: std.atomic.Value(usize) = .init(0),
+        first_entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        second_entered: std.Io.Event = .unset,
+
+        fn append(ptr: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.calls.fetchAdd(1, .seq_cst) == 0) {
+                self.first_entered.set(std.testing.io);
+                self.release.waitUncancelable(std.testing.io);
+            } else {
+                self.second_entered.set(std.testing.io);
+            }
+            try self.aof.append(bytes);
+        }
+    };
+    const Worker = struct {
+        context: Context,
+        value: i64,
+        started: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.started.set(std.testing.io);
+            var handler = Commands.Handler.init(std.heap.page_allocator, self.context);
+            processCommand(&handler, std.heap.page_allocator, &.{
+                .{ .str = "SET" }, .{ .str = "key" }, .{ .int = self.value },
+            }) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    var gate: Gate = .{ .aof = &aof };
+    context.resources.aof = .{ .ptr = &gate, .append_bytes = Gate.append };
+    var first: Worker = .{ .context = context, .value = 1 };
+    var second: Worker = .{ .context = context, .value = 2 };
+    var first_thread: ?std.Thread = try .spawn(.{}, Worker.run, .{&first});
+    var second_thread: ?std.Thread = null;
+    defer {
+        gate.release.set(std.testing.io);
+        if (first_thread) |thread| thread.join();
+        if (second_thread) |thread| thread.join();
+    }
+
+    try gate.first_entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    second_thread = try .spawn(.{}, Worker.run, .{&second});
+    try second.started.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try std.testing.expectError(
+        error.Timeout,
+        gate.second_entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }),
+    );
+    gate.release.set(std.testing.io);
+    first_thread.?.join();
+    first_thread = null;
+    second_thread.?.join();
+    second_thread = null;
+    if (first.failure) |err| return err;
+    if (second.failure) |err| return err;
+    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
+    fixture.memory.?.flush();
+    try aof.replay();
+    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
+}
+
+test "automatic AOF rewrite does not replay buffered mutations twice" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .everysec);
+    fixture.config.aof.rewrite_min_size = std.math.maxInt(usize);
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    context.resources.aof = aofWriter(&aof);
+    var handler = Commands.Handler.init(fixture.allocator, context);
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "count" }, .{ .int = 1 } });
+    try aof.flush();
+    fixture.config.aof.rewrite_min_size = 1;
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
+
+    const deadline = runtime_io.timestampNanoseconds() + 3 * std.time.ns_per_s;
+    while (aof.rewrite_in_progress.load(.seq_cst) and runtime_io.timestampNanoseconds() < deadline)
+        try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expect(!aof.rewrite_in_progress.load(.seq_cst));
+    try std.testing.expect(aof.last_rewrite_size.load(.seq_cst) > 0);
+    fixture.memory.?.flush();
+    try aof.replay();
+    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+}
+
+test "AOF baseline makes replay independent of a newer snapshot" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    context.resources.aof = aofWriter(&aof);
+    var handler = Commands.Handler.init(fixture.allocator, context);
+
+    try fixture.memory.?.put("count", .{ .int = 1 });
+    try std.testing.expect(!try aof.hasBaseline());
+    try aof.ensureBaseline();
+    try std.testing.expect(try aof.hasBaseline());
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
+    try fixture.memory.?.put("count", .{ .int = 9 });
+    try aof.replay();
+    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+}
+
+test "failed AOF baseline creation leaves the original journal intact" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    const rewrite_path = try std.fmt.allocPrint(fixture.allocator, "{s}.rewrite", .{path});
+    defer fixture.allocator.free(rewrite_path);
+    defer fs.cwd().deleteFile(rewrite_path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+    const original = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:1\r\n\x03";
+    try aof.append(original);
+    try aof.replay();
+    const Fault = enum { write, sync, rename };
+    for ([_]Fault{ .write, .sync, .rename }) |fault| {
+        var disk: @import("../fixtures.zig").DiskFull = .{
+            .remaining = if (fault == .write) 0 else std.math.maxInt(usize),
+            .fail_sync = fault == .sync,
+            .fail_rename = fault == .rename,
+            .ignored_file = fixture.logger.file.inner.handle,
+        };
+        disk.start();
+        defer disk.stop();
+        try std.testing.expectError(error.AofBaselineFailed, aof.ensureBaseline());
+    }
+    const journal = try fs.cwd().openFile(path, .{});
+    defer journal.close();
+    var actual: [original.len]u8 = undefined;
+    try std.testing.expectEqual(@as(u64, original.len), try fileSize(path));
+    try std.testing.expectEqual(original.len, try journal.readAll(&actual));
+    try std.testing.expectEqualStrings(original, &actual);
+    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("key")).int);
+    try aof.ensureBaseline();
+    try std.testing.expect(try aof.hasBaseline());
+}
+
 test "AOF records GSET only when it replaces a missing or expired key" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();

@@ -42,8 +42,10 @@ The container runs as the unprivileged `zcached` user.
 
 ## Verification coverage
 
-Native CI tests every supported platform in Debug mode and builds artifacts in
-Debug, ReleaseSafe, and ReleaseFast, including TLS. A
-separate Linux x86_64 ThreadSanitizer smoke test runs the concurrent stress
+CI runs native Debug tests on Linux x86_64/aarch64, macOS aarch64, and Windows
+x86_64, and builds Debug, ReleaseSafe, and ReleaseFast variants including TLS.
+A separate Linux x86_64 ThreadSanitizer smoke test runs the concurrent stress
 workload. Windows ARM64 test binaries are cross-compiled and linked on
-`windows-latest`.
+`windows-latest`; CI does not currently run native Windows ARM64 tests.
+The macOS x86_64 release is built separately and is not covered by the native
+test matrix.

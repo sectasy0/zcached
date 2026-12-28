@@ -312,9 +312,8 @@ The following behavior is the operational contract:
 | Condition | Client-visible behavior | State and server behavior |
 | --- | --- | --- |
 | `.memory.limit` is reached | The storage write returns `MEMORY_LIMIT_EXCEEDED`. | The failed key is not inserted or replaced. Existing keys remain readable, deletions remain available, and expired entries are purged before admission is rejected. |
-| A single accepted mutation crosses the threshold | The command succeeds. | The check occurs before allocation, so the final requested-byte usage may exceed the configured threshold by that accepted mutation. Configure headroom. |
-| Concurrent writes approach the limit | Some writes may cross the threshold together. | Limit admission is advisory across shards. It is not a reservation or transactional memory quota. |
-| All permits for one worker's `.max_clients` are occupied | The client receives no protocol response and may remain in the operating-system backlog until a permit is released. | Existing connections continue; the accept loop resumes admission after a client closes. There is no global strict client ceiling or `MAX_CLIENTS_REACHED` reply on the accepted connection path. |
+| An allocation would exceed `.memory.limit` | The write fails. | Shards reserve requested bytes against a shared atomic budget; temporary staging can require additional headroom. The limit does not cover all process memory. |
+| All `.max_clients` permits are occupied | The client receives no protocol response and may remain in the operating-system backlog until a permit is released. | The main acceptor owns one global permit pool and resumes admission after a client closes. |
 | A complete malformed command is received | One stable error response is queued, such as `UNPROCESSABLE`, `INVALID_LENGTH`, or `PAYLOAD_EXCEEDED`. | That frame is not executed. If another complete pipeline frame follows, it is processed normally. |
 | A frame is incomplete | No response is sent yet. | Bytes remain buffered until the frame finishes or `.network.request_timeout_ms` expires. An incomplete-read timeout closes the connection. |
 | Unread input reaches `.max_request_size` | The connection is closed without guessing a response boundary. | Already processed pipeline replies were flushed in earlier batches; the unsafe unread tail is discarded with the connection. |
@@ -327,10 +326,9 @@ do not silently drop complete commands: a complete command either returns a
 success/error response or the connection ends because the transport or an
 unframed input boundary failed.
 
-Multi-key commands are not a transaction. `MSET` stores pairs in sequence; if a
-later pair fails, earlier pairs remain committed and the command returns the
-failure. `MSETNX` keeps its all-or-nothing insertion rule for condition failure,
-rolling back partial inserts if storage admission or allocation fails.
+`MSET` stages all pairs and reserves capacity before installing any of them.
+`MSETNX` inserts all pairs only if every key is absent; failures leave the
+previous values unchanged. Neither command creates a general transaction API.
 
 ## Snapshots
 
@@ -381,17 +379,24 @@ Configure the journal with a durability strategy:
 | `.no` | Disables AOF appends and replay. |
 
 A rewrite writes and syncs a separate file before atomically replacing the
-journal. Its full-state baseline starts with `FLUSH`, so it is safe to replay
-without an older snapshot.
+journal. Its full-state baseline starts with `FLUSH`. Mutations are serialized
+through their AOF append, and rewrite pauses them while capturing the baseline.
+The parent directory is not explicitly synced after replacement, so survival of
+the rename across a power loss depends on the operating system and filesystem.
 
 On startup, recovery order is deterministic:
 
 1. Restore the newest valid snapshot.
-2. If AOF is enabled, replay it over the snapshot.
+2. If AOF is enabled, replay it over the snapshot, then install a full-state
+   baseline before accepting requests if the journal does not already have one.
 3. If no valid snapshot exists, continue with AOF-only recovery.
 4. If AOF is disabled, use snapshot-only recovery.
 
-This means later AOF mutations take precedence over snapshot contents.
+An AOF with a full baseline is authoritative: its initial `FLUSH` replaces the
+loaded snapshot, and subsequent records rebuild the state. On the first startup
+with a legacy non-baseline AOF and a snapshot, the server retains the old replay
+behavior and logs a warning: operations already reflected in the snapshot may
+be replayed twice. Back up the files and verify the restored data before use.
 Back up snapshot and AOF files with their directory atomically as part of a
 consistent backup procedure. Do not copy an actively rewritten file without a
 filesystem snapshot or stopping the service.

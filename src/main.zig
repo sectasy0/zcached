@@ -247,7 +247,7 @@ pub fn main(init: std.process.Init) !void {
         persister.loadForReplay(&memory)
     else
         persister.load(&memory);
-    restored catch |err| {
+    const snapshot_loaded = if (restored) true else |err| loaded: {
         if (err != error.FileNotFound and err != error.InvalidFile) {
             logger.warn("# failed to restore data from snapshot: {any}", .{err});
         } else if (err == error.InvalidFile) {
@@ -257,6 +257,7 @@ pub fn main(init: std.process.Init) !void {
                 logger.warn("# no valid snapshot available; starting with empty storage", .{});
             }
         }
+        break :loaded false;
     };
 
     var auth = Auth.init(allocator, config.auth) catch |err| {
@@ -264,6 +265,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer auth.deinit();
+
     var metrics: Metrics = .{};
     var context = Context{
         .config = &config,
@@ -283,13 +285,26 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer aof.deinit();
-    context.resources.aof = .{
+    context.resources.aof = if (aof_enabled) .{
         .ptr = &aof,
         .append_bytes = appendAOFBytes,
-    };
+    } else null;
+
+    if (aof_enabled and snapshot_loaded and aof.size.load(.seq_cst) != 0 and
+        !(aof.hasBaseline() catch |err| {
+            logger.err("# startup failed: AOF baseline inspection: {any}", .{err});
+            return err;
+        }))
+    {
+        logger.warn("# legacy AOF and snapshot may replay mutations more than once; verify restored data", .{});
+    }
 
     aof.replay() catch |err| {
         logger.err("# startup failed: AOF replay: {any}", .{err});
+        return err;
+    };
+    aof.ensureBaseline() catch |err| {
+        logger.err("# startup failed: AOF baseline creation: {any}", .{err});
         return err;
     };
 

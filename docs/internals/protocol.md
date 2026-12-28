@@ -1,8 +1,8 @@
 # Wire protocol specification
 
-This document freezes the zcached 1.0 request and response wire protocol.
-The encoding is RESP-compatible at the value level, with one zcached-specific
-outer frame delimiter described below.
+This document defines zcached's own 1.0 request and response wire protocol.
+Its value encodings resemble RESP, but its framing and command behavior are
+zcached-specific; standard Redis clients cannot be used without an adapter.
 
 ## Terminology
 

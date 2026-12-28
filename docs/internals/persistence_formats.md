@@ -41,7 +41,9 @@ destination shard capacity before installing any key.
 
 An AOF rewrite creates a full-state baseline beginning with `FLUSH`, followed
 by `SET` records for stored values. Values with an expiry use the `PXAT`
-absolute Unix-millisecond deadline argument. Subsequent mutations are appended
+absolute Unix-millisecond deadline argument. AOF-enabled mutations are
+serialized through their journal append; rewrite holds the same mutation lock
+while capturing and installing the baseline. Subsequent mutations are appended
 as command records.
 
 AOF replay terminates at record boundaries, skips malformed command records,
@@ -59,9 +61,13 @@ rename replaces the previous journal.
 
 Startup restores the newest valid snapshot first, independent of whether
 snapshots are manual or scheduled. If AOF is enabled, its records are replayed
-after the snapshot and therefore take precedence over snapshot contents.
-Compacted AOFs begin with `FLUSH`, making them a complete baseline; ordinary
-and uncompacted journals apply their mutations on top of the restored state.
+after the snapshot. Before accepting requests, the server installs a full
+baseline if the AOF does not already start with one. A baseline's `FLUSH`
+makes the AOF authoritative over snapshot contents on subsequent starts.
+For a legacy non-baseline journal and snapshot, the server retains the old
+overlay behavior on the first startup and logs a warning: the files do not
+identify which journal mutations are already in the snapshot, so non-idempotent
+operations may be repeated. Back up and verify the recovered state.
 If the snapshot directory is missing or contains no valid snapshot, startup
 continues with AOF-only recovery. When AOF is disabled, recovery is
 snapshot-only.

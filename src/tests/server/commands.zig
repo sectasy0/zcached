@@ -83,6 +83,7 @@ test "AOF commit failure stops server after memory mutation" {
     defer fixture.deinit();
     try fixture.create_memory();
     fixtures.running.store(true, .release);
+    defer fixtures.running.store(true, .release);
     var context = fixture.context();
     var state: u8 = 0;
     context.resources.aof = .{
@@ -93,7 +94,9 @@ test "AOF commit failure stops server after memory mutation" {
     const result = try runCommand(&handler, &.{ .{ .str = "SET" }, .{ .str = "key" }, .{ .str = "value" } });
     try std.testing.expectEqual(error.NoSpaceLeft, result.err);
     try std.testing.expect(!fixtures.running.load(.acquire));
-    fixtures.running.store(true, .release);
+    const rejected = try runCommand(&handler, &.{ .{ .str = "SET" }, .{ .str = "key" }, .{ .str = "new" } });
+    try std.testing.expectEqual(error.ServerShuttingDown, rejected.err);
+    try std.testing.expectEqualStrings("value", (try fixture.memory.?.get("key")).str);
 }
 
 test "DELETE rejects a non-string key" {

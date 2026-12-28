@@ -74,8 +74,8 @@ The shard count must be positive and is fixed for the lifetime of the store.
 
 `.memory.limit` limits live requested bytes across all shards, including
 map capacities but excluding allocator metadata. Zero falls back to the legacy
-`.max_memory`; both default to zero (unlimited). As before, writes are rejected
-once the current usage reaches the limit, so an accepted write can exceed it.
+`.max_memory`; both default to zero (unlimited). Shard allocations reserve
+against a shared atomic budget; temporary staging can require extra headroom.
 AOF recovery temporarily bypasses the limit to replay historical writes without
 dropping data. The limit applies again to new writes after recovery.
 COPY and RENAME lock both shards in index order and copy data into the
@@ -106,9 +106,9 @@ shared shard locks and must be released with `deinit()`, even on early exit.
   just-completed save is always retained, even if the system clock moved
   backwards or an existing filename has a future timestamp. Use a dedicated
   directory. On startup, the newest valid snapshot is restored first. When
-  AOF is enabled, the AOF is then replayed over that state, so its later changes
-  take precedence. AOF disabled means snapshot-only recovery. If there is no
-  valid snapshot, recovery begins with the AOF.
+  AOF is enabled, its complete-state baseline takes precedence over that
+  snapshot. Legacy journals without a baseline are replayed with a warning
+  before a baseline is installed. AOF disabled means snapshot-only recovery.
 - `.log.level` filters operational messages (`.debug`, `.info`, `.warning`,
   `.@"error"`). `log_network_payloads` separately controls payload logs and is
   disabled by default because request and response data may contain secrets.
@@ -121,7 +121,9 @@ shared shard locks and must be released with `deinit()`, even on early exit.
   ordinary TLS clients do not need client certificates.
 
 ## Usage
-While `zcached` lacks a CLI, you can utilize nc (netcat) from the terminal to send commands to the server.
+Use `zcached-cli` for one-shot command execution, or send framed requests
+over TCP as shown below. zcached uses its own protocol and is not wire-compatible
+with standard Redis clients.
 
 #### SET
 Set a key to hold the string value. If key already holds a value, it is overwritten, regardless of its type.

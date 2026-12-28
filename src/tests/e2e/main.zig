@@ -659,12 +659,18 @@ fn testExpiryRecovery(mode: enum { snapshot, aof }) !void {
                 try expectCommand(&socket, &.{ "SET", "offline", "yes", "EX", "3" }, "write key that expires offline", "+OK\r\n");
                 try expectTtlRange(&socket, "offline", 1, 3);
                 if (mode == .snapshot) try expectCommand(&socket, &.{"SAVE"}, "SAVE TTL snapshot", "+OK\r\n");
+                if (mode == .aof) {
+                    try expectCommand(&socket, &.{ "INCR", "count" }, "increment before snapshot", ":1\r\n");
+                    try expectCommand(&socket, &.{"SAVE"}, "save while AOF is enabled", "+OK\r\n");
+                    try expectCommand(&socket, &.{ "INCR", "count" }, "increment after snapshot", ":2\r\n");
+                }
             } else {
                 try expectCommand(&socket, &.{ "GET", "live" }, "live key survives restart", "$3\r\nyes\r\n");
                 try expectTtlRange(&socket, "live", 1, 57);
                 try expectCommand(&socket, &.{ "TTL", "keep" }, "PERSIST survives restart", ":-1\r\n");
                 try expectCommand(&socket, &.{ "TTL", "offline" }, "offline expiry survives restart", ":-2\r\n");
                 try expectCommand(&socket, &.{ "GET", "offline" }, "offline expiry is not resurrected", "-NOT_FOUND\r\n");
+                if (mode == .aof) try expectCommand(&socket, &.{ "GET", "count" }, "AOF and snapshot do not duplicate increments", ":2\r\n");
             }
         }
         const term = try stopServer(&child);

@@ -40,6 +40,17 @@ AOF. If startup reports corruption or an unsupported persistence version, do
 not delete or replace the files; preserve them and inspect the startup
 diagnostic.
 
+If an older AOF does not begin with a full-state `FLUSH` baseline and a snapshot
+exists, startup warns and applies the legacy replay behavior. The files do not
+record the snapshot's AOF position, so operations already in the snapshot can
+be repeated. A baseline is then installed by replacing the copied AOF; it
+preserves the recovered result, not necessarily the intended original state.
+Keep an untouched backup and verify the data before allowing writes.
+
+On later startups a baseline AOF supersedes the snapshot. With `.everysec` or
+`.auto`, a crash can lose operations not yet made durable in the AOF even if a
+newer snapshot happened to include them. `.no` disables AOF writes and replay.
+
 After startup:
 
 1. Compare `DBSIZE`.

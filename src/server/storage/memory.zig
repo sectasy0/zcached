@@ -1,6 +1,7 @@
 //! Storage facade over the sharded in-memory fabric and snapshot persistence.
 const std = @import("std");
 const runtime_io = @import("runtime_io");
+const sync = @import("sync");
 const types = @import("../../protocol/types.zig");
 const snapshot = @import("snapshot.zig");
 const Config = @import("../config.zig");
@@ -10,6 +11,7 @@ pub const Fabric = @import("fabric.zig");
 const Memory = @This();
 
 fabric: Fabric,
+mutation_lock: sync.Mutex = .{},
 allocator: std.mem.Allocator,
 persister: *snapshot.Handler,
 config: Config,
