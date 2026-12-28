@@ -31,10 +31,10 @@ test "INFO, COMMAND and CLIENT provide server introspection" {
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "commands_total:0\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "# Persistence\r\naof_enabled:") != null);
 
-    try std.testing.expectEqual(@as(i64, 28), (try runCommand(&handler, &.{ .{ .str = "COMMAND" }, .{ .str = "COUNT" } })).ok.int);
+    try std.testing.expectEqual(@as(i64, 29), (try runCommand(&handler, &.{ .{ .str = "COMMAND" }, .{ .str = "COUNT" } })).ok.int);
     var command_result = try runCommand(&handler, &.{.{ .str = "COMMAND" }});
     try std.testing.expect(command_result == .ok);
-    try std.testing.expectEqual(@as(usize, 28), command_result.ok.array.items.len);
+    try std.testing.expectEqual(@as(usize, 29), command_result.ok.array.items.len);
     for (command_result.ok.array.items) |name| {
         try std.testing.expect(!std.ascii.eqlIgnoreCase(name.str, "PEXPIREAT"));
     }
@@ -165,6 +165,95 @@ test "TTL commands set, replace and clear expiry with Redis integer responses" {
     try std.testing.expectEqual(@as(i64, 1), (try runCommand(&handler, &.{ .{ .str = "EXPIRE" }, key, .{ .int = 0 } })).ok.int);
     try std.testing.expectEqual(@as(i64, 0), (try runCommand(&handler, &.{ .{ .str = "EXPIRE" }, key, .{ .int = 60 } })).ok.int);
     try std.testing.expectEqual(@as(i64, -2), (try runCommand(&handler, ttl)).ok.int);
+}
+
+test "GETEX returns strings and atomically updates or removes expiry" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    var handler = commands.Handler.init(fixture.allocator, fixture.context());
+    const memory = &fixture.memory.?;
+    const key: ZType = .{ .str = "key" };
+    const command: ZType = .{ .str = "GETEX" };
+    try std.testing.expect((try runCommand(&handler, &.{ command, key })).ok == .null);
+    try std.testing.expect((try runCommand(&handler, &.{ command, key, .{ .str = "EX" }, .{ .int = 0 } })).ok == .null);
+    try memory.putExpiring("expired", .{ .str = "value" }, Memory.unixMillis() - 1);
+    try std.testing.expect((try runCommand(&handler, &.{ command, .{ .str = "expired" }, .{ .str = "PERSIST" } })).ok == .null);
+    _ = memory.delete("expired");
+
+    const initial_memory_used = memory.memoryUsed();
+    try memory.put("key", .{ .str = "value" });
+    const now = Memory.unixMillis();
+    const cases = [_]struct { option: []const u8, amount: i64 }{
+        .{ .option = "eX", .amount = 60 },
+        .{ .option = "PX", .amount = 60_000 },
+        .{ .option = "EXAT", .amount = @divTrunc(now, 1000) + 60 },
+        .{ .option = "PXAT", .amount = now + 60_000 },
+    };
+    for (cases) |case| {
+        var result = try runCommand(&handler, &.{ command, key, .{ .str = case.option }, .{ .int = case.amount } });
+        defer types.ztype_free(&result.ok, fixture.allocator);
+        try std.testing.expectEqualStrings("value", result.ok.str);
+        try std.testing.expect(memory.ttl("key") > 50);
+    }
+    {
+        var result = try runCommand(&handler, &.{ command, key, .{ .str = "EX" }, .{ .str = "ignored" }, .{ .str = "ex" }, .{ .int = 60 } });
+        defer types.ztype_free(&result.ok, fixture.allocator);
+        try std.testing.expectEqualStrings("value", result.ok.str);
+        try std.testing.expect(memory.ttl("key") > 50);
+    }
+
+    {
+        var result = try runCommand(&handler, &.{ command, key });
+        defer types.ztype_free(&result.ok, fixture.allocator);
+        try std.testing.expectEqualStrings("value", result.ok.str);
+        try std.testing.expect(memory.ttl("key") > 50);
+    }
+    {
+        var result = try runCommand(&handler, &.{ command, key, .{ .str = "persist" } });
+        defer types.ztype_free(&result.ok, fixture.allocator);
+        try std.testing.expectEqualStrings("value", result.ok.str);
+        try std.testing.expectEqual(@as(i64, -1), memory.ttl("key"));
+    }
+    {
+        var result = try runCommand(&handler, &.{ command, key, .{ .str = "PXAT" }, .{ .int = 1 } });
+        defer types.ztype_free(&result.ok, fixture.allocator);
+        try std.testing.expectEqualStrings("value", result.ok.str);
+        try std.testing.expectError(error.NotFound, memory.get("key"));
+        try std.testing.expectEqual(initial_memory_used, memory.memoryUsed());
+    }
+
+    try memory.put("key", .{ .int = 42 });
+    var number = try runCommand(&handler, &.{ command, key });
+    defer types.ztype_free(&number.ok, fixture.allocator);
+    try std.testing.expectEqualStrings("42", number.ok.str);
+}
+
+test "GETEX rejects invalid expiry, syntax and non-string values without changing data" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    var handler = commands.Handler.init(fixture.allocator, fixture.context());
+    const memory = &fixture.memory.?;
+    const command: ZType = .{ .str = "GETEX" };
+    const key: ZType = .{ .str = "key" };
+    try memory.putExpiring("key", .{ .str = "value" }, Memory.unixMillis() + 60_000);
+    for ([_]ZType{ .{ .int = 0 }, .{ .int = -1 }, .{ .int = std.math.maxInt(i64) }, .{ .str = "invalid" } }) |expiry| {
+        try std.testing.expectEqual(error.InvalidExpiry, (try runCommand(&handler, &.{ command, key, .{ .str = "EX" }, expiry })).err);
+    }
+    for ([_][]const ZType{
+        &.{command},
+        &.{ command, key, .{ .str = "EX" } },
+        &.{ command, key, .{ .str = "UNKNOWN" }, .{ .int = 1 } },
+        &.{ command, key, .{ .str = "PERSIST" }, .{ .int = 1 } },
+        &.{ command, key, .{ .str = "EX" }, .{ .int = 1 }, .{ .str = "PX" }, .{ .int = 1 } },
+    }) |args| try std.testing.expectEqual(error.InvalidCommand, (try runCommand(&handler, args)).err);
+    try std.testing.expectEqualStrings("value", (try memory.get("key")).str);
+    try std.testing.expect(memory.ttl("key") > 50);
+
+    try memory.putExpiring("key", .{ .bool = true }, Memory.unixMillis() + 60_000);
+    try std.testing.expectEqual(error.InvalidType, (try runCommand(&handler, &.{ command, key, .{ .str = "EX" }, .{ .int = 0 } })).err);
+    try std.testing.expect(memory.ttl("key") > 50);
 }
 
 test "invalid expiry cannot overwrite an existing value" {

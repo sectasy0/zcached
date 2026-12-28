@@ -56,6 +56,7 @@ test "C ABI exports a convenience function for every public command" {
         @intFromPtr(&c.zcached_client_list),
         @intFromPtr(&c.zcached_client_id),
         @intFromPtr(&c.zcached_get),
+        @intFromPtr(&c.zcached_getex),
         @intFromPtr(&c.zcached_set),
         @intFromPtr(&c.zcached_set_ex),
         @intFromPtr(&c.zcached_set_px),

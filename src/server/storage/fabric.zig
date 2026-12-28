@@ -335,6 +335,61 @@ pub fn getOrSet(self: *Fabric, key: []const u8, fallback: types.ZType, allocator
     return .{ .value = result, .inserted = true };
 }
 
+pub const GetExAction = union(enum) {
+    keep,
+    persist,
+    expire: error{InvalidExpiry}!i64,
+};
+
+pub const GetExResult = struct {
+    value: types.ZType,
+    changed: bool,
+};
+
+/// Copies a string value and optionally changes its expiry under one shard lock.
+pub fn getEx(self: *Fabric, key: []const u8, action: GetExAction, allocator: std.mem.Allocator) !?GetExResult {
+    const shard = self.shardFor(key);
+    shard.lock.lock();
+    defer shard.lock.unlock();
+    const previous = shard.heap.total_requested_bytes;
+    defer self.updateMemoryUsed(shard, previous);
+
+    const entry = shard.map.getPtr(key) orelse return null;
+    const now = self.expiryTime();
+    if (entry.isExpired(now)) return null;
+
+    const value: types.ZType = switch (entry.value) {
+        .str, .sstr => |text| .{ .str = try allocator.dupe(u8, text) },
+        .int => |number| .{ .str = try std.fmt.allocPrint(allocator, "{d}", .{number}) },
+        else => return error.InvalidType,
+    };
+    errdefer {
+        var owned = value;
+        types.ztype_free(&owned, allocator);
+    }
+
+    var changed = false;
+    switch (action) {
+        .keep => {},
+        .persist => {
+            if (entry.expired_at != 0) {
+                shard.setExpiry(entry, 0);
+                changed = true;
+            }
+        },
+        .expire => |deadline_result| {
+            const deadline = try deadline_result;
+            if (deadline <= now) {
+                _ = shard.delete(key);
+            } else {
+                shard.setExpiry(entry, deadline);
+            }
+            changed = true;
+        },
+    }
+    return .{ .value = value, .changed = changed };
+}
+
 fn liveEntry(self: *const Fabric, shard: *const Shard, key: []const u8) ?Shard.Entry {
     const entry = shard.map.get(key) orelse return null;
     if (entry.expired_at != 0 and entry.isExpired(self.expiryTime())) return null;

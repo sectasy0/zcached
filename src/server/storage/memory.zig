@@ -66,8 +66,15 @@ pub fn get(self: *Memory, key: []const u8) !types.ZType {
     return self.fabric.get(key);
 }
 
+/// Returns an owned copy; free it with types.ztype_free using allocator.
 pub fn getCopy(self: *Memory, key: []const u8, allocator: std.mem.Allocator) !types.ZType {
     return self.fabric.getCopy(key, allocator);
+}
+
+/// Returns null if absent, or an owned value copy; free result.value with
+/// types.ztype_free using allocator.
+pub fn getEx(self: *Memory, key: []const u8, action: Fabric.GetExAction, allocator: std.mem.Allocator) !?Fabric.GetExResult {
+    return self.fabric.getEx(key, action, allocator);
 }
 
 pub fn increment(self: *Memory, key: []const u8, delta: i64) !i64 {
@@ -78,6 +85,7 @@ pub fn append(self: *Memory, key: []const u8, suffix: []const u8) !usize {
     return self.fabric.append(key, suffix);
 }
 
+/// Returns an owned value copy; free result.value with types.ztype_free using allocator.
 pub fn getOrSet(self: *Memory, key: []const u8, fallback: types.ZType, allocator: std.mem.Allocator) !Fabric.GetOrSetResult {
     return self.fabric.getOrSet(key, fallback, allocator);
 }
@@ -123,6 +131,8 @@ pub fn keys(self: *Memory) !types.ZType.Array {
     return self.fabric.keys(self.allocator);
 }
 
+/// Returns an owned list of owned keys. Free each key with types.ztype_free
+/// using allocator, then call deinit on the list.
 pub fn keysCopy(self: *Memory, allocator: std.mem.Allocator) !types.ZType.Array {
     return self.fabric.keysCopy(allocator);
 }

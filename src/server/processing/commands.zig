@@ -28,6 +28,8 @@ const CommandType = enum {
     PING,
     /// Return a copy of the value stored at a key.
     GET,
+    /// Return a string and optionally update its expiry.
+    GETEX,
     /// Store a value at a key.
     SET,
     GSET,
@@ -153,6 +155,7 @@ pub const Handler = struct {
                 if (command_set.items.len != 2) return .{ .err = error.InvalidCommand };
                 return self.get(command_set.items[1]);
             },
+            .GETEX => return self.getEx(command_set.items[1..]),
             .SET => {
                 return self.set(command_set.items[1..]);
             },
@@ -263,6 +266,87 @@ pub const Handler = struct {
         };
 
         return .{ .ok = value };
+    }
+
+    fn getEx(self: *Handler, args: []const ZType) Result {
+        if (args.len < 1) return .{ .err = error.InvalidCommand };
+        const key = args[0];
+        if (key != .str) return .{ .err = error.KeyNotString };
+
+        var action: Memory.Fabric.GetExAction = .keep;
+        var prepared: ?[]u8 = null;
+        defer if (prepared) |bytes| self.allocator.free(bytes);
+
+        const ExpiryOption = enum { persist, ex, px, exat, pxat };
+        var selected: ?ExpiryOption = null;
+        var expiry: ZType = .null;
+        var index: usize = 1;
+        while (index < args.len) {
+            if (args[index] != .str) return .{ .err = error.InvalidCommand };
+            const option = args[index].str;
+            const current: ExpiryOption = if (std.ascii.eqlIgnoreCase(option, "PERSIST"))
+                .persist
+            else if (std.ascii.eqlIgnoreCase(option, "EX"))
+                .ex
+            else if (std.ascii.eqlIgnoreCase(option, "PX"))
+                .px
+            else if (std.ascii.eqlIgnoreCase(option, "EXAT"))
+                .exat
+            else if (std.ascii.eqlIgnoreCase(option, "PXAT"))
+                .pxat
+            else
+                return .{ .err = error.InvalidCommand };
+            if (selected) |previous| if (previous != current)
+                return .{ .err = error.InvalidCommand };
+            selected = current;
+            index += 1;
+            if (current != .persist) {
+                if (index == args.len) return .{ .err = error.InvalidCommand };
+                expiry = args[index];
+                index += 1;
+            }
+        }
+        if (selected) |option| {
+            if (option == .persist) {
+                action = .persist;
+                prepared = self.prepareCommand(&.{ .{ .str = "PERSIST" }, key }) catch |err| {
+                    return .{ .err = err };
+                };
+            } else {
+                const deadline = getExDeadline(expiry, option == .ex or option == .exat, option == .ex or option == .px);
+                action = .{ .expire = deadline };
+                if (deadline) |timestamp| {
+                    prepared = self.prepareCommand(
+                        &.{ .{ .str = "PEXPIREAT" }, key, .{ .int = timestamp } },
+                    ) catch |err| {
+                        return .{ .err = err };
+                    };
+                } else |_| {}
+            }
+        }
+
+        var result = (self.context.resources.memory.getEx(key.str, action, self.allocator) catch |err| {
+            return .{ .err = err };
+        }) orelse {
+            return .{ .ok = .null };
+        };
+
+        if (result.changed) {
+            self.appendPrepared(prepared.?) catch |err| {
+                types.ztype_free(&result.value, self.allocator);
+                return .{ .err = err };
+            };
+        }
+        return .{ .ok = result.value };
+    }
+
+    fn getExDeadline(value: ZType, seconds: bool, relative: bool) error{InvalidExpiry}!i64 {
+        const amount = try parseExpiry(value);
+        if (amount <= 0) return error.InvalidExpiry;
+        const milliseconds = std.math.mul(i64, amount, if (seconds) 1000 else 1) catch return error.InvalidExpiry;
+        if (!relative) return milliseconds;
+
+        return std.math.add(i64, Memory.unixMillis(), milliseconds) catch error.InvalidExpiry;
     }
 
     /// Stores the value for a string key and records the successful mutation in the AOF.
@@ -566,10 +650,11 @@ pub const Handler = struct {
     /// Lists public commands or reports the command count.
     fn commandList(self: *Handler, args: []ZType) Result {
         const names = [_][]const u8{
-            "PING",    "AUTH",   "GET",    "SET",  "GSET",  "EXPIRE",  "TTL",
-            "PERSIST", "DELETE", "FLUSH",  "MGET", "MSET",  "MSETNX",  "INCR",
-            "DECR",    "APPEND", "DBSIZE", "SAVE", "ASAVE", "KEYS",    "LASTSAVE",
-            "SIZEOF",  "RENAME", "ECHO",   "COPY", "INFO",  "COMMAND", "CLIENT",
+            "PING",     "AUTH",    "GET",    "GETEX",  "SET",  "GSET",  "EXPIRE",
+            "TTL",      "PERSIST", "DELETE", "FLUSH",  "MGET", "MSET",  "MSETNX",
+            "INCR",     "DECR",    "APPEND", "DBSIZE", "SAVE", "ASAVE", "KEYS",
+            "LASTSAVE", "SIZEOF",  "RENAME", "ECHO",   "COPY", "INFO",  "COMMAND",
+            "CLIENT",
         };
         if (args.len == 1 and args[0] == .str and std.ascii.eqlIgnoreCase(args[0].str, "COUNT")) {
             return .{ .ok = .{ .int = @intCast(names.len) } };
@@ -633,7 +718,7 @@ pub const Handler = struct {
         const command_type = utils.enumTypeFromStr(CommandType, command_set.items[0].str) orelse return;
 
         switch (command_type) {
-            .GET, .GSET, .KEYS, .INFO, .COMMAND => types.ztype_free(&result.ok, self.allocator),
+            .GET, .GETEX, .GSET, .KEYS, .INFO, .COMMAND => types.ztype_free(&result.ok, self.allocator),
             .MGET => self.freeMapValues(&result.ok.map),
             else => return,
         }

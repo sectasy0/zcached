@@ -52,8 +52,18 @@ typedef enum zcached_command {
     ZCACHED_COMMAND_COPY = 24,
     ZCACHED_COMMAND_INFO = 25,
     ZCACHED_COMMAND_COMMAND = 26,
-    ZCACHED_COMMAND_CLIENT = 27
+    ZCACHED_COMMAND_CLIENT = 27,
+    ZCACHED_COMMAND_GETEX = 28
 } zcached_command;
+
+typedef enum zcached_getex_mode {
+    ZCACHED_GETEX_NONE = 0,
+    ZCACHED_GETEX_PERSIST = 1,
+    ZCACHED_GETEX_EX = 2,
+    ZCACHED_GETEX_PX = 3,
+    ZCACHED_GETEX_EXAT = 4,
+    ZCACHED_GETEX_PXAT = 5
+} zcached_getex_mode;
 
 typedef enum zcached_type {
     ZCACHED_VALUE_STRING = 0,
@@ -136,6 +146,9 @@ zcached_result zcached_client_id(zcached_client *client,
                                  zcached_value **output);
 zcached_result zcached_get(zcached_client *client, const char *key,
                            zcached_value **output);
+zcached_result zcached_getex(zcached_client *client, const char *key,
+                             zcached_getex_mode mode, int64_t expiry,
+                             zcached_value **output);
 zcached_result zcached_set(zcached_client *client, const char *key,
                            const zcached_value *value);
 zcached_result zcached_set_ex(zcached_client *client, const char *key,

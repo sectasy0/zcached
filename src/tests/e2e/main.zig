@@ -488,7 +488,7 @@ fn runTests(socket: anytype) !void {
         false,
     );
 
-    try expectCommand(socket, &.{ "COMMAND", "COUNT" }, "COMMAND COUNT", ":28\r\n");
+    try expectCommand(socket, &.{ "COMMAND", "COUNT" }, "COMMAND COUNT", ":29\r\n");
     try expectCommand(socket, &.{ "CLIENT", "ID" }, "CLIENT ID", ":0\r\n");
 
     try sendAndExpect(
@@ -555,6 +555,15 @@ fn expectTtlRange(socket: anytype, comptime key: []const u8, min: i64, max: i64)
 fn testExpiry(socket: anytype) !void {
     try expectCommand(socket, &.{"FLUSH"}, "clear state before TTL tests", "+OK\r\n");
     try expectCommand(socket, &.{ "TTL", "src" }, "TTL missing key", ":-2\r\n");
+    try expectCommand(socket, &.{ "GETEX", "src", "EX", "0" }, "GETEX missing key", "_\r\n");
+    try expectCommand(socket, &.{ "SET", "getex", "value" }, "prepare GETEX key", "+OK\r\n");
+    try expectCommand(socket, &.{ "GETEX", "getex", "PX", "60000" }, "GETEX sets milliseconds", "$5\r\nvalue\r\n");
+    try expectTtlRange(socket, "getex", 55, 60);
+    try expectCommand(socket, &.{ "GETEX", "getex", "EX", "0" }, "GETEX rejects zero expiry", "-INVALID_EXPIRY\r\n");
+    try expectCommand(socket, &.{ "GETEX", "getex", "PERSIST" }, "GETEX clears expiry", "$5\r\nvalue\r\n");
+    try expectCommand(socket, &.{ "TTL", "getex" }, "GETEX PERSIST clears TTL", ":-1\r\n");
+    try expectCommand(socket, &.{ "GETEX", "getex", "PXAT", "1" }, "GETEX past deadline returns value", "$5\r\nvalue\r\n");
+    try expectCommand(socket, &.{ "GETEX", "getex" }, "GETEX past deadline deletes key", "_\r\n");
     try expectCommand(socket, &.{ "EXPIRE", "src", "60" }, "EXPIRE missing key", ":0\r\n");
     try expectCommand(socket, &.{ "PERSIST", "src" }, "PERSIST missing key", ":0\r\n");
     try expectCommand(socket, &.{ "SET", "src", "value", "EX", "60" }, "SET with seconds", "+OK\r\n");
@@ -644,9 +653,9 @@ fn testExpiryRecovery(mode: enum { snapshot, aof }) !void {
             defer socket.close();
             if (boot == 0) {
                 try expectCommand(&socket, &.{ "SET", "live", "yes" }, "write key before restart", "+OK\r\n");
-                try expectCommand(&socket, &.{ "EXPIRE", "live", "60" }, "set deadline before restart", ":1\r\n");
+                try expectCommand(&socket, &.{ "GETEX", "live", "EX", "60" }, "set deadline before restart", "$3\r\nyes\r\n");
                 try expectCommand(&socket, &.{ "SET", "keep", "yes", "EX", "60" }, "write key to persist", "+OK\r\n");
-                try expectCommand(&socket, &.{ "PERSIST", "keep" }, "persist key before restart", ":1\r\n");
+                try expectCommand(&socket, &.{ "GETEX", "keep", "PERSIST" }, "persist key before restart", "$3\r\nyes\r\n");
                 try expectCommand(&socket, &.{ "SET", "offline", "yes", "EX", "3" }, "write key that expires offline", "+OK\r\n");
                 try expectTtlRange(&socket, "offline", 1, 3);
                 if (mode == .snapshot) try expectCommand(&socket, &.{"SAVE"}, "SAVE TTL snapshot", "+OK\r\n");

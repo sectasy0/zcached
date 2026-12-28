@@ -165,6 +165,12 @@ test "client methods encode every supported public command" {
         "*2\r\n$6\r\nCLIENT\r\n$4\r\nLIST\r\n\x03",
         "*2\r\n$6\r\nCLIENT\r\n$2\r\nID\r\n\x03",
         "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03",
+        "*2\r\n$5\r\nGETEX\r\n$3\r\nkey\r\n\x03",
+        "*3\r\n$5\r\nGETEX\r\n$3\r\nkey\r\n$7\r\nPERSIST\r\n\x03",
+        "*4\r\n$5\r\nGETEX\r\n$3\r\nkey\r\n$2\r\nEX\r\n:10\r\n\x03",
+        "*4\r\n$5\r\nGETEX\r\n$3\r\nkey\r\n$2\r\nPX\r\n:1000\r\n\x03",
+        "*4\r\n$5\r\nGETEX\r\n$3\r\nkey\r\n$4\r\nEXAT\r\n:123\r\n\x03",
+        "*4\r\n$5\r\nGETEX\r\n$3\r\nkey\r\n$4\r\nPXAT\r\n:123000\r\n\x03",
         "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:1\r\n\x03",
         "*5\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n$2\r\nEX\r\n:10\r\n\x03",
         "*5\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n$2\r\nPX\r\n:1000\r\n\x03",
@@ -203,6 +209,12 @@ test "client methods encode every supported public command" {
     try expectOk(try pair.client.clientList());
     try expectOk(try pair.client.clientId());
     try expectOk(try pair.client.get("key"));
+    try expectOk(try pair.client.getEx("key", .none));
+    try expectOk(try pair.client.getEx("key", .persist));
+    try expectOk(try pair.client.getEx("key", .{ .ex = 10 }));
+    try expectOk(try pair.client.getEx("key", .{ .px = 1000 }));
+    try expectOk(try pair.client.getEx("key", .{ .exat = 123 }));
+    try expectOk(try pair.client.getEx("key", .{ .pxat = 123000 }));
     try expectOk(try pair.client.set("key", .{ .int = 1 }));
     try expectOk(try pair.client.setEx("key", .{ .str = "value" }, 10));
     try expectOk(try pair.client.setPx("key", .{ .str = "value" }, 1000));

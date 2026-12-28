@@ -164,6 +164,41 @@ test "AOF preserves absolute TTLs through replay and compaction" {
     }
 }
 
+test "AOF replays GETEX expiry, persistence and immediate deletion" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    context.resources.aof = aofWriter(&aof);
+    var handler = Commands.Handler.init(fixture.allocator, context);
+    const memory = &fixture.memory.?;
+
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "live" }, .{ .str = "value" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "GETEX" }, .{ .str = "live" }, .{ .str = "PX" }, .{ .int = 60_000 } });
+    const deadline = try keyDeadline(&fixture, "live");
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "kept" }, .{ .str = "value" }, .{ .str = "EX" }, .{ .int = 60 } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "GETEX" }, .{ .str = "kept" }, .{ .str = "PERSIST" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "deleted" }, .{ .str = "value" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "GETEX" }, .{ .str = "deleted" }, .{ .str = "PXAT" }, .{ .int = 1 } });
+    const size = try fileSize(path);
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "GETEX" }, .{ .str = "missing" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "GETEX" }, .{ .str = "kept" }, .{ .str = "PERSIST" } });
+    try std.testing.expectEqual(size, try fileSize(path));
+
+    memory.flush();
+    try aof.replay();
+    try std.testing.expectEqualStrings("value", (try memory.get("live")).str);
+    try std.testing.expectEqual(deadline, try keyDeadline(&fixture, "live"));
+    try std.testing.expectEqual(@as(i64, -1), memory.ttl("kept"));
+    try std.testing.expectError(error.NotFound, memory.get("deleted"));
+}
+
 test "AOF replays historical snapshot keys and does not drop writes at the memory limit" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();

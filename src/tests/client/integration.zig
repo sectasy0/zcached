@@ -106,6 +106,12 @@ fn testZigPlain(io: Io) !void {
     var get = try zclient.get("zig-client:key");
     defer get.deinit();
     try std.testing.expectEqualStrings("value", (try get.expectValue()).str);
+    var getex = try zclient.getEx("zig-client:key", .{ .ex = 60 });
+    defer getex.deinit();
+    try std.testing.expectEqualStrings("value", (try getex.expectValue()).str);
+    var ttl = try zclient.ttl("zig-client:key");
+    defer ttl.deinit();
+    try std.testing.expect((try ttl.expectValue()).int > 0);
 }
 
 fn testZigTls(io: Io) !void {
@@ -191,6 +197,18 @@ fn testCPlain() !void {
     var length: usize = 0;
     try std.testing.expect(c.zcached_value_as_string(output, &bytes, &length));
     try std.testing.expectEqualStrings("hello", @as([*]const u8, @ptrCast(bytes.?))[0..length]);
+    var getex_output: ?*c.zcached_value = null;
+    try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_getex(cclient, "c-client:key", c.ZCACHED_GETEX_EX, 60, &getex_output));
+    defer c.zcached_value_free(getex_output);
+    try std.testing.expect(c.zcached_value_as_string(getex_output, &bytes, &length));
+    try std.testing.expectEqualStrings("hello", @as([*]const u8, @ptrCast(bytes.?))[0..length]);
+    var ttl_output: ?*c.zcached_value = null;
+    try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ttl(cclient, "c-client:key", &ttl_output));
+    defer c.zcached_value_free(ttl_output);
+    var ttl: i64 = 0;
+    try std.testing.expect(c.zcached_value_as_integer(ttl_output, &ttl));
+    try std.testing.expect(ttl > 0);
+    try expectCResult(c.ZCACHED_RESULT_INVALID_ARGUMENT, c.zcached_getex(cclient, "c-client:key", 99, 0, null));
 
     const pipeline = c.zcached_pipeline_create(cclient) orelse return error.CPipelineFailed;
     defer c.zcached_pipeline_free(pipeline);

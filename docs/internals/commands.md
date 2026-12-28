@@ -132,6 +132,26 @@ does not exist.
 GET <key>
 ```
 
+### GETEX
+
+**Time complexity**: O(M), where M is the copied string size
+
+```sh
+GETEX <key> [EX <seconds> | PX <milliseconds> | EXAT <unix-seconds> | PXAT <unix-milliseconds> | PERSIST]
+```
+
+Returns the stored string as a bulk string, or null for a missing or expired
+key. Integer values are returned as their decimal string; other types return
+`INVALID_TYPE`. Without an option the expiry is unchanged; `PERSIST` removes
+it. The remaining options set a positive relative lifetime or absolute Unix
+deadline. A past absolute deadline returns the value and deletes the key.
+Invalid expiry values return `INVALID_EXPIRY` for existing string keys.
+The read and expiry change are atomic. Both read and write ACL scopes are
+required, even without an expiry option.
+
+The response size limit is checked after command execution: a
+`RESPONSE_TOO_LARGE` reply can therefore follow a successful expiry change.
+
 ### SET
 
 **Available since**: 0.0.1\

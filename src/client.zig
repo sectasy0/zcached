@@ -57,6 +57,15 @@ pub const KeyValue = struct {
     value: Value,
 };
 
+pub const GetExExpiry = union(enum) {
+    none,
+    persist,
+    ex: i64,
+    px: i64,
+    exat: i64,
+    pxat: i64,
+};
+
 pub const Reply = union(enum) {
     value: Value,
     server_error: []const u8,
@@ -262,6 +271,23 @@ pub const Client = struct {
             .command = "GET",
             .arguments = &.{.{ .str = key }},
         });
+    }
+
+    pub fn getEx(self: *Client, key: []const u8, expiry: GetExExpiry) !Response {
+        return switch (expiry) {
+            .none => self.execute(.{ .command = "GETEX", .arguments = &.{.{ .str = key }} }),
+            .persist => self.execute(.{ .command = "GETEX", .arguments = &.{ .{ .str = key }, .{ .str = "PERSIST" } } }),
+            .ex, .px, .exat, .pxat => |value, tag| self.execute(.{
+                .command = "GETEX",
+                .arguments = &.{ .{ .str = key }, .{ .str = switch (tag) {
+                    .ex => "EX",
+                    .px => "PX",
+                    .exat => "EXAT",
+                    .pxat => "PXAT",
+                    else => unreachable,
+                } }, .{ .int = value } },
+            }),
+        };
     }
 
     pub fn set(self: *Client, key: []const u8, value: Value) !Response {

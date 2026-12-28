@@ -247,7 +247,7 @@ fn commandAllowed(permissions: Permissions, command: []const u8) bool {
 fn groupContains(group: CommandGroup, command: []const u8) bool {
     const names: []const []const u8 = switch (group) {
         .read_only => &.{ "PING", "GET", "MGET", "TTL", "SIZEOF", "DBSIZE" },
-        .basic => &.{ "PING", "GET", "SET", "GSET", "EXPIRE", "TTL", "PERSIST", "DELETE", "MGET", "MSET", "MSETNX", "INCR", "DECR", "APPEND", "SIZEOF", "RENAME", "ECHO", "COPY" },
+        .basic => &.{ "PING", "GET", "GETEX", "SET", "GSET", "EXPIRE", "TTL", "PERSIST", "DELETE", "MGET", "MSET", "MSETNX", "INCR", "DECR", "APPEND", "SIZEOF", "RENAME", "ECHO", "COPY" },
         .diagnostic => &.{ "PING", "INFO", "COMMAND", "CLIENT", "LASTSAVE", "DBSIZE" },
         .maintenance => &.{ "SAVE", "ASAVE", "FLUSH", "AUTH" },
         .all => &.{},
@@ -257,6 +257,9 @@ fn groupContains(group: CommandGroup, command: []const u8) bool {
 }
 
 fn scopesAllowed(permissions: Permissions, command: []const u8, args: []const ZType) bool {
+    if (std.ascii.eqlIgnoreCase(command, "GETEX"))
+        return keyAllowed(permissions.read, argumentKey(args, 1)) and
+            keyAllowed(permissions.write, argumentKey(args, 1));
     if (std.ascii.eqlIgnoreCase(command, "GET") or
         std.ascii.eqlIgnoreCase(command, "TTL") or
         std.ascii.eqlIgnoreCase(command, "SIZEOF"))

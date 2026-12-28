@@ -325,7 +325,8 @@ test "AUTH preflights every key in a multi-key command" {
         \\            .token_sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b",
         \\            .permissions = .{
         \\                .groups = .{ .basic },
-        \\                .write = .{ "app:" },
+        \\                .read = .{ "app:read", "app:both" },
+        \\                .write = .{ "app:write", "app:both" },
         \\            },
         \\        },
         \\    },
@@ -354,6 +355,18 @@ test "AUTH preflights every key in a multi-key command" {
     try std.testing.expectEqualStrings("-NO_PERMISSION\r\n\x03", connection.tx_accumulator.items);
     try std.testing.expectError(error.NotFound, fixture.memory.?.get("app:a"));
     try std.testing.expectError(error.NotFound, fixture.memory.?.get("other:b"));
+    connection.tx_accumulator.clearRetainingCapacity();
+
+    try fixture.memory.?.put("app:read", .{ .str = "value" });
+    try fixture.memory.?.put("app:write", .{ .str = "value" });
+    try fixture.memory.?.put("app:both", .{ .str = "value" });
+    processor.process(&connection, @constCast("*4\r\n$5\r\nGETEX\r\n$8\r\napp:read\r\n$2\r\nEX\r\n:60\r\n"));
+    processor.process(&connection, @constCast("*4\r\n$5\r\nGETEX\r\n$9\r\napp:write\r\n$2\r\nEX\r\n:60\r\n"));
+    processor.process(&connection, @constCast("*4\r\n$5\r\nGETEX\r\n$8\r\napp:both\r\n$2\r\nEX\r\n:60\r\n"));
+    try std.testing.expectEqualStrings("-NO_PERMISSION\r\n\x03-NO_PERMISSION\r\n\x03$5\r\nvalue\r\n\x03", connection.tx_accumulator.items);
+    try std.testing.expectEqual(@as(i64, -1), fixture.memory.?.ttl("app:read"));
+    try std.testing.expectEqual(@as(i64, -1), fixture.memory.?.ttl("app:write"));
+    try std.testing.expect(fixture.memory.?.ttl("app:both") > 0);
 }
 
 test "auth files reject duplicate identities and permissive empty prefixes" {

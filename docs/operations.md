@@ -173,7 +173,8 @@ Command groups are:
 `deny` takes precedence over `allow` and groups. `*` in an allow list grants
 every command. Prefix lists grant keys by exact byte prefix; `*` grants every
 key. Every key in `MGET`, `MSET`, and `MSETNX` is checked before execution.
-`COPY` checks source read and destination write; `RENAME` checks source read,
+`GETEX` requires both read and write access to its key, even without an expiry
+option. `COPY` checks source read and destination write; `RENAME` checks source read,
 source delete, and destination write. `KEYS` requires unrestricted read.
 `FLUSH` additionally requires `.admin = true`.
 

@@ -96,6 +96,7 @@ pub const zcached_command = enum(c_int) {
     info = 25,
     command = 26,
     client = 27,
+    getex = 28,
 };
 
 pub const zcached_tls_verify_mode = enum(c_int) {
@@ -269,6 +270,27 @@ pub export fn zcached_get(handle: ?*zcached_client, key: ?[*:0]const u8, output:
     const holder = cclient(handle) orelse return .invalid_argument;
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.get(key_slice), output);
+}
+
+pub export fn zcached_getex(
+    handle: ?*zcached_client,
+    key: ?[*:0]const u8,
+    mode: c_int,
+    expiry: i64,
+    output: ?*?*zcached_value,
+) zcached_result {
+    const holder = cclient(handle) orelse return .invalid_argument;
+    const key_slice = cstring(key) orelse return reportInvalid(holder);
+    const option: client.GetExExpiry = switch (mode) {
+        0 => .none,
+        1 => .persist,
+        2 => .{ .ex = expiry },
+        3 => .{ .px = expiry },
+        4 => .{ .exat = expiry },
+        5 => .{ .pxat = expiry },
+        else => return reportInvalid(holder),
+    };
+    return finishResponse(holder, holder.inner.getEx(key_slice, option), output);
 }
 
 pub export fn zcached_set(handle: ?*zcached_client, key: ?[*:0]const u8, value: ?*const zcached_value) zcached_result {
@@ -827,6 +849,7 @@ fn commandName(command_value: c_int) ?[]const u8 {
         @backingInt(zcached_command.ping) => "PING",
         @backingInt(zcached_command.auth) => "AUTH",
         @backingInt(zcached_command.get) => "GET",
+        @backingInt(zcached_command.getex) => "GETEX",
         @backingInt(zcached_command.set) => "SET",
         @backingInt(zcached_command.gset) => "GSET",
         @backingInt(zcached_command.expire) => "EXPIRE",

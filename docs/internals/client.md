@@ -65,12 +65,18 @@ defer response.deinit();
 
 The client exposes a convenience method for every public command: `ping`,
 `auth`/`authReload`, `info`, `commands`/`commandCount`,
-`clientList`/`clientId`, `get`, `set`/`setEx`/`setPx`, `gset`, `expire`,
+`clientList`/`clientId`, `get`/`getEx`, `set`/`setEx`/`setPx`, `gset`, `expire`,
 `ttl`, `persist`, `delete`, `flush`, `mget`, `mset`, `msetnx`, `incr`, `decr`,
 `append`, `dbsize`, `save`, `asave`, `keys`, `lastsave`, `sizeof`, `rename`,
 `echo`, and `copy`. `KeyValue` is used by `mset` and `msetnx`. `execute`
 remains available for forward-compatible requests not yet exposed by a named
 method.
+
+`getEx(key, expiry)` accepts `.none`, `.persist`, or `.ex`, `.px`, `.exat`,
+and `.pxat` with an `i64` value. The C equivalent is
+`zcached_getex(client, key, mode, expiry, output)`, with `ZCACHED_GETEX_*`
+mode constants; `expiry` is ignored for `NONE` and `PERSIST`. Returned values
+follow the same ownership rules as `zcached_get`.
 
 ## Failure semantics
 
