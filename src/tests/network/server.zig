@@ -323,30 +323,28 @@ test "Server applies the authentication deadline to clients that do not read rep
     defer client.close(io);
     try std.posix.setsockopt(client.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &size);
 
-    // Send the next batch only after the last one was read, so that no input piles up.
+    // Keep sending while the server reads, without ever reading the replies: each
+    // empty frame is one byte and its reply has 17. The server stops reading only
+    // when a write blocks, so a pause of either side cannot be mistaken for that.
+    // Waiting for the last burst keeps unread input below its limit.
     const metrics = &running.fixture.metrics;
-    const batch: [64][ping.len]u8 = @splat(ping.*);
+    const burst: [8 * 1024]u8 = @splat('\x03');
     var writer = client.writer(io, &.{});
     var sent: usize = 0;
-    var waited: usize = 0;
-    while (waited < 200) {
-        if (metrics.request_bytes_total.load(.monotonic) < sent) {
+    const stop = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (metrics.connections_closed.load(.monotonic) == 0 and std.Io.Clock.awake.now(io).toMilliseconds() < stop) {
+        if (metrics.request_bytes_total.load(.monotonic) < sent or metrics.connections_active.load(.monotonic) == 0) {
             try io.sleep(.fromMilliseconds(1), .awake);
-            waited += 1;
             continue;
         }
-        waited = 0;
-        try writer.interface.writeAll(@ptrCast(&batch));
-        sent += @sizeOf(@TypeOf(batch));
+        try writer.interface.writeAll(&burst);
+        sent += burst.len;
     }
-    try std.testing.expectEqual(@as(usize, 1), metrics.connections_active.load(.monotonic));
-    try std.testing.expectEqual(@as(usize, 0), metrics.write_errors_total.load(.monotonic));
-
-    const stop = std.Io.Clock.awake.now(io).toMilliseconds() + 6000;
-    while (metrics.connections_active.load(.monotonic) != 0 and std.Io.Clock.awake.now(io).toMilliseconds() < stop)
-        try io.sleep(.fromMilliseconds(10), .awake);
-    try std.testing.expectEqual(@as(usize, 0), metrics.connections_active.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), metrics.connections_closed.load(.monotonic));
+    // The deadline ended a write, not a read.
     try std.testing.expectEqual(@as(usize, 1), metrics.write_errors_total.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), metrics.auth_timeouts_total.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), metrics.read_timeouts_total.load(.monotonic));
 }
 
 test "Server accepts only small requests before authentication" {
