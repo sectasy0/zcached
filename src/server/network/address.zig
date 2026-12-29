@@ -50,10 +50,28 @@ pub const Address = struct {
         return a.ip.eql(&b.ip);
     }
 
-    /// Compares IP identity while deliberately ignoring both ports.
+    /// Converts an IPv4-mapped IPv6 address, as reported for IPv4 clients of an
+    /// IPv6 socket, to plain IPv4. Other addresses are returned unchanged.
+    pub fn unmapped(self: Address) Address {
+        const mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        switch (self.ip) {
+            .ip4 => return self,
+            .ip6 => |ip6| {
+                if (!std.mem.eql(u8, ip6.bytes[0..12], &mapped_prefix)) return self;
+                return initIp4(ip6.bytes[12..16].*, ip6.port);
+            },
+        }
+    }
+
+    /// Formats the address and port, for example `127.0.0.1:7556` or `[::1]:7556`.
+    pub fn format(self: Address, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        return self.ip.format(writer);
+    }
+
+    /// Compares IP identity while ignoring both ports and IPv4-mapped notation.
     pub fn eqlIp(a: Address, b: Address) bool {
-        var a_ip = a.ip;
-        var b_ip = b.ip;
+        var a_ip = a.unmapped().ip;
+        var b_ip = b.unmapped().ip;
         a_ip.setPort(0);
         b_ip.setPort(0);
         return a_ip.eql(&b_ip);

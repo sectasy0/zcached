@@ -1,12 +1,19 @@
 name: zcached build and tests
 
 on:
+  # The release workflow calls this one, so tags are not tested twice.
+  workflow_call:
   push:
+    branches:
+      - "**"
     paths-ignore:
       - "**/README.md"
       - ".gitignore"
       - "LICENSE"
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
@@ -21,9 +28,9 @@ jobs:
           - macos-15
           - windows-latest
         optimize:
-          - Debug
-          - ReleaseSafe
-          - ReleaseFast
+          - debug
+          - safe
+          - fast
         include:
           - runner: ubuntu-latest
             platform: linux-x86_64
@@ -36,7 +43,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Homebrew dependencies
         if: runner.os == 'macOS'
@@ -55,15 +62,10 @@ jobs:
         uses: ./.github/actions/lint
 
       - name: Build and run tests
-        if: matrix.optimize == 'Debug'
         run: zig build -Doptimize=${{ matrix.optimize }} install test
 
-      - name: Build
-        if: matrix.optimize != 'Debug'
-        run: zig build -Doptimize=${{ matrix.optimize }}
-
       - name: Run Windows evented I/O tests
-        if: runner.os == 'Windows' && matrix.optimize == 'Debug'
+        if: runner.os == 'Windows' && matrix.optimize == 'debug'
         run: zig build test-io
 
       - name: Build TLS
@@ -87,12 +89,12 @@ jobs:
     strategy:
       matrix:
         optimize:
-          - Debug
-          - ReleaseSafe
-          - ReleaseFast
+          - debug
+          - safe
+          - fast
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Zig
         uses: ./.github/actions/install
@@ -100,11 +102,31 @@ jobs:
       - name: Compile Windows ARM64
         run: zig build -Dtarget=aarch64-windows-gnu -Doptimize=${{ matrix.optimize }} test-windows
 
+  package:
+    name: Build from the package file list
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install zig
+        uses: ./.github/actions/install
+
+      - name: Build from a copy of the listed paths
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/package"
+          mkdir "$package"
+          sed -n '/\.paths = \.{/,/}/s/^ *"\(.*\)",$/\1/p' build.zig.zon |
+            while read -r entry; do cp -R "$entry" "$package/"; done
+          cd "$package"
+          zig build install test
+
   race-linux:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install zig
         uses: ./.github/actions/install

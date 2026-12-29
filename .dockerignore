@@ -1,11 +1,12 @@
-.gitignore
-*.md
-logs/
-LICENSE
-.github
+# Only what the image build needs. An allow list keeps local cache data, logs,
+# credentials, and build output out of the build context.
+*
+!build.zig
+!build.zig.zon
+!docker/zcached.conf.zon
+!examples/capi.c
+!include
+!src
+!tools
+!zcached.conf.zon
 src/tests
-docs/
-.zig-cache/
-zig-out/
-zcached.conf.example
-.git

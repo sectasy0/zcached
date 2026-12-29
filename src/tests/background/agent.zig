@@ -58,7 +58,7 @@ test "due recurring tasks take priority over queued immediate work" {
     };
     try queue.enqueue(allocator, Work.run, .{}, .{ .interval = 60 });
     try queue.enqueue(allocator, Work.run, .{}, .{});
-    queue.delayed.items[0].execute_at = runtime_io.timestamp() - 1;
+    queue.delayed.items[0].execute_at = runtime_io.awakeSeconds() - 1;
     var first = queue.dequeue();
     defer first.executeAndDestroy(allocator);
     try std.testing.expect(first.interval == 60);

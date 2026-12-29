@@ -10,6 +10,7 @@ const Posix = if (builtin.os.tag != .windows) @import("evented/posix.zig") else 
 const Windows = if (builtin.os.tag == .windows) @import("evented/windows.zig") else undefined;
 const Operation = @import("evented/operation.zig");
 const Scheduler = @import("evented/scheduler.zig");
+const Futex = @import("evented/futex.zig");
 const Io = std.Io;
 const posix = std.posix;
 const Evented = @This();
@@ -38,16 +39,10 @@ scheduler_stack: []align(16) u8,
 wake_pending: std.atomic.Value(bool) = .init(false),
 /// Completed fiber awaiting scheduler bookkeeping and possible reclamation.
 finished: ?*Fiber = null,
-/// Requests scheduler shutdown during backend deinitialization.
-stopping: bool = false,
-/// Link to the next registered backend for cross-thread futex wakeups.
-next_backend: ?*Evented = null,
 
-/// Fixed stack capacity for each scheduled fiber.
-/// Head of live backends that can receive futex wakeups.
-var backends: ?*Evented = null;
-/// Serializes modifications and scans of the backend registry.
-var backends_mutex: Io.Mutex = .init;
+const FutexTable = Futex.Table(Evented, Fiber);
+/// Fibers of all backends, and threads outside them, that wait on a futex word.
+var futexes: FutexTable = .{};
 
 /// Mutex whose blocking operations use this backend's synchronous I/O services.
 const Lock = struct {
@@ -92,8 +87,8 @@ const Wait = union(enum) {
     none,
     /// Fiber awaits a one-shot descriptor readiness notification.
     socket: Reactor.Key,
-    /// Fiber waits while an atomic word retains an expected value.
-    futex: struct { ptr: *const u32, expected: u32 },
+    /// Fiber is registered in the futex table.
+    futex,
     /// Fiber awaits completion of another future.
     future: *Fiber,
     /// Fiber awaits all members of a task group.
@@ -151,6 +146,7 @@ const Fiber = struct {
 
 /// Initializes native readiness, wakeup, guarded-stack, and scheduler state.
 /// This backend must be deinitialized on its owner thread after all fibers finish.
+/// It leaves the process's signal handlers alone; socket writes never raise SIGPIPE.
 pub fn init(self: *Evented, allocator: std.mem.Allocator) !void {
     if (!Io.fiber.supported) @compileError("evented I/O requires a supported fiber architecture");
     var reactor = try Reactor.init(allocator);
@@ -164,7 +160,7 @@ pub fn init(self: *Evented, allocator: std.mem.Allocator) !void {
     errdefer Scheduler.freeStack(stack);
     if (builtin.os.tag != .windows) try reactor.arm(.{ .fd = wake_pipe[0], .interest = .read });
     self.* = .{
-        .blocking = Io.Threaded.init(allocator, .{ .concurrent_limit = .nothing }),
+        .blocking = platformServices(allocator),
         .reactor = reactor,
         .allocator = allocator,
         .owner = std.Thread.getCurrentId(),
@@ -179,28 +175,28 @@ pub fn init(self: *Evented, allocator: std.mem.Allocator) !void {
     const closure: *Closure = @ptrCast(@alignCast(stack[stack.len - @sizeOf(Closure) ..].ptr));
     closure.* = .{ .backend = self, .fiber = null };
     self.scheduler_context = contextFor(closure);
-    backends_mutex.lockUncancelable(self.blocking.io());
-    defer backends_mutex.unlock(self.blocking.io());
-    self.next_backend = backends;
-    backends = self;
 }
 
-/// Stops scheduling, releases native resources, and invalidates this backend.
-/// The caller must ensure no asynchronous fibers remain.
+/// `Io.Threaded.init` replaces the process's SIGIO and SIGPIPE handlers, which a
+/// library must not do. They only serve its task scheduler, which stays unused.
+fn platformServices(allocator: std.mem.Allocator) Io.Threaded {
+    var services: Io.Threaded = .init_single_threaded;
+    services.allocator = allocator;
+    return services;
+}
+
+/// Makes the calling thread the owner of a backend that has no fibers. The caller
+/// must ensure that the previous owner no longer uses it.
+pub fn adopt(self: *Evented) void {
+    std.debug.assert(self.scheduler.fibers == null);
+    self.owner = std.Thread.getCurrentId();
+}
+
+/// Releases native resources and invalidates this backend.
+/// The caller must ensure no asynchronous fibers remain; the suspended scheduler
+/// then owns nothing besides its stack.
 pub fn deinit(self: *Evented) void {
     std.debug.assert(self.scheduler.fibers == null);
-    backends_mutex.lockUncancelable(self.blocking.io());
-    var link = &backends;
-    while (link.*) |backend| {
-        if (backend == self) {
-            link.* = self.next_backend;
-            break;
-        }
-        link = &backend.next_backend;
-    }
-    backends_mutex.unlock(self.blocking.io());
-    self.stopping = true;
-    self.switchToScheduler();
     self.reactor.deinit();
     self.scheduler.deinit(self.allocator);
     if (builtin.os.tag != .windows) {
@@ -486,7 +482,10 @@ fn yieldReady(self: *Evented) void {
 }
 
 /// Notifies a scheduler blocked in the reactor through the nonblocking wake pipe.
+/// On the owner thread the scheduler is not blocked: it checks the ready queue
+/// before it waits again.
 fn notify(self: *Evented) void {
+    if (std.Thread.getCurrentId() == self.owner) return;
     if (builtin.os.tag == .windows) {
         self.reactor.notify();
         return;
@@ -512,14 +511,6 @@ fn notify(self: *Evented) void {
 /// Appends a live fiber once to the ready queue and clears its parked state.
 pub fn enqueue(self: *Evented, fiber: *Fiber) void {
     Scheduler.enqueue(self, fiber);
-}
-
-/// Runs the owner-thread scheduler until shutdown, dispatching ready fibers and
-/// polling descriptor events or deadlines between runs.
-pub fn returnToMain(self: *Evented) noreturn {
-    const message: Io.fiber.Switch = .{ .old = &self.scheduler_context, .new = &self.main_fiber.context };
-    switchContext(&message);
-    unreachable;
 }
 
 pub fn switchToFiber(self: *Evented, fiber: *Fiber) void {
@@ -787,6 +778,10 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Tim
     }
     errdefer batch.cancel(self.io());
     const deadline = timeout.toDeadline(self.io());
+    if (soleSocketOperation(batch)) |operation| {
+        completeSubmission(batch, try self.operateSocket(operation, deadline));
+        return;
+    }
     const state: *BatchState = if (batch.userdata) |ptr| @ptrCast(@alignCast(ptr)) else blk: {
         const allocated = self.allocator.create(BatchState) catch return error.ConcurrencyUnavailable;
         allocated.* = .{};
@@ -820,19 +815,35 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io.Tim
     }
 }
 
+/// Returns the operation of a batch that consists of a single unstarted socket read
+/// or write. The calling fiber can run it itself, with the deadline as its park limit.
+fn soleSocketOperation(batch: *const Io.Batch) ?Io.Operation {
+    if (batch.userdata != null or batch.completed.head != .none or batch.pending.head != .none) return null;
+    if (batch.submitted.head == .none or batch.submitted.head != batch.submitted.tail) return null;
+    const operation = batch.storage[batch.submitted.head.toIndex()].submission.operation;
+    return switch (operation) {
+        .net_read, .net_write => operation,
+        else => null,
+    };
+}
+
+/// Moves the first submitted operation to the completed list.
+fn completeSubmission(batch: *Io.Batch, result: Io.Operation.Result) void {
+    const index = batch.submitted.head;
+    batch.submitted.head = batch.storage[index.toIndex()].submission.node.next;
+    if (batch.submitted.head == .none) batch.submitted.tail = .none;
+    batch.storage[index.toIndex()] = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+    if (batch.completed.tail == .none) batch.completed.head = index else batch.storage[batch.completed.tail.toIndex()].completion.node.next = index;
+    batch.completed.tail = index;
+}
+
 /// Completes one submitted operation inline or waits for concurrent work.
 fn batchAwaitAsync(userdata: ?*anyopaque, batch: *Io.Batch) Io.Cancelable!void {
     const self = from(userdata);
     errdefer batch.cancel(self.io());
     if (batch.submitted.head != .none) {
-        const index = batch.submitted.head;
-        const submission = batch.storage[index.toIndex()].submission;
-        const result = try self.io().operate(submission.operation);
-        batch.submitted.head = submission.node.next;
-        if (batch.submitted.head == .none) batch.submitted.tail = .none;
-        batch.storage[index.toIndex()] = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
-        if (batch.completed.tail == .none) batch.completed.head = index else batch.storage[batch.completed.tail.toIndex()].completion.node.next = index;
-        batch.completed.tail = index;
+        const submission = batch.storage[batch.submitted.head.toIndex()].submission;
+        completeSubmission(batch, try self.io().operate(submission.operation));
     } else if (batch.pending.head != .none) {
         batchAwaitConcurrent(userdata, batch, .none) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -898,42 +909,126 @@ fn park(self: *Evented, wait: Wait, timeout: Io.Timeout, cancelable: bool) Io.Ca
 /// Waits until a futex word changes, times out, or the fiber is canceled.
 fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: Io.Timeout) Io.Cancelable!void {
     const self = from(userdata);
-    if (self.active() == null) return self.blocking.io().vtable.futexWait(userdata, ptr, expected, timeout);
+    if (self.active() == null) return self.blockThread(ptr, expected, timeout, true);
     if (@atomicLoad(u32, ptr, .acquire) != expected) return;
-    try self.park(.{ .futex = .{ .ptr = ptr, .expected = expected } }, timeout, true);
+    try self.parkFutex(ptr, expected, timeout, true);
 }
 
 /// Waits on a futex without cancellation or a deadline.
 fn futexWaitUncancelable(userdata: ?*anyopaque, ptr: *const u32, expected: u32) void {
     const self = from(userdata);
-    if (self.active() == null) return self.blocking.io().vtable.futexWaitUncancelable(userdata, ptr, expected);
+    if (self.active() == null) return self.blockThread(ptr, expected, .none, false) catch unreachable;
     if (@atomicLoad(u32, ptr, .acquire) != expected) return;
-    self.park(.{ .futex = .{ .ptr = ptr, .expected = expected } }, .none, false) catch unreachable;
+    self.parkFutex(ptr, expected, .none, false) catch unreachable;
 }
 
-/// Wakes matching fibers across registered backends, delegating any remaining
-/// wake quota to the threaded implementation.
+/// Blocks a thread that runs no fiber until a wake on `ptr`, the timeout, or
+/// cancellation; may also return early. Threads queue together with fibers:
+/// a mutex wakes one waiter at a time, and fibers would otherwise starve them.
+fn blockThread(self: *Evented, ptr: *const u32, expected: u32, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {
+    const services = self.blocking.io();
+    const bucket = futexes.bucket(ptr);
+    var waiter: FutexTable.Waiter = .{ .sleeper = .{ .thread = 0 }, .address = ptr };
+
+    bucket.mutex.lockUncancelable(services);
+    if (@atomicLoad(u32, ptr, .acquire) != expected) return bucket.mutex.unlock(services);
+    bucket.append(&waiter);
+    bucket.mutex.unlock(services);
+
+    const word = &waiter.sleeper.thread;
+    const outcome = if (cancelable)
+        services.vtable.futexWait(services.userdata, word, 0, timeout)
+    else
+        services.vtable.futexWaitUncancelable(services.userdata, word, 0);
+
+    // Taking the mutex also waits for the waker to finish with `waiter`.
+    bucket.mutex.lockUncancelable(services);
+    const woken = !waiter.linked;
+    if (!woken) bucket.remove(&waiter);
+    bucket.mutex.unlock(services);
+    outcome catch |err| {
+        if (!woken) return err;
+        // Reporting cancellation here would lose a wake that no other waiter received.
+        services.recancel();
+    };
+}
+
+/// Parks the active fiber until a wake on `ptr`, the timeout, or cancellation.
+/// The value is checked under the bucket mutex, which a waker takes after changing
+/// it, so either the check sees the change or the waker sees the waiter.
+fn parkFutex(self: *Evented, ptr: *const u32, expected: u32, timeout: Io.Timeout, cancelable: bool) Io.Cancelable!void {
+    const fiber = self.active().?;
+    const services = self.blocking.io();
+    const bucket = futexes.bucket(ptr);
+    var waiter: FutexTable.Waiter = .{ .sleeper = .{ .fiber = .{ .backend = self, .fiber = fiber } }, .address = ptr };
+
+    if (cancelable) try checkCancel(&self.blocking);
+    bucket.mutex.lockUncancelable(services);
+    if (@atomicLoad(u32, ptr, .acquire) != expected) {
+        bucket.mutex.unlock(services);
+        return;
+    }
+    bucket.append(&waiter);
+    self.mutex.lock();
+    // A cancellation from another thread since the check above must not be slept through.
+    const canceled = cancelable and fiber.cancel_requested and fiber.protection == .unblocked;
+    if (!canceled) Scheduler.beginPark(self, fiber, .futex, timeout, cancelable);
+    self.mutex.unlock();
+    bucket.mutex.unlock(services);
+
+    if (!canceled) {
+        self.switchToScheduler();
+        self.mutex.lock();
+        Scheduler.endPark(self, fiber);
+        self.mutex.unlock();
+    }
+
+    // Taking the mutex also waits for the waker to finish with this backend.
+    bucket.mutex.lockUncancelable(services);
+    const woken = !waiter.linked;
+    if (!woken) bucket.remove(&waiter);
+    bucket.mutex.unlock(services);
+    // Reporting cancellation here would lose a wake that no other waiter received.
+    if (cancelable and !woken) try checkCancel(&self.blocking);
+}
+
+/// Wakes the longest waiting fibers and threads, then passes the remaining quota
+/// to the threaded implementation, for threads that wait without this runtime.
 fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
     const self = from(userdata);
+    const services = self.blocking.io();
+    const bucket = futexes.bucket(ptr);
     var remaining = max_waiters;
-    backends_mutex.lockUncancelable(self.blocking.io());
-    var backend = backends;
-    while (backend) |peer| : (backend = peer.next_backend) {
+    bucket.mutex.lockUncancelable(services);
+    var candidate = bucket.head;
+    while (candidate) |waiter| {
         if (remaining == 0) break;
-        const before = remaining;
-        peer.mutex.lock();
-        var candidate: ?*Fiber = &peer.main_fiber;
-        while (candidate) |fiber| : (candidate = if (fiber == &peer.main_fiber) peer.scheduler.fibers else fiber.next) {
-            if (remaining == 0) break;
-            if (fiber.parked and fiber.wait == .futex and fiber.wait.futex.ptr == ptr) {
-                peer.enqueue(fiber);
-                remaining -= 1;
-            }
+        candidate = waiter.next;
+        if (waiter.address != ptr) continue;
+
+        switch (waiter.sleeper) {
+            .thread => |*word| {
+                bucket.remove(waiter);
+                @atomicStore(u32, word, 1, .release);
+                services.vtable.futexWake(services.userdata, word, 1);
+            },
+            .fiber => |parked| {
+                const peer = parked.backend;
+                peer.mutex.lock();
+                // A fiber already resumed by its deadline or cancellation must not use up a wake.
+                const asleep = parked.fiber.parked;
+                if (asleep) {
+                    bucket.remove(waiter);
+                    peer.enqueue(parked.fiber);
+                }
+                peer.mutex.unlock();
+                if (!asleep) continue;
+                peer.notify();
+            },
         }
-        peer.mutex.unlock();
-        if (remaining != before) peer.notify();
+        remaining -= 1;
     }
-    backends_mutex.unlock(self.blocking.io());
+    bucket.mutex.unlock(services);
     if (remaining != 0) self.blocking.io().vtable.futexWake(userdata, ptr, remaining);
 }
 
@@ -1006,31 +1101,48 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
             else => return self.blocking.io().operate(operation),
         }
     }
-    if (operation == .net_read or operation == .net_write) self.yieldReady();
-    try checkCancel(userdata);
-    return switch (operation) {
-        .net_read => |read| .{ .net_read = readSocket(self, read) catch |err| switch (err) {
+    switch (operation) {
+        .net_read, .net_write => return self.operateSocket(operation, .none) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
+            error.Timeout => unreachable,
+        },
+        else => {
+            try checkCancel(userdata);
+            return self.blocking.io().operate(operation);
+        },
+    }
+}
+
+/// Runs a socket read or write in the active fiber until it transfers data, fails,
+/// or `deadline` passes. An operation that can complete at once ignores the deadline.
+fn operateSocket(self: *Evented, operation: Io.Operation, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error)!Io.Operation.Result {
+    self.yieldReady();
+    try checkCancel(&self.blocking);
+    return switch (operation) {
+        .net_read => |read| .{ .net_read = readSocket(self, read, deadline) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout => return error.Timeout,
             else => @as(Io.Operation.NetRead.Error, @errorCast(err)),
         } },
-        .net_write => |write| .{ .net_write = writeSocket(self, write) catch |err| switch (err) {
+        .net_write => |write| .{ .net_write = writeSocket(self, write, deadline) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
+            error.Timeout => return error.Timeout,
             else => @as(Io.Operation.NetWrite.Error, @errorCast(err)),
         } },
-        else => self.blocking.io().operate(operation),
+        else => unreachable,
     };
 }
 
 /// Receives stream data and ancillary control bytes, retrying after read readiness.
-fn readSocket(self: *Evented, operation: Io.Operation.NetRead) (Io.Cancelable || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
-    if (builtin.os.tag == .windows) return Windows.readSocket(self, operation);
-    return Posix.readSocket(self, operation);
+fn readSocket(self: *Evented, operation: Io.Operation.NetRead, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
+    if (builtin.os.tag == .windows) return Windows.readSocket(self, operation, deadline);
+    return Posix.readSocket(self, operation, deadline);
 }
 
 /// Sends stream headers, payload slices, and control data, parking on write readiness.
-fn writeSocket(self: *Evented, operation: Io.Operation.NetWrite) (Io.Cancelable || Io.Operation.NetWrite.Error)!usize {
-    if (builtin.os.tag == .windows) return Windows.writeSocket(self, operation);
-    return Posix.writeSocket(self, operation);
+fn writeSocket(self: *Evented, operation: Io.Operation.NetWrite, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetWrite.Error)!usize {
+    if (builtin.os.tag == .windows) return Windows.writeSocket(self, operation, deadline);
+    return Posix.writeSocket(self, operation, deadline);
 }
 
 fn netClose(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {

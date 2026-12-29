@@ -43,7 +43,7 @@ recovery results and must be verified by the operator.
   `MSETNX`, `INCR`, `DECR`, `APPEND`, and `SIZEOF` (zcached's string-size
   command).
 - ✅ Documented the scalar and compound values supported by the protocol and
-  storage, including the ETX restriction and lack of set-specific member commands.
+  storage, including the lack of set-specific member commands.
 - ✅ Established backward-compatibility rules for commands, response types,
   and configuration fields in the [compatibility policy](compatibility.md).
 
@@ -66,8 +66,8 @@ Acceptance criteria:
   a complete-state baseline on startup before accepting new requests.
 - ◐ Legacy non-baseline AOF plus snapshots retain the old overlay behavior
   with a startup warning; operators must verify potentially repeated mutations.
-- ◐ AOF rewrite syncs the replacement file but not its parent directory;
-  power-loss durability of the rename remains filesystem-dependent.
+- ✅ AOF rewrite and snapshots sync the replacement file and its parent
+  directory.
 - 🧪 Snapshot, replay, rewrite, expiry, and TTL unit/E2E coverage exists.
 - ✅ Documented the CRC-bearing `zcpf` snapshot format and the headerless AOF v1
   format, with 1.x compatibility and future format-change rules in the
@@ -278,7 +278,8 @@ Acceptance criteria:
   suites in CI, including plaintext/TLS client integration.
 - ✅ Added ThreadSanitizer stress coverage plus debug-allocator and clean-shutdown
   leak detection in Debug/ReleaseSafe server builds.
-- ✅ Add long-running soak tests and high-concurrency stress tests.
+- ✅ Add long-running soak tests and high-concurrency stress tests; a one-hour soak
+  runs weekly in CI.
 - ◐ CI runs native Linux x86_64/aarch64, macOS aarch64 and Windows x86_64
   tests; Windows ARM64 is cross-compiled. Native macOS x86_64 and Windows
   ARM64 test runs remain unverified.
@@ -308,7 +309,7 @@ Acceptance criteria:
 - ✅ Installation, command, type, network, and benchmark documentation exists.
 - ✅ Release workflows package Linux, macOS, and Windows archives and publish a combined
   SHA-256 manifest named `SHA256SUMS`.
-- ✅ Release workflows publish Linux/macOS and Windows x86_64/aarch64 archives plus a
+- ✅ Release workflows publish Linux and Windows x86_64/aarch64 and macOS aarch64 archives plus a
   multi-platform official Docker image.
 - ✅ Release archives contain the C header, versioned shared/static libraries,
   an example, and a downstream static-link smoke test.

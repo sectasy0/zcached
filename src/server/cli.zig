@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const fs = @import("fs");
+const version = @import("../version.zig").string;
 
 /// Command-line options accepted by the server executable.
 pub const Args = struct {
@@ -31,6 +32,9 @@ pub const Args = struct {
         .v = "version",
         .h = "help",
     };
+
+    /// Maps each alternative long name to its corresponding field name.
+    pub const aliases = .{ .config = "config-path" };
 };
 
 /// Holds both the parsed options and their parser's owned argument storage.
@@ -51,43 +55,42 @@ pub const Parser = struct {
     /// Parsed options associated with this parser.
     args: Args,
 
+    /// Exit status for a command line that cannot be used.
+    pub const usage_status: u8 = 2;
+
     /// Writes usage information to standard output.
     pub fn showHelp() !void {
-        const stdout = fs.File.stdout();
-        const help_text: []const u8 =
+        try fs.File.stdout().writeAll(
             \\Usage: zcached [OPTIONS]
             \\
             \\Description:
             \\  zcached is a lightweight, high-performance, in-memory key-value database.
             \\
             \\Options:
-            \\  -c, --config <str>      Path to the configuration file (default: ./zcached).
-            \\  -l, --log-path <str>    Path to the log file (default: ./logs/zcached.log).
-            \\  -d, --daemon            Run zcached as a background process.
-            \\  -pid                    Create pid file at specific location.
-            \\  -v, --version           Display zcached's version and exit.
-            \\  -h, --help              Display this help message and exit.
+            \\  -c, --config-path <path>  Configuration file; it must exist. --config is an alias.
+            \\                            Default: ./zcached.conf.zon, or built-in settings without it.
+            \\  -l, --log-path <path>     Log file (default: ./log/zcached.log).
+            \\  -s, --sout                Also write log records to standard error.
+            \\  -d, --daemon              Run in the background; not available on Windows.
+            \\  -pid, --pid <path>        PID file, required with --daemon unless configured.
+            \\  -v, --version             Print the version and exit.
+            \\  -h, --help                Print this help and exit.
             \\
             \\Examples:
-            \\  zcached --config-path /etc/zcached.conf
+            \\  zcached --config-path /etc/zcached/zcached.conf.zon
             \\
-        ;
-        try stdout.writeAll(help_text);
-        try stdout.writeAll("\n");
+            \\
+        );
     }
 
     /// Writes the executable version to standard output.
     pub fn showVersion() !void {
-        const stdout = fs.File.stdout();
-        const version_text: []const u8 =
-            \\zcached 1.0.0
-            \\
-        ;
-        try stdout.writeAll(version_text);
+        try fs.File.stdout().writeAll("zcached " ++ version ++ "\n");
     }
 
     /// Copies process arguments into allocator-owned storage and parses them.
-    /// The returned parser must be deinitialized; allocation and parse errors propagate.
+    /// An unusable command line is explained on standard error before its error is returned.
+    /// The returned parser must be deinitialized.
     pub fn parse(allocator: std.mem.Allocator, process_args: std.process.Args) !ParserResult {
         var parser = Parser{ ._allocator = allocator, .args = .{} };
 
@@ -109,40 +112,48 @@ pub const Parser = struct {
         parser._process_args = try copied_args.toOwnedSlice();
         errdefer parser.deinit();
 
-        parser.args = try parseArgs(parser._process_args);
+        var rejected: []const u8 = "";
+        parser.args = parseArgs(parser._process_args, &rejected) catch |err| {
+            std.debug.print("zcached: {s}: {s}\nTry 'zcached --help'.\n", .{
+                switch (err) {
+                    error.UnknownOption => "unknown option",
+                    error.MissingValue => "option requires a value",
+                },
+                rejected,
+            });
+            return err;
+        };
 
         return .{ .parser = parser, .args = parser.args };
     }
 
     /// Converts an argument vector into options; argument zero is treated as the executable.
-    pub fn parseArgs(process_args: []const [:0]const u8) !Args {
+    /// On failure `rejected` names the argument that cannot be used.
+    pub fn parseArgs(
+        process_args: []const [:0]const u8,
+        rejected: *[]const u8,
+    ) error{ UnknownOption, MissingValue }!Args {
         var args = Args{};
-        if (process_args.len == 1) return args;
-
-        const fields = @typeInfo(Args).@"struct";
-        inline for (fields.field_names, fields.field_types) |name, Field| {
-            const short = try fieldShorthand(name);
-
-            const field_args = try argsForField(
-                name,
-                Field,
-                short,
-                process_args,
-            );
-            if (field_args != null) {
-                switch (Field) {
-                    bool => @field(args, name) = true,
-                    ?[]const u8 => {
-                        if (std.mem.eql(u8, field_args.?[1], "")) {
-                            try showHelp();
+        var index: usize = 1;
+        next: while (index < process_args.len) : (index += 1) {
+            const arg = process_args[index];
+            rejected.* = arg;
+            const fields = @typeInfo(Args).@"struct";
+            inline for (fields.field_names, fields.field_types) |name, Field| {
+                if (matches(arg, name)) {
+                    if (Field == bool) {
+                        @field(args, name) = true;
+                    } else {
+                        index += 1;
+                        // An option in place of the value means that the value was forgotten.
+                        if (index >= process_args.len or process_args[index].len == 0 or process_args[index][0] == '-')
                             return error.MissingValue;
-                        }
-
-                        @field(args, name) = field_args.?[1];
-                    },
-                    else => return error.InvalidType,
+                        @field(args, name) = process_args[index];
+                    }
+                    continue :next;
                 }
             }
+            return error.UnknownOption;
         }
         return args;
     }
@@ -155,32 +166,15 @@ pub const Parser = struct {
         self._allocator.free(self._process_args);
     }
 
-    /// Finds the shorthand associated with a field, or returns `error.InvalidShorthand`.
-    fn fieldShorthand(field_name: []const u8) ![]const u8 {
-        inline for (@typeInfo(@TypeOf(Args.shorthands)).@"struct".field_names) |name| {
-            const value = @field(Args.shorthands, name);
-            if (std.mem.eql(u8, value, field_name)) return name;
+    /// Whether `arg` is the long name, the alias, or the shorthand of an option.
+    fn matches(arg: []const u8, comptime name: []const u8) bool {
+        if (std.mem.eql(u8, arg, "--" ++ name)) return true;
+        inline for (.{ .{ Args.shorthands, "-" }, .{ Args.aliases, "--" } }) |spellings| {
+            inline for (@typeInfo(@TypeOf(spellings[0])).@"struct".field_names) |spelling| {
+                if (comptime !std.mem.eql(u8, @field(spellings[0], spelling), name)) continue;
+                if (std.mem.eql(u8, arg, spellings[1] ++ spelling)) return true;
+            }
         }
-
-        return error.InvalidShorthand;
-    }
-
-    /// Finds a matching long or short option and returns its name and following value.
-    /// Boolean options have an empty value; missing non-boolean values are also empty.
-    fn argsForField(comptime name: []const u8, comptime Field: type, short: []const u8, args: []const [:0]const u8) !?[2][]const u8 {
-        for (args, 0..) |arg, index| {
-            if (index == 0 or arg.len < 2 or arg[0] != '-') continue;
-
-            const is_long = std.mem.startsWith(u8, arg, "--") and
-                std.mem.eql(u8, arg[2..], name);
-            const is_short = !std.mem.startsWith(u8, arg, "--") and
-                std.mem.eql(u8, arg[1..], short);
-            if (!is_long and !is_short) continue;
-
-            if (Field == bool) return .{ name, "" };
-            if (args.len > index + 1) return .{ name, args[index + 1] };
-            return .{ name, "" };
-        }
-        return null;
+        return false;
     }
 };

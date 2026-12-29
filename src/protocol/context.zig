@@ -25,13 +25,12 @@ pub fn ZTypeContext(comptime ctype: anytype) type {
 /// Uses recursive content hashing for unordered protocol-value collections.
 const Context = struct {
     /// Hashes a protocol value for use as a hash-map key.
-    pub fn hash(ctx: Context, key: ZType) u64 {
-        return ztypeHash(ctx, key);
+    pub fn hash(_: Context, key: ZType) u64 {
+        return ztypeHash(key);
     }
 
     /// Compares protocol values by their contents rather than their storage identity.
-    pub fn eql(ctx: Context, a: ZType, b: ZType) bool {
-        _ = ctx;
+    pub fn eql(_: Context, a: ZType, b: ZType) bool {
         return ztypeEql(a, b);
     }
 };
@@ -39,149 +38,107 @@ const Context = struct {
 /// Adapts the recursive content policy to the ordered map's hash interface.
 const ArrayContext = struct {
     /// Produces the truncated hash required by the ordered map implementation.
-    pub fn hash(ctx: ArrayContext, key: ZType) u32 {
-        return @truncate(ztypeHash(ctx, key));
+    pub fn hash(_: ArrayContext, key: ZType) u32 {
+        return @truncate(ztypeHash(key));
     }
 
-    /// Compares values by content; the map's requested key length is unused.
-    pub fn eql(ctx: ArrayContext, a: ZType, b: ZType, _: usize) bool {
-        _ = ctx;
+    /// Compares values by content; the map's index of the stored key is unused.
+    pub fn eql(_: ArrayContext, a: ZType, b: ZType, _: usize) bool {
         return ztypeEql(a, b);
     }
 };
 
-/// Computes a recursive hash while using the selected context for nested values.
-fn ztypeHash(ctx: anytype, key: ZType) u64 {
-    var hasher: std.hash.Wyhash = .init(0);
+/// Keyed, so that a client cannot choose set elements that all collide.
+const Hasher = std.crypto.auth.siphash.SipHash64(1, 3);
 
-    switch (key) {
-        .str, .sstr => |v| hasher.update(v),
-        inline .int, .float, .bool, .null => |v| {
-            hasher.update(std.mem.asBytes(&v));
-        },
-        .array => |v| {
-            for (v.items) |item| {
-                const hashed = ctx.hash(item);
-                hasher.update(std.mem.asBytes(&hashed));
-            }
-        },
-        .map => |v| {
-            var iter = v.iterator();
-            while (iter.next()) |item| {
-                var hashed_key: u64 = ctx.hash(.{ .str = item.key_ptr.* });
-                var hashed_value: u64 = ctx.hash(item.value_ptr.*);
+var hash_key: [Hasher.key_length]u8 = @splat(0);
 
-                hasher.update(std.mem.asBytes(&hashed_key));
-                hasher.update(std.mem.asBytes(&hashed_value));
-            }
-        },
-        inline .uset, .set => |v, tag| {
-            var iter = v.iterator();
-            while (iter.next()) |item| {
-                const hashed = switch (tag) {
-                    .set => ctx.hash(item.key_ptr.*),
-                    .uset => ctx.hash(item.*),
-                    else => @compileError("unsupported type"),
-                };
-                hasher.update(std.mem.asBytes(&hashed));
-            }
-        },
-        else => unreachable,
-    }
-    return hasher.final();
+/// Replaces the process-wide hash key with random bytes.
+/// Existing sets become unusable, so call it before creating any.
+pub fn randomizeHashKey(io: std.Io) void {
+    io.random(&hash_key);
 }
 
-/// Tests whether two tagged values have equal contents.
+/// Computes a recursive content hash. Maps and sets hash alike in any iteration order.
+pub fn ztypeHash(value: ZType) u64 {
+    var hasher: Hasher = .init(&hash_key);
+    hasher.update(&.{@backingInt(activeTag(value))});
+
+    switch (value) {
+        .str, .sstr => |text| hasher.update(text),
+        .err => |client_error| hasher.update(client_error.message),
+        .int => |number| hasher.update(std.mem.asBytes(&number)),
+        .float => |number| hasher.update(std.mem.asBytes(&canonicalFloat(number))),
+        .bool => |state| hasher.update(&.{@intFromBool(state)}),
+        .null => {},
+        .array => |array| for (array.items) |item| {
+            hasher.update(std.mem.asBytes(&ztypeHash(item)));
+        },
+        .map => |map| {
+            var sum: u64 = 0;
+            var entries = map.iterator();
+            while (entries.next()) |entry| {
+                var pair: Hasher = .init(&hash_key);
+                pair.update(std.mem.asBytes(&ztypeHash(.{ .str = entry.key_ptr.* })));
+                pair.update(std.mem.asBytes(&ztypeHash(entry.value_ptr.*)));
+                sum +%= pair.finalInt();
+            }
+            hasher.update(std.mem.asBytes(&sum));
+        },
+        inline .set, .uset => |set| hasher.update(std.mem.asBytes(&set.content_hash)),
+    }
+    return hasher.finalInt();
+}
+
+/// Maps both zeros to one value and every NaN to another, matching `ztypeEql`.
+fn canonicalFloat(value: f64) f64 {
+    if (std.math.isNan(value)) return std.math.nan(f64);
+    return if (value == 0) 0 else value;
+}
+
+/// Tests whether two tagged values have equal contents. Arrays compare in order;
+/// maps and sets compare by lookup. NaN equals itself, so a set holds it once.
 fn ztypeEql(a: ZType, b: ZType) bool {
     if (activeTag(a) != activeTag(b)) return false;
 
     switch (a) {
-        inline .str, .sstr => |v, tag| return std.mem.eql(
-            u8,
-            v,
-            @field(b, @tagName(tag)),
-        ),
-        inline .int, .float, .bool => |v, tag| return v == @field(
-            b,
-            @tagName(tag),
-        ),
+        inline .str, .sstr => |text, tag| return std.mem.eql(u8, text, @field(b, @tagName(tag))),
+        .err => |client_error| return std.mem.eql(u8, client_error.message, b.err.message),
+        .int => |number| return number == b.int,
+        .float => |number| return number == b.float or
+            (std.math.isNan(number) and std.math.isNan(b.float)),
+        .bool => |state| return state == b.bool,
         .null => return true,
-        .array => |v| {
-            if (v.items.len != b.array.items.len) return false;
-
-            var equal_items: usize = 0;
-
-            for (v.items) |item| {
-                for (b.array.items) |b_item| {
-                    if (activeTag(item) == activeTag(b_item)) {
-                        if (!ztypeEql(item, b_item)) continue;
-                        equal_items += 1;
-                    }
-                }
+        .array => |array| {
+            if (array.items.len != b.array.items.len) return false;
+            for (array.items, b.array.items) |item, other| {
+                if (!ztypeEql(item, other)) return false;
             }
-
-            if (equal_items != v.items.len) return false;
-
             return true;
         },
-        .map => |v| {
-            var both_equals = false;
-
-            var iter = v.iterator();
-            while (iter.next()) |v_entry| {
-                var b_iter = b.map.iterator();
-
-                while (b_iter.next()) |b_entry| {
-                    const v_tag = activeTag(v_entry.value_ptr.*);
-                    const b_tag = activeTag(b_entry.value_ptr.*);
-
-                    if (v_tag != b_tag) continue; // order could be incorrect.
-
-                    // map keys are always strings.
-                    const keys_equals = ztypeEql(
-                        ZType{ .str = v_entry.key_ptr.* },
-                        ZType{ .str = b_entry.key_ptr.* },
-                    );
-                    const values_equals = ztypeEql(
-                        v_entry.value_ptr.*,
-                        b_entry.value_ptr.*,
-                    );
-
-                    if (keys_equals and values_equals) {
-                        both_equals = true;
-                        break;
-                    }
-                }
-                if (both_equals) break;
+        .map => |map| {
+            if (map.count() != b.map.count()) return false;
+            var entries = map.iterator();
+            while (entries.next()) |entry| {
+                const other = b.map.get(entry.key_ptr.*) orelse return false;
+                if (!ztypeEql(entry.value_ptr.*, other)) return false;
             }
-            return both_equals;
-        },
-        inline .uset, .set => |v, tag| {
-            var equal_items: usize = 0;
-
-            var iter = v.iterator();
-            while (iter.next()) |item| {
-                var b_iter = @field(b, @tagName(tag)).iterator();
-                while (b_iter.next()) |b_item| {
-                    const deref_items: [2]ZType = switch (tag) {
-                        .set => .{ item.key_ptr.*, b_item.key_ptr.* },
-                        .uset => .{ item.*, b_item.* },
-                        else => @compileError("unsupported type"),
-                    };
-
-                    if (activeTag(deref_items[0]) == activeTag(deref_items[1])) {
-                        if (!ztypeEql(deref_items[0], deref_items[1])) continue;
-                        equal_items += 1;
-                    }
-                }
-            }
-
-            if (equal_items != v.count()) return false;
-
             return true;
         },
-        else => unreachable,
+        .set => |set| {
+            if (set.count() != b.set.count() or set.content_hash != b.set.content_hash) return false;
+            for (set.hash_map.keys()) |item| {
+                if (!b.set.hash_map.contains(item)) return false;
+            }
+            return true;
+        },
+        .uset => |set| {
+            if (set.count() != b.uset.count() or set.content_hash != b.uset.content_hash) return false;
+            var items = set.iterator();
+            while (items.next()) |item| {
+                if (!b.uset.hash_map.contains(item.*)) return false;
+            }
+            return true;
+        },
     }
-
-    return false;
 }

@@ -30,6 +30,7 @@ pub const Context = struct {
             .client_once => openssl.SSL_VERIFY_PEER | openssl.SSL_VERIFY_CLIENT_ONCE,
         };
         openssl.ctxSetVerify(ctx, mode);
+        if (openssl.ctxSetSessionIdContext(ctx, "zcached") != 1) return error.SSLContextFailure;
         if (ca) |path| {
             var ca_buffer: [std.posix.PATH_MAX]u8 = undefined;
             const caz = try std.mem.printSentinel(&ca_buffer, "{s}", .{path}, 0);

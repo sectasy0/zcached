@@ -3,7 +3,9 @@ const fs = @import("fs");
 const runtime_io = @import("runtime_io");
 const AOF = @import("../../server/storage/aof.zig");
 const Context = @import("../../server/context.zig");
+const replay = @import("../../server/processing/replay.zig").replay;
 const Commands = @import("../../server/processing/commands.zig");
+const Memory = @import("../../server/storage/memory.zig");
 const ContextFixture = @import("../fixtures.zig").ContextFixture;
 const ZType = @import("../../protocol/types.zig").ZType;
 fn appendAOFBytes(ptr: *anyopaque, bytes: []const u8) anyerror!void {
@@ -41,10 +43,8 @@ fn fileSize(path: []const u8) !u64 {
     return (try file.stat()).size;
 }
 
-fn bufferedBytes(aof: *AOF) usize {
-    aof.mutex.lock();
-    defer aof.mutex.unlock();
-    return aof.buffer.items.len;
+fn bufferedBytes(aof: *AOF) u64 {
+    return aof.pendingBytes();
 }
 
 fn processCommand(
@@ -149,7 +149,7 @@ test "concurrent mutations replay in the same order as memory" {
     if (second.failure) |err| return err;
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
     fixture.memory.?.flush();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
 }
 
@@ -178,7 +178,7 @@ test "automatic AOF rewrite does not replay buffered mutations twice" {
     try std.testing.expect(!aof.rewrite_in_progress.load(.seq_cst));
     try std.testing.expect(aof.last_rewrite_size.load(.seq_cst) > 0);
     fixture.memory.?.flush();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
 }
 
@@ -206,7 +206,7 @@ test "AOF baseline makes replay independent of a newer snapshot" {
     try std.testing.expectEqual(@as(u8, 3), terminator[0]);
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
     try fixture.memory.?.put("count", .{ .int = 9 });
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
 }
 
@@ -225,7 +225,7 @@ test "failed AOF baseline creation leaves the original journal intact" {
     defer aof.deinit();
     const original = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:1\r\n\x03";
     try aof.append(original);
-    try aof.replay();
+    try replay(&aof);
     const Fault = enum { write, sync, rename };
     for ([_]Fault{ .write, .sync, .rename }) |fault| {
         var disk: @import("../fixtures.zig").DiskFull = .{
@@ -276,7 +276,7 @@ test "AOF records GSET only when it replaces a missing or expired key" {
     try std.testing.expectEqual(inserted_size, try fileSize(path));
 
     memory.flush();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 2), (try memory.get(key.str)).int);
     try std.testing.expectEqual(@as(i64, -1), memory.ttl(key.str));
 }
@@ -326,7 +326,7 @@ test "AOF preserves absolute TTLs through replay and compaction" {
             // Simulate an older snapshot overlaid by the compacted AOF.
             try memory.put("destination", .{ .int = 2 });
         }
-        try aof.replay();
+        try replay(&aof);
         try std.testing.expectError(error.NotFound, memory.get("destination"));
         try std.testing.expectError(error.NotFound, memory.get("old"));
         try std.testing.expectEqual(@as(i64, -1), memory.ttl("persisted"));
@@ -365,7 +365,7 @@ test "AOF replays GETEX expiry, persistence and immediate deletion" {
     try std.testing.expectEqual(size, try fileSize(path));
 
     memory.flush();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqualStrings("value", (try memory.get("live")).str);
     try std.testing.expectEqual(deadline, try keyDeadline(&fixture, "live"));
     try std.testing.expectEqual(@as(i64, -1), memory.ttl("kept"));
@@ -397,13 +397,13 @@ test "AOF replays historical snapshot keys and does not drop writes at the memor
 
     const memory = &fixture.memory.?;
     fixture.snapshot.?.path = snapshot_path;
-    try fixture.snapshot.?.loadForReplay(memory);
+    try fixture.snapshot.?.loadForReplay(&memory.fabric);
     memory.fabric.limit = memory.fabric.memoryUsed();
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
     try aof.appendCommand(&.{ .{ .str = "RENAME" }, .{ .str = "old" }, .{ .str = "dest" } });
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "survivor" }, .{ .int = 3 } });
-    try aof.replay();
+    try replay(&aof);
 
     try std.testing.expectError(error.NotFound, memory.get("dest"));
     try std.testing.expectEqual(@as(i64, 3), (try memory.get("survivor")).int);
@@ -436,7 +436,7 @@ test "AOF rewrite snapshots every shard and replays into a different shard count
     try std.testing.expectEqual(aof.last_rewrite_size.load(.seq_cst), try fileSize(path));
     fixture.config.memory.shard_count = 5;
     try fixture.create_memory();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 128), fixture.memory.?.size());
     for (0..128) |index| {
         var buffer: [32]u8 = undefined;
@@ -512,7 +512,7 @@ test "AOF stores successful mutations and replays them from configured path" {
 
     fixture.memory.?.flush();
     try aof.flush();
-    try aof.replay();
+    try replay(&aof);
 
     try std.testing.expectEqualStrings("original-value", (try fixture.memory.?.get("renamed")).str);
     try std.testing.expectEqualStrings("first", (try fixture.memory.?.get("alpha")).str);
@@ -525,7 +525,7 @@ test "AOF stores successful mutations and replays them from configured path" {
     try processCommand(&handler, fixture.allocator, &.{.{ .str = "FLUSH" }});
     fixture.memory.?.flush();
     try aof.flush();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 0), fixture.memory.?.size());
 }
 
@@ -686,10 +686,10 @@ test "everysec flush waits for the database queue instead of a dedicated thread"
     }
 
     try std.testing.expectEqual(@as(u64, 2), try fileSize(path));
-    try std.testing.expectEqual(@as(usize, 0), bufferedBytes(&aof));
+    try std.testing.expectEqual(@as(u64, 0), bufferedBytes(&aof));
 }
 
-test "AOF replay truncates torn tail but rejects malformed complete records" {
+test "AOF replay rejects malformed complete records without touching the journal" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
     try fixture.create_memory();
@@ -700,20 +700,21 @@ test "AOF replay truncates torn tail but rejects malformed complete records" {
     const file = try fs.cwd().createFile(path, .{});
     const complete_records = "*3\r\n$3\r\nSET\r\n$4\r\ngood\r\n:1\r\n\x03" ++
         "*1\r\n$3\r\nNOPE\x03";
-    try file.writeAll(complete_records);
-    try file.writeAll("*3\r\n$3\r\nSET\r\n$3\r\nbad");
+    const torn = "*3\r\n$3\r\nSET\r\n$3\r\nbad";
+    try file.writeAll(complete_records ++ torn);
     file.close();
 
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
     try fixture.memory.?.put("baseline", .{ .int = 9 });
-    try std.testing.expectError(error.InvalidFile, aof.replay());
-    try std.testing.expectEqual(@as(u64, complete_records.len), try fileSize(path));
+    try std.testing.expectError(error.InvalidFile, replay(&aof));
+    // A damaged journal is evidence for recovery; replay must not modify it.
+    try std.testing.expectEqual(@as(u64, complete_records.len + torn.len), try fileSize(path));
     try std.testing.expectError(error.NotFound, fixture.memory.?.get("good"));
     try std.testing.expectEqual(@as(i64, 9), (try fixture.memory.?.get("baseline")).int);
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "after" }, .{ .int = 2 } });
     fixture.memory.?.flush();
-    try std.testing.expectError(error.InvalidFile, aof.replay());
+    try std.testing.expectError(error.InvalidFile, replay(&aof));
 }
 
 test "AOF recovery removes a wholly incomplete journal" {
@@ -730,10 +731,10 @@ test "AOF recovery removes a wholly incomplete journal" {
 
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "after" }, .{ .int = 3 } });
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 3), (try fixture.memory.?.get("after")).int);
 }
 
@@ -767,8 +768,8 @@ test "AOF retries a partially written batch after disk space is exhausted" {
     }
     try std.testing.expectEqual(original_size + 3, try fileSize(path));
     try aof.flush();
-    try std.testing.expectEqual(@as(usize, 0), bufferedBytes(&aof));
-    try aof.replay();
+    try std.testing.expectEqual(@as(u64, 0), bufferedBytes(&aof));
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
 }
 
@@ -792,7 +793,7 @@ test "AOF retries without duplicating a batch when syncing reports disk full" {
     }
     try std.testing.expect((try fileSize(path)) > original_size);
     try aof.flush();
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
 }
 
@@ -860,8 +861,321 @@ test "no strategy neither appends nor replays commands" {
     defer aof.deinit();
 
     try aof.append("ignored");
-    try aof.replay();
+    try replay(&aof);
     try std.testing.expectEqual(@as(u64, existing_command.len), try fileSize(path));
     try std.testing.expectEqual(@as(usize, 0), aof.buffer.items.len);
     try std.testing.expectEqual(@as(i64, 0), fixture.memory.?.size());
+}
+
+/// Verifies that both memories hold the same keys, values, and deadlines.
+fn expectSameState(expected: *Memory, actual: *Memory) !void {
+    try std.testing.expectEqual(expected.size(), actual.size());
+    var iterator = expected.iterator();
+    defer iterator.deinit();
+    while (iterator.next()) |entry| {
+        const value = actual.get(entry.key_ptr.*) catch |err| {
+            std.debug.print("missing key {s}\n", .{entry.key_ptr.*});
+            return err;
+        };
+        switch (entry.value_ptr.*) {
+            .int => |number| try std.testing.expectEqual(number, value.int),
+            .str => |text| try std.testing.expectEqualStrings(text, value.str),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(entry.expired_at == 0, actual.ttl(entry.key_ptr.*) == -1);
+    }
+}
+
+const RandomWriter = struct {
+    context: Context,
+    seed: u64,
+    operations: usize,
+    failure: ?anyerror = null,
+
+    fn run(self: *RandomWriter) void {
+        self.write() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn write(self: *RandomWriter) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        var handler = Commands.Handler.init(arena.allocator(), self.context);
+        var prng = std.Random.DefaultPrng.init(self.seed);
+        const random = prng.random();
+        for (0..self.operations) |_| {
+            defer _ = arena.reset(.retain_capacity);
+            var names: [3][16]u8 = undefined;
+            var keys: [3]ZType = undefined;
+            for (&names, &keys) |*name, *key|
+                key.* = .{ .str = try std.fmt.bufPrint(name, "n{d}", .{random.uintLessThan(u32, 200)}) };
+            const items: []const ZType = switch (random.uintLessThan(u32, 100)) {
+                0...39 => &.{ .{ .str = "INCR" }, keys[0] },
+                40...59 => &.{ .{ .str = "APPEND" }, keys[0], .{ .str = "7" } },
+                60...69 => &.{ .{ .str = "RENAME" }, keys[0], keys[1] },
+                70...79 => &.{ .{ .str = "COPY" }, keys[0], keys[1], .{ .str = "REPLACE" } },
+                80...86 => &.{ .{ .str = "DELETE" }, keys[0] },
+                87...91 => &.{ .{ .str = "EXPIRE" }, keys[0], .{ .int = 1000 } },
+                92...98 => &.{ .{ .str = "MSET" }, keys[0], .{ .int = 1 }, keys[1], .{ .int = 2 }, keys[2], .{ .int = 3 } },
+                else => if (random.uintLessThan(u32, 10) == 0) &.{.{ .str = "FLUSH" }} else &.{ .{ .str = "SET" }, keys[0], .{ .int = 5 } },
+            };
+            processCommand(&handler, arena.allocator(), items) catch |err| switch (err) {
+                // Expected for missing keys and for appends that overflow an integer.
+                error.NotFound, error.InvalidType => {},
+                else => return err,
+            };
+        }
+    }
+};
+
+fn commitAOF(ptr: *anyopaque) anyerror!void {
+    const aof: *AOF = @ptrCast(@alignCast(ptr));
+    try aof.commit();
+}
+
+fn appendBufferedAOF(ptr: *anyopaque, bytes: []const u8) anyerror!void {
+    const aof: *AOF = @ptrCast(@alignCast(ptr));
+    try aof.appendBuffered(bytes);
+}
+
+test "rewrites during non-idempotent mutations preserve the exact state" {
+    for ([_]AOF.Strategy{ .always, .everysec }) |strategy| {
+        var fixture = try ContextFixture.init();
+        defer fixture.deinit();
+        try fixture.create_memory();
+        const path = try uniquePath(fixture.allocator);
+        defer fixture.allocator.free(path);
+        defer fs.cwd().deleteFile(path) catch {};
+        try configureAOF(&fixture, path, strategy);
+        fixture.config.aof.rewrite_min_size = std.math.maxInt(usize);
+        var context = fixture.context();
+        var aof = try AOF.init(fixture.allocator, context);
+        defer aof.deinit();
+        if (strategy == .always) try aof.start();
+        context.resources.aof = .{ .ptr = &aof, .append_bytes = appendBufferedAOF, .commit = commitAOF };
+
+        var writers: [4]RandomWriter = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (&writers, 0..) |*writer, index| writer.* = .{
+            .context = context,
+            .seed = index + 1,
+            .operations = if (strategy == .always) 1500 else 6000,
+        };
+        for (&threads, &writers) |*thread, *writer| thread.* = try std.Thread.spawn(.{}, RandomWriter.run, .{writer});
+        for (0..15) |_| aof.rewrite();
+        for (threads) |thread| thread.join();
+        for (writers) |writer| if (writer.failure) |err| return err;
+        aof.rewrite();
+        try std.testing.expect(try aof.hasBaseline());
+        try std.testing.expectEqual(@as(i64, 0), aof.rewrite_not_before.load(.seq_cst));
+        // Leave records after the baseline as well.
+        var tail: RandomWriter = .{ .context = context, .seed = 99, .operations = 200 };
+        try tail.write();
+        try aof.flush();
+        try std.testing.expectEqual(@as(u64, aof.size.load(.seq_cst)), try fileSize(path));
+
+        var restored = try Memory.init(fixture.allocator, fixture.config, &fixture.snapshot.?);
+        defer restored.deinit();
+        const live = aof.context.resources.memory;
+        aof.context.resources.memory = &restored;
+        defer aof.context.resources.memory = live;
+        try replay(&aof);
+        try expectSameState(live, &restored);
+    }
+}
+
+test "mutations continue while a rewrite is waiting to write shards" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    context.resources.aof = aofWriter(&aof);
+    var handler = Commands.Handler.init(fixture.allocator, context);
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "count" }, .{ .int = 1 } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "old" }, .{ .str = "value" } });
+
+    var started: @import("sync").Event = .{};
+    var gate: @import("sync").Event = .{};
+    aof.test_rewrite_started = &started;
+    aof.test_rewrite_gate = &gate;
+    const thread = try std.Thread.spawn(.{}, AOF.rewrite, .{&aof});
+    {
+        defer thread.join();
+        defer gate.set();
+        started.wait();
+        try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
+        try processCommand(&handler, fixture.allocator, &.{ .{ .str = "RENAME" }, .{ .str = "old" }, .{ .str = "new" } });
+        try processCommand(&handler, fixture.allocator, &.{ .{ .str = "APPEND" }, .{ .str = "new" }, .{ .str = "+" } });
+    }
+    try std.testing.expect(try aof.hasBaseline());
+    fixture.memory.?.flush();
+    try replay(&aof);
+    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+    try std.testing.expectEqualStrings("value+", (try fixture.memory.?.get("new")).str);
+    try std.testing.expectError(error.NotFound, fixture.memory.?.get("old"));
+}
+
+test "small journals are not rewritten after the first baseline" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .everysec);
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+    try aof.ensureBaseline();
+    const baseline = aof.last_rewrite_size.load(.seq_cst);
+    try std.testing.expect(baseline > 0);
+    for (0..100) |_| try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "key" }, .{ .int = 1 } });
+    try std.testing.expect(aof.rewrite_thread == null);
+    try std.testing.expectEqual(baseline, aof.last_rewrite_size.load(.seq_cst));
+}
+
+fn writeJournal(path: []const u8, bytes: []const u8) !void {
+    const file = try fs.cwd().createFile(path, .{});
+    defer file.close();
+    try file.writeAll(bytes);
+}
+
+test "AOF recovery follows lengths through payloads containing the delimiter" {
+    const allocator = std.testing.allocator;
+    const payload = "a\x03*1\r\n$5\r\nFLUSH\r\n\x03";
+    const record = std.fmt.comptimePrint("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${d}\r\n{s}\r\n\x03", .{ payload.len, payload });
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(allocator);
+    defer allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    const torn_path = try std.fmt.allocPrint(allocator, "{s}.torn", .{path});
+    defer allocator.free(torn_path);
+    defer fs.cwd().deleteFile(torn_path) catch {};
+    try configureAOF(&fixture, path, .always);
+
+    // Interrupted inside the payload, just after an embedded delimiter.
+    const torn = record[0..comptime std.mem.indexOfScalar(u8, record, '\x03').? + 1];
+    try writeJournal(path, record ++ torn);
+    {
+        var aof = try AOF.init(allocator, fixture.context());
+        defer aof.deinit();
+        try replay(&aof);
+        try std.testing.expectEqualStrings(payload, (try fixture.memory.?.get("k")).str);
+        try std.testing.expectEqual(@as(u64, record.len), try fileSize(path));
+        try std.testing.expectEqual(@as(u64, torn.len), try fileSize(torn_path));
+    }
+
+    // A damaged length must not be mistaken for a torn tail and drop later records.
+    const later = "*3\r\n$3\r\nSET\r\n$1\r\nz\r\n:1\r\n\x03";
+    const damaged = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$900\r\nvalue\r\n\x03" ++ later ++ later;
+    try writeJournal(path, damaged);
+    var aof = try AOF.init(allocator, fixture.context());
+    defer aof.deinit();
+    try std.testing.expectError(error.InvalidFile, replay(&aof));
+    try std.testing.expectEqual(@as(u64, damaged.len), try fileSize(path));
+}
+
+test "only one holder can lock a journal" {
+    const allocator = std.testing.allocator;
+    const path = try uniquePath(allocator);
+    defer allocator.free(path);
+    const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{path});
+    defer allocator.free(lock_path);
+    defer fs.cwd().deleteFile(lock_path) catch {};
+    {
+        const held = try AOF.acquireLock(allocator, path);
+        defer held.close();
+        try std.testing.expectError(error.AlreadyLocked, AOF.acquireLock(allocator, path));
+    }
+    const reacquired = try AOF.acquireLock(allocator, path);
+    reacquired.close();
+}
+
+test "commands that found an expired value replay to the acknowledged state" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    context.resources.aof = aofWriter(&aof);
+    var handler = Commands.Handler.init(fixture.allocator, context);
+
+    // "text" would also make a replayed INCR fail and prevent startup.
+    for ([_][]const u8{ "incr", "append", "msetnx", "decr" }) |key| {
+        try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = key }, .{ .str = "text" }, .{ .str = "PX" }, .{ .int = 5 } });
+    }
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "live" }, .{ .str = "5" }, .{ .str = "EX" }, .{ .int = 1000 } });
+    runtime_io.sleepNanoseconds(20 * std.time.ns_per_ms);
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "incr" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "incr" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "DECR" }, .{ .str = "decr" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "APPEND" }, .{ .str = "append" }, .{ .str = "new" } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "MSETNX" }, .{ .str = "msetnx" }, .{ .int = 3 }, .{ .str = "other" }, .{ .int = 4 } });
+    try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "live" } });
+
+    var restored = try Memory.init(fixture.allocator, fixture.config, &fixture.snapshot.?);
+    defer restored.deinit();
+    const live = aof.context.resources.memory;
+    aof.context.resources.memory = &restored;
+    defer aof.context.resources.memory = live;
+    try replay(&aof);
+    try expectSameState(live, &restored);
+    try std.testing.expectEqual(@as(i64, 2), (try restored.get("incr")).int);
+    try std.testing.expectEqual(@as(i64, -1), (try restored.get("decr")).int);
+    try std.testing.expectEqualStrings("6", (try restored.get("live")).str);
+}
+
+test "everysec flushes periodically and when stopping" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .everysec);
+    defer fixture.agent.deinit();
+    try fixture.agent.kickoff();
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+    try aof.start();
+    try aof.append("first");
+    const limit = runtime_io.timestampNanoseconds() + 10 * std.time.ns_per_s;
+    while (aof.pendingBytes() != 0 and runtime_io.timestampNanoseconds() < limit)
+        runtime_io.sleepNanoseconds(10 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, "first".len + 1), try fileSize(path));
+    try aof.append("last");
+    try aof.stop();
+    try std.testing.expectEqual(@as(u64, "first last".len + 1), try fileSize(path));
+    try std.testing.expect(!aof.failed.load(.acquire));
+}
+
+test "stored data is readable only by its owner" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .everysec);
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, (try fs.cwd().statFile(path)).permissions.toMode()) & 0o777);
+    // A rewrite keeps permissions that the operator chose.
+    try aof.journal.inner.setPermissions(runtime_io.get(), .fromMode(0o640));
+    aof.rewrite();
+    try std.testing.expectEqual(@as(u32, 0o640), @as(u32, (try fs.cwd().statFile(path)).permissions.toMode()) & 0o777);
 }

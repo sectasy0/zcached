@@ -12,16 +12,36 @@ pub fn deadline(io: std.Io, milliseconds: u32) std.Io.Timeout {
     }) };
 }
 
+/// Returns the timeout that expires first. Both must be `.none` or deadlines on the same clock.
+pub fn earlier(a: std.Io.Timeout, b: std.Io.Timeout) std.Io.Timeout {
+    if (a == .none) return b;
+    if (b == .none) return a;
+    return if (a.deadline.raw.nanoseconds <= b.deadline.raw.nanoseconds) a else b;
+}
+
+/// Reports whether a deadline has passed; `.none` never expires.
+pub fn expired(io: std.Io, timeout: std.Io.Timeout) bool {
+    return timeout != .none and timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0;
+}
+
 /// Reads into one mutable buffer; an empty destination succeeds without I/O.
+/// `error.Timeout` means that no byte was consumed, so the read can be repeated.
 pub fn read(io: std.Io, socket: std.Io.net.Stream, buffer: []u8, timeout: std.Io.Timeout) Error!usize {
     if (buffer.len == 0) return 0;
     var vectors = [_][]u8{buffer};
     if (timeout == .none) return socket.read(io, &vectors);
-    if (timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
-    return (try (try io.operateTimeout(.{ .net_read = .{
+    if (expired(io, timeout)) return error.Timeout;
+
+    var storage: [1]std.Io.Operation.Storage = undefined;
+    var batch: std.Io.Batch = .init(&storage);
+    batch.addAt(0, .{ .net_read = .{
         .socket_handle = socket.socket.handle,
         .data = &vectors,
-    } }, timeout)).net_read).data_len;
+    } });
+    batch.awaitConcurrent(io, timeout) catch |err| if (err != error.Timeout) return err;
+    // The read may complete while the timeout cancels it; its bytes must not be lost.
+    const completion = batch.next() orelse return error.Timeout;
+    return (try completion.result.net_read).data_len;
 }
 
 /// Writes one buffer once; empty writes succeed and a zero-byte result is an error.
@@ -31,7 +51,7 @@ pub fn write(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8) Error!usi
 
 pub fn writeTimed(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!usize {
     if (bytes.len == 0) return 0;
-    if (timeout != .none and timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
+    if (expired(io, timeout)) return error.Timeout;
     const vectors = [_][]const u8{bytes};
     const count = try (try io.operateTimeout(.{ .net_write = .{
         .socket_handle = socket.socket.handle,

@@ -4,9 +4,19 @@ const std = @import("std");
 const version = @import("src/version.zig");
 
 comptime {
-    if (@import("builtin").zig_version.order(.{ .major = 0, .minor = 17, .patch = 1 }) == .lt) {
-        @compileError("zcached requires Zig 0.17.1 or newer");
+    const builtin = @import("builtin");
+    const zig = builtin.zig_version;
+    if (zig.major != 0 or zig.minor != 17 or zig.patch < 1) {
+        @compileError("zcached requires Zig 0.17.1 or a later 0.17 release, found " ++ builtin.zig_version_string);
     }
+
+    // src/version.zig is the source of the version; the package manifest has to repeat it.
+    const parts = std.fmt.comptimePrint("{d}.{d}.{d}", .{ version.major, version.minor, version.patch });
+    if (!std.mem.eql(u8, version.string, parts))
+        @compileError("src/version.zig is inconsistent: " ++ version.string ++ " and " ++ parts);
+    const package_version = @import("build.zig.zon").version;
+    if (!std.mem.eql(u8, version.string, package_version))
+        @compileError("build.zig.zon version " ++ package_version ++ " differs from src/version.zig " ++ version.string);
 }
 
 /// Configures all build targets and exposes the project's run and test steps.
@@ -193,7 +203,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const install_client_static = b.addInstallArtifact(client_static, .{
-        .dest_sub_path = if (is_windows) "libzcached-1.0.0.lib" else "libzcached-1.0.0.a",
+        .dest_sub_path = b.fmt("libzcached-{s}.{s}", .{ version.string, if (is_windows) "lib" else "a" }),
     });
     const install_client_shared = b.addInstallArtifact(client_shared, .{});
     const install_client_header = b.addInstallFile(b.path("include/zcached.h"), "include/zcached.h");

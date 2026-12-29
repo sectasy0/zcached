@@ -53,6 +53,7 @@ pub const zcached_result = enum(c_int) {
     io_error = 7,
     tls_error = 8,
     out_of_memory = 9,
+    wrong_thread = 10,
 };
 
 const ZValueType = enum(c_int) {
@@ -168,23 +169,26 @@ pub export fn zcached_options_init(options: ?*zcached_options) void {
 }
 
 pub export fn zcached_connect(options: ?*const zcached_options) ?*zcached_client {
-    const source = options orelse return null;
-    if (source.struct_size < @sizeOf(zcached_options) or source.abi_version != 1) return null;
-    const host_c = source.host orelse return null;
+    return @ptrCast(connect(options orelse return null) catch return null);
+}
+
+fn connect(source: *const zcached_options) !*CClient {
+    if (source.struct_size < @sizeOf(zcached_options) or source.abi_version != 1) return error.InvalidArgument;
+    const host_c = source.host orelse return error.InvalidArgument;
     const client_tls_verify: client.TLSOptions.VerifyMode = switch (source.tls_verify_mode) {
         @backingInt(zcached_tls_verify_mode.none) => .none,
         @backingInt(zcached_tls_verify_mode.ca) => .ca,
         @backingInt(zcached_tls_verify_mode.ca_and_host) => .ca_and_host,
-        else => return null,
+        else => return error.InvalidArgument,
     };
 
-    const holder = allocator.create(CClient) catch return null;
+    const holder = try allocator.create(CClient);
     errdefer allocator.destroy(holder);
-    holder.evented.init(allocator) catch return null;
+    try holder.evented.init(allocator);
     errdefer holder.evented.deinit();
     const io = holder.evented.io();
     holder.last_error = @splat(0);
-    const inner = client.Client.connect(
+    holder.inner = try client.Client.connect(
         allocator,
         io,
         std.mem.span(host_c),
@@ -208,66 +212,70 @@ pub export fn zcached_connect(options: ?*const zcached_options) ?*zcached_client
                 .key_path = if (source.tls_key_path) |path| std.mem.span(path) else null,
             },
         },
-    ) catch return null;
-    holder.inner = inner;
-    return @ptrCast(holder);
+    );
+    return holder;
 }
 
 pub export fn zcached_close(handle: ?*zcached_client) void {
     const holder: *CClient = @ptrCast(@alignCast(handle orelse return));
+    // The handle is idle, so its runtime may be shut down by any thread.
+    holder.evented.adopt();
     holder.inner.deinit();
     holder.evented.deinit();
     allocator.destroy(holder);
 }
 
 pub export fn zcached_last_error(handle: ?*zcached_client) ?[*:0]const u8 {
-    const holder: *const CClient = @ptrCast(@alignCast(handle orelse return null));
+    const holder = cclient(handle) catch |err| return switch (err) {
+        error.InvalidArgument => null,
+        error.WrongThread => "WrongThread",
+    };
     return &holder.last_error;
 }
 
 pub export fn zcached_ping(handle: ?*zcached_client) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.ping(), null);
 }
 
 pub export fn zcached_auth(handle: ?*zcached_client, token: ?[*:0]const u8) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const value = cstring(token) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.auth(value), null);
 }
 
 pub export fn zcached_auth_reload(handle: ?*zcached_client) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.authReload(), null);
 }
 
 pub export fn zcached_info(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.info(), output);
 }
 
 pub export fn zcached_commands(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.commands(), output);
 }
 
 pub export fn zcached_command_count(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.commandCount(), output);
 }
 
 pub export fn zcached_client_list(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.clientList(), output);
 }
 
 pub export fn zcached_client_id(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.clientId(), output);
 }
 
 pub export fn zcached_get(handle: ?*zcached_client, key: ?[*:0]const u8, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.get(key_slice), output);
 }
@@ -279,7 +287,7 @@ pub export fn zcached_getex(
     expiry: i64,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     const option: client.GetExExpiry = switch (mode) {
         0 => .none,
@@ -294,7 +302,7 @@ pub export fn zcached_getex(
 }
 
 pub export fn zcached_set(handle: ?*zcached_client, key: ?[*:0]const u8, value: ?*const zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     const c_value: *const CValue = @ptrCast(@alignCast(value orelse return reportInvalid(holder)));
     return finishResponse(holder, holder.inner.set(key_slice, c_value.value), null);
@@ -306,7 +314,7 @@ pub export fn zcached_set_ex(
     value: ?*const zcached_value,
     seconds: i64,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     const c_value: *const CValue = @ptrCast(@alignCast(value orelse return reportInvalid(holder)));
     return finishResponse(holder, holder.inner.setEx(key_slice, c_value.value, seconds), null);
@@ -318,7 +326,7 @@ pub export fn zcached_set_px(
     value: ?*const zcached_value,
     milliseconds: i64,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     const c_value: *const CValue = @ptrCast(@alignCast(value orelse return reportInvalid(holder)));
     return finishResponse(holder, holder.inner.setPx(key_slice, c_value.value, milliseconds), null);
@@ -330,7 +338,7 @@ pub export fn zcached_gset(
     value: ?*const zcached_value,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     const c_value: *const CValue = @ptrCast(@alignCast(value orelse return reportInvalid(holder)));
     return finishResponse(holder, holder.inner.gset(key_slice, c_value.value), output);
@@ -342,7 +350,7 @@ pub export fn zcached_expire(
     seconds: i64,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.expire(key_slice, seconds), output);
 }
@@ -352,7 +360,7 @@ pub export fn zcached_ttl(
     key: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.ttl(key_slice), output);
 }
@@ -362,19 +370,19 @@ pub export fn zcached_persist(
     key: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.persist(key_slice), output);
 }
 
 pub export fn zcached_delete(handle: ?*zcached_client, key: ?[*:0]const u8) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.delete(key_slice), null);
 }
 
 pub export fn zcached_flush(handle: ?*zcached_client) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.flush(), null);
 }
 
@@ -384,7 +392,7 @@ pub export fn zcached_mget(
     count: usize,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     if (count != 0 and key_names == null) return reportInvalid(holder);
     const keys = allocator.alloc([]const u8, count) catch |err| return report(holder, err);
     defer allocator.free(keys);
@@ -400,7 +408,7 @@ pub export fn zcached_mset(
     pairs: ?[*]const zcached_key_value,
     count: usize,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const converted = convertPairs(pairs, count) catch |err| return report(holder, err);
     defer allocator.free(converted);
     return finishResponse(holder, holder.inner.mset(converted), null);
@@ -412,7 +420,7 @@ pub export fn zcached_msetnx(
     count: usize,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const converted = convertPairs(pairs, count) catch |err| return report(holder, err);
     defer allocator.free(converted);
     return finishResponse(holder, holder.inner.msetnx(converted), output);
@@ -423,7 +431,7 @@ pub export fn zcached_incr(
     key: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.incr(key_slice), output);
 }
@@ -433,7 +441,7 @@ pub export fn zcached_decr(
     key: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.decr(key_slice), output);
 }
@@ -444,34 +452,34 @@ pub export fn zcached_append(
     value: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     const bytes = cstring(value) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.append(key_slice, bytes), output);
 }
 
 pub export fn zcached_dbsize(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.dbsize(), output);
 }
 
 pub export fn zcached_save(handle: ?*zcached_client) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.save(), null);
 }
 
 pub export fn zcached_asave(handle: ?*zcached_client) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.asave(), null);
 }
 
 pub export fn zcached_keys(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.keys(), output);
 }
 
 pub export fn zcached_lastsave(handle: ?*zcached_client, output: ?*?*zcached_value) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     return finishResponse(holder, holder.inner.lastsave(), output);
 }
 
@@ -480,7 +488,7 @@ pub export fn zcached_sizeof(
     key: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const key_slice = cstring(key) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.sizeof(key_slice), output);
 }
@@ -490,7 +498,7 @@ pub export fn zcached_rename(
     source: ?[*:0]const u8,
     destination: ?[*:0]const u8,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const old = cstring(source) orelse return reportInvalid(holder);
     const new = cstring(destination) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.rename(old, new), null);
@@ -501,7 +509,7 @@ pub export fn zcached_echo(
     message: ?[*:0]const u8,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const value = cstring(message) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.echo(value), output);
 }
@@ -512,7 +520,7 @@ pub export fn zcached_copy(
     destination: ?[*:0]const u8,
     replace: bool,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     const source_key = cstring(source) orelse return reportInvalid(holder);
     const destination_key = cstring(destination) orelse return reportInvalid(holder);
     return finishResponse(holder, holder.inner.copy(source_key, destination_key, replace), null);
@@ -525,7 +533,7 @@ pub export fn zcached_execute(
     argument_count: usize,
     output: ?*?*zcached_value,
 ) zcached_result {
-    const holder = cclient(handle) orelse return .invalid_argument;
+    const holder = cclient(handle) catch |err| return handleError(err);
     if (output) |ptr| ptr.* = null;
     const name = commandName(command) orelse return reportInvalid(holder);
     const values = copyArguments(arguments, argument_count) catch |err| return report(holder, err);
@@ -540,7 +548,7 @@ pub export fn zcached_execute(
 }
 
 pub export fn zcached_pipeline_create(handle: ?*zcached_client) ?*zcached_pipeline {
-    const holder = cclient(handle) orelse return null;
+    const holder = cclient(handle) catch return null;
     const pipeline = allocator.create(CPipeline) catch return null;
     pipeline.* = .{
         .owner = holder,
@@ -551,24 +559,20 @@ pub export fn zcached_pipeline_create(handle: ?*zcached_client) ?*zcached_pipeli
 }
 
 pub export fn zcached_pipeline_add(handle: ?*zcached_pipeline, request: ?*const zcached_request) zcached_result {
-    const pipeline: *CPipeline = @ptrCast(@alignCast(handle orelse return .invalid_argument));
+    const pipeline = cpipeline(handle) catch |err| return handleError(err);
     const source = request orelse {
         setClientError(pipeline.owner, "request is null");
         return .invalid_argument;
     };
     const command = commandName(source.command) orelse return reportInvalid(pipeline.owner);
+    pipeline.requests.ensureUnusedCapacity(1) catch |err| return report(pipeline.owner, err);
     const values = copyArguments(source.arguments, source.argument_count) catch |err| return report(pipeline.owner, err);
-    errdefer {
-        for (values) |*value| client.freeValue(allocator, value);
-        allocator.free(values);
-    }
-    pipeline.requests.append(.{ .command = command, .arguments = values }) catch |err|
-        return report(pipeline.owner, err);
+    pipeline.requests.appendAssumeCapacity(.{ .command = command, .arguments = values });
     return success(pipeline.owner);
 }
 
 pub export fn zcached_pipeline_execute(handle: ?*zcached_pipeline) zcached_result {
-    const pipeline: *CPipeline = @ptrCast(@alignCast(handle orelse return .invalid_argument));
+    const pipeline = cpipeline(handle) catch |err| return handleError(err);
     pipeline.clearResults();
     if (pipeline.requests.items.len == 0) return reportInvalid(pipeline.owner);
 
@@ -591,7 +595,10 @@ pub export fn zcached_pipeline_execute(handle: ?*zcached_pipeline) zcached_resul
         const status = switch (response.reply) {
             .server_error => |message| serverErrorStatus(message),
             .value => |value| blk: {
-                const result_value = createValueCopy(value) catch |err| return report(pipeline.owner, err);
+                const result_value = createValueCopy(value) catch |err| {
+                    pipeline.clearResults();
+                    return report(pipeline.owner, err);
+                };
                 pipeline.results.appendAssumeCapacity(.{ .status = .ok, .value = result_value });
                 break :blk null;
             },
@@ -836,8 +843,28 @@ fn outputCopy(value: client.Value, output: ?*?*zcached_value) bool {
     return true;
 }
 
-fn cclient(handle: ?*zcached_client) ?*CClient {
-    return @ptrCast(@alignCast(handle orelse return null));
+const HandleError = error{ InvalidArgument, WrongThread };
+
+/// Resolves a handle for a call that uses its runtime. Only the thread that created
+/// the handle runs that runtime; on any other thread the call would never finish.
+fn cclient(handle: ?*zcached_client) HandleError!*CClient {
+    const holder: *CClient = @ptrCast(@alignCast(handle orelse return error.InvalidArgument));
+    if (holder.evented.owner != std.Thread.getCurrentId()) return error.WrongThread;
+    return holder;
+}
+
+fn cpipeline(handle: ?*zcached_pipeline) HandleError!*CPipeline {
+    const pipeline: *CPipeline = @ptrCast(@alignCast(handle orelse return error.InvalidArgument));
+    _ = try cclient(@ptrCast(pipeline.owner));
+    return pipeline;
+}
+
+/// The handle's error text is not updated: it belongs to the owning thread.
+fn handleError(err: HandleError) zcached_result {
+    return switch (err) {
+        error.InvalidArgument => .invalid_argument,
+        error.WrongThread => .wrong_thread,
+    };
 }
 
 fn cstring(value: ?[*:0]const u8) ?[]const u8 {

@@ -35,6 +35,7 @@ pub const Context = struct {
         timeout: std.Io.Timeout,
     ) !Context {
         var self = try initContext(io, ssl_context, .client);
+        errdefer self.deinit();
         try self.handshake(socket, timeout);
         return self;
     }
@@ -46,6 +47,7 @@ pub const Context = struct {
         timeout: std.Io.Timeout,
     ) !Context {
         var self = try initContext(io, ssl_context, .server);
+        errdefer self.deinit();
         try self.handshake(socket, timeout);
         return self;
     }
@@ -164,16 +166,28 @@ pub const Context = struct {
 fn readSocket(io: std.Io, socket: std.Io.net.Stream, buffer: []u8, timeout: std.Io.Timeout) Error!usize {
     var vectors = [_][]u8{buffer};
     if (timeout == .none) return socket.read(io, &vectors);
-    if (timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
-    return (try (try io.operateTimeout(.{ .net_read = .{
+    if (expired(io, timeout)) return error.Timeout;
+
+    var storage: [1]std.Io.Operation.Storage = undefined;
+    var batch: std.Io.Batch = .init(&storage);
+    batch.addAt(0, .{ .net_read = .{
         .socket_handle = socket.socket.handle,
         .data = &vectors,
-    } }, timeout)).net_read).data_len;
+    } });
+    batch.awaitConcurrent(io, timeout) catch |err| if (err != error.Timeout) return err;
+    // The read may complete while the timeout cancels it; its bytes must not be lost.
+    const completion = batch.next() orelse return error.Timeout;
+    return (try completion.result.net_read).data_len;
+}
+
+fn expired(io: std.Io, timeout: std.Io.Timeout) bool {
+    return timeout != .none and timeout.deadline.durationFromNow(io).raw.nanoseconds <= 0;
 }
 
 fn writeAll(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!void {
     var offset: usize = 0;
     while (offset < bytes.len) {
+        if (expired(io, timeout)) return error.Timeout;
         const vectors = [_][]const u8{bytes[offset..]};
         const count = try (try io.operateTimeout(.{ .net_write = .{
             .socket_handle = socket.socket.handle,

@@ -5,6 +5,7 @@ const fs = @import("fs");
 const runtime_io = @import("runtime_io");
 const utils = @import("utils.zig");
 const Address = @import("network/address.zig").Address;
+const Logger = @import("logger.zig");
 
 pub const NetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
@@ -39,7 +40,7 @@ pub const SnapshotConfig = struct {
 pub const LogLevel = enum { debug, info, warning, @"error" };
 
 pub const LogConfig = struct {
-    level: LogLevel = .debug,
+    level: LogLevel = .info,
     path: ?[]const u8 = null,
     stdout: bool = false,
     flush_interval_ms: u32 = 1000,
@@ -49,7 +50,7 @@ pub const LogConfig = struct {
 };
 
 const RawLogConfig = struct {
-    level: LogLevel = .debug,
+    level: LogLevel = .info,
     path: ?[]const u8 = null,
     stdout: bool = false,
     flush_interval_ms: u32 = 1000,
@@ -60,6 +61,7 @@ const RawLogConfig = struct {
 
 pub const MaintenanceConfig = struct {
     expired_key_purge_interval_ms: u32 = 1000,
+    /// Time after which shutdown abandons a snapshot that the AOF makes redundant; 0 never does.
     shutdown_timeout_ms: u32 = 10000,
     save_on_shutdown: bool = true,
     flush_aof_on_shutdown: bool = true,
@@ -68,6 +70,7 @@ pub const MaintenanceConfig = struct {
 pub const DaemonConfig = struct {
     enabled: bool = false,
     pid_path: ?[]const u8 = null,
+    /// Directory the daemon runs in; relative paths in this file resolve against it.
     working_directory: ?[]const u8 = null,
 };
 
@@ -79,6 +82,9 @@ pub const AuthConfig = struct {
     rate_window_ms: u32 = 60_000,
     rate_block_ms: u32 = 60_000,
 };
+
+/// Largest accepted `client_buffer`; every connection reserves two of them.
+pub const MAX_CLIENT_BUFFER: usize = 16 * 1024 * 1024;
 
 /// Default path used when no configuration file is supplied.
 pub const DEFAULT_PATH: []const u8 = "./zcached.conf.zon";
@@ -289,8 +295,8 @@ loger_path: []const u8 = DEFAULT_PATH,
 max_clients: usize = 512,
 /// Legacy fallback for `memory.limit`; zero means unlimited.
 max_memory: usize = 0, // 0 means unlimited, value in bytes
-/// Initial client buffer size in bytes; it may grow for larger payloads.
-client_buffer: usize = 4096, // its resized if more space is requied
+/// Initial size of the receive and send buffer of each connection; both grow on demand.
+client_buffer: usize = 4096,
 /// Number of worker threads.
 workers: usize = 4,
 /// Whether request and response payloads are included in logs; disabled by default.
@@ -320,6 +326,9 @@ whitelist: std.array_list.Managed(Address) = undefined,
 /// Maximum request size in bytes; zero means unlimited.
 max_request_size: usize = 10 * 1024 * 1024, // 0 means unlimited, value in bytes
 
+/// Whether the implicit default file was missing, so that every setting is a default.
+missing_file: bool = false,
+
 /// Allocator used for whitelist storage and parsed TLS/AOF path strings.
 allocator: std.mem.Allocator,
 
@@ -342,9 +351,6 @@ pub fn getAddress(self: *const Config) Address {
     return self.address;
 }
 
-/// Loads defaults and applies values from an optional ZON file.
-/// A missing file leaves defaults intact; I/O and allocation errors are propagated.
-/// Parsed path strings and whitelist storage are owned by the returned config.
 const RawConfig = struct {
     address: []const u8 = "127.0.0.1",
     port: u16 = 7556,
@@ -415,6 +421,9 @@ fn parseByteSize(
     }
 }
 
+/// Loads defaults and applies values from a ZON file.
+/// Without `file_path` the default file is optional; a named file must exist.
+/// Parsed path strings and whitelist storage are owned by the returned config.
 pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]const u8) !Config {
     var path: []const u8 = DEFAULT_PATH;
     if (file_path != null) path = file_path.?;
@@ -434,12 +443,10 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         .{ timestamp[0..t_size], path },
     );
 
-    utils.createPath(path);
-
     const file = fs.cwd().openFile(path, .{ .mode = .read_only }) catch |err| {
-        // if the file doesn't exist, just return the default config
-        if (err == error.FileNotFound) return config;
-        return err;
+        if (err != error.FileNotFound or file_path != null) return err;
+        config.missing_file = true;
+        return config;
     };
     defer file.close();
 
@@ -461,8 +468,6 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
     var ast = try std.zig.Ast.parse(allocator, source, .{ .mode = .zon });
     defer ast.deinit(allocator);
 
-    if (ast.errors.len != 0) return error.ParseZon;
-
     var zoir = std.zig.ZonGen.generate(
         allocator,
         ast,
@@ -473,7 +478,8 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
     };
     defer zoir.deinit(allocator);
 
-    if (whitelistNode(&zoir)) |node| switch (node.get(&zoir)) {
+    // Without a valid tree there are no nodes to look at; `fromZoir` reports the errors.
+    if (!zoir.hasCompileErrors()) if (whitelistNode(&zoir)) |node| switch (node.get(&zoir)) {
         .array_literal => {},
         else => return error.ParseZon,
     };
@@ -483,7 +489,7 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         .zoir = &zoir,
         .diagnostics = &diagnostics,
     }) catch |err| {
-        if (err == error.ParseZon) std.debug.print("{f}", .{diagnostics.fmt(@typeName(RawConfig))});
+        if (err == error.ParseZon) std.debug.print("{f}\n", .{diagnostics.fmt(path)});
         return err;
     };
     config.address = try Address.parseIp(raw.address, raw.port);
@@ -680,6 +686,23 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
     return config;
 }
 
+/// Logs settings that are missing or unsafe.
+pub fn logWarnings(config: *const Config, logger: *Logger) void {
+    if (config.missing_file) logger.warn(
+        "event=config_missing path={s}; using built-in defaults without authentication, TLS, whitelist, or memory limit",
+        .{DEFAULT_PATH},
+    );
+
+    if (@import("builtin").os.tag == .windows or !config.auth.enabled) return;
+    const path = config.auth.path orelse return;
+    const stat = fs.cwd().statFile(path) catch return;
+    const mode = stat.permissions.toMode() & 0o777;
+    if (mode & 0o077 != 0) logger.warn(
+        "event=auth_file_exposed path={s} mode={o}; other local users can access it, use mode 600",
+        .{ path, mode },
+    );
+}
+
 fn whitelistNode(zoir: *const std.zig.Zoir) ?std.zig.Zoir.Node.Index {
     const root = @as(std.zig.Zoir.Node.Index, .root).get(zoir);
     if (root != .struct_literal) return null;
@@ -705,7 +728,7 @@ fn duplicateOptionalPath(allocator: std.mem.Allocator, path: ?[]const u8) !?[]co
 fn validate(config: Config) !void {
     if (config.workers == 0) return error.InvalidWorkerCount;
     if (config.max_clients == 0) return error.InvalidClientLimit;
-    if (config.client_buffer == 0) return error.InvalidClientBuffer;
+    if (config.client_buffer == 0 or config.client_buffer > MAX_CLIENT_BUFFER) return error.InvalidClientBuffer;
     if (config.network.accept_backlog == 0) return error.InvalidAcceptBacklog;
     if (config.log.buffer_size == 0 or config.log.batch_size == 0 or config.log.max_buffer_size == 0)
         return error.InvalidLogBufferSettings;

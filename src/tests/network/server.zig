@@ -67,7 +67,6 @@ test "Server handles fragmented and pipelined requests alongside an idle client"
     defer fixture.deinit();
     defer fixture.agent.deinit();
     try fixture.create_memory();
-    fixture.logger.agent = &fixture.agent;
     fixture.config.max_clients = 2;
     fixture.config.network.max_pending_response_bytes = pong.len;
     fixture.config.address = Address.initIp4(.{ 127, 0, 0, 1 }, 0);
@@ -208,7 +207,6 @@ test "Server resumes accepting after its client limit is released" {
     defer fixture.deinit();
     defer fixture.agent.deinit();
     try fixture.create_memory();
-    fixture.logger.agent = &fixture.agent;
     fixture.config.max_clients = 1;
     fixture.config.address = Address.initIp4(.{ 127, 0, 0, 1 }, 0);
     var running: std.atomic.Value(bool) = .init(true);
@@ -235,4 +233,194 @@ test "Server resumes accepting after its client limit is released" {
     first.close(io);
     first_open = false;
     try expectResponseTimeout(io, second, pong, 3000);
+}
+
+/// A server on its own evented runtime.
+const RunningServer = struct {
+    backend: runtime_io.Evented,
+    fixture: ContextFixture,
+    server: Server,
+    task: std.Io.Future(@typeInfo(@TypeOf(Server.run)).@"fn".return_type.?),
+
+    /// Prepares the runtime and configuration; the caller may change them before `start`.
+    fn init(self: *RunningServer) !void {
+        try self.backend.init(std.testing.allocator);
+        self.fixture = try .init();
+        try self.fixture.create_memory();
+        const config = &self.fixture.config;
+        config.log_network_payloads = false;
+        config.network.idle_timeout_ms = 0;
+        config.network.request_timeout_ms = 0;
+        config.network.write_timeout_ms = 0;
+        config.address = Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    }
+
+    fn start(self: *RunningServer, io: std.Io) !void {
+        self.server = try .init(self.fixture.allocator, io, self.fixture.context());
+        self.task = try io.concurrent(Server.run, .{ &self.server, io });
+        while (self.server.transport.listener == null) try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    fn deinit(self: *RunningServer, io: std.Io) void {
+        self.task.cancel(io) catch {};
+        self.server.deinit();
+        self.fixture.agent.deinit();
+        self.fixture.deinit();
+        self.backend.deinit();
+    }
+
+    fn connect(self: *RunningServer, io: std.Io) !std.Io.net.Stream {
+        return self.server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
+    }
+};
+
+test "Server answers another protocol once and closes the connection" {
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    try running.start(io);
+    defer running.deinit(io);
+
+    const requests = [_][]const u8{
+        // A browser can be made to send a body with commands in it.
+        "POST / HTTP/1.1\r\nHost: cache\r\n\r\n\x03" ++ ping,
+        // Without a terminator the server must not wait for one.
+        "GET / HTTP/1.1\r\nHost: cache\r\n\r\n",
+    };
+    for (requests) |request| {
+        const client = try running.connect(io);
+        defer client.close(io);
+        var writer = client.writer(io, &.{});
+        try writer.interface.writeAll(request);
+        try expectResponseTimeout(io, client, "-UNPROCESSABLE\r\n\x03", 2000);
+        try expectClosed(io, client, 2000);
+    }
+    try std.testing.expectEqual(@as(usize, 0), running.fixture.metrics.commands_total.load(.monotonic));
+
+    // Other malformed frames, such as one with a stray line break, keep the connection open.
+    const client = try running.connect(io);
+    defer client.close(io);
+    var writer = client.writer(io, &.{});
+    try writer.interface.writeAll("\n" ++ ping ++ ping);
+    try expectResponseTimeout(io, client, "-UNPROCESSABLE\r\n\x03" ++ pong, 2000);
+}
+
+test "Server applies the authentication deadline to clients that do not read replies" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    running.fixture.logger.level = .Error;
+    running.fixture.config.auth.enabled = true;
+    running.fixture.config.auth.timeout_ms = 2000;
+    try running.start(io);
+    defer running.deinit(io);
+
+    // Accepted sockets inherit the small buffer, so few replies block the server.
+    const size = std.mem.toBytes(@as(c_int, 4096));
+    try std.posix.setsockopt(running.server.transport.listener.?.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &size);
+    const client = try running.connect(io);
+    defer client.close(io);
+    try std.posix.setsockopt(client.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &size);
+
+    // Send the next batch only after the last one was read, so that no input piles up.
+    const metrics = &running.fixture.metrics;
+    const batch: [64][ping.len]u8 = @splat(ping.*);
+    var writer = client.writer(io, &.{});
+    var sent: usize = 0;
+    var waited: usize = 0;
+    while (waited < 200) {
+        if (metrics.request_bytes_total.load(.monotonic) < sent) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            waited += 1;
+            continue;
+        }
+        waited = 0;
+        try writer.interface.writeAll(@ptrCast(&batch));
+        sent += @sizeOf(@TypeOf(batch));
+    }
+    try std.testing.expectEqual(@as(usize, 1), metrics.connections_active.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), metrics.write_errors_total.load(.monotonic));
+
+    const stop = std.Io.Clock.awake.now(io).toMilliseconds() + 6000;
+    while (metrics.connections_active.load(.monotonic) != 0 and std.Io.Clock.awake.now(io).toMilliseconds() < stop)
+        try io.sleep(.fromMilliseconds(10), .awake);
+    try std.testing.expectEqual(@as(usize, 0), metrics.connections_active.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 1), metrics.write_errors_total.load(.monotonic));
+}
+
+test "Server accepts only small requests before authentication" {
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    running.fixture.config.auth.enabled = true;
+    running.fixture.config.auth.timeout_ms = 60_000;
+    try running.start(io);
+    defer running.deinit(io);
+
+    const client = try running.connect(io);
+    defer client.close(io);
+    var writer = client.writer(io, &.{});
+    const start: [20 * 1024]u8 = @splat('x');
+    try writer.interface.writeAll("*2\r\n$4\r\nAUTH\r\n$100000\r\n");
+    writer.interface.writeAll(&start) catch {};
+    try expectClosed(io, client, 2000);
+    try std.testing.expectEqual(@as(usize, 1), running.fixture.metrics.request_limit_rejections_total.load(.monotonic));
+}
+
+test "Server keeps accepting after the process ran out of descriptors" {
+    const Failing = struct {
+        var remaining: std.atomic.Value(usize) = .init(3);
+        var original: *const std.Io.VTable = undefined;
+
+        fn accept(
+            userdata: ?*anyopaque,
+            listener: std.Io.net.Socket.Handle,
+            options: std.Io.net.Server.AcceptOptions,
+        ) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+            if (remaining.load(.monotonic) != 0) {
+                _ = remaining.fetchSub(1, .monotonic);
+                return error.ProcessFdQuotaExceeded;
+            }
+            return original.netAccept(userdata, listener, options);
+        }
+    };
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    Failing.original = io.vtable;
+    var vtable = io.vtable.*;
+    vtable.netAccept = Failing.accept;
+    try running.start(.{ .userdata = io.userdata, .vtable = &vtable });
+    defer running.deinit(io);
+
+    const client = try running.connect(io);
+    defer client.close(io);
+    var writer = client.writer(io, &.{});
+    try writer.interface.writeAll(ping);
+    try expectResponseTimeout(io, client, pong, 3000);
+    try std.testing.expectEqual(@as(usize, 0), Failing.remaining.load(.monotonic));
+}
+
+test "a connection accepted while the wait ends is not lost" {
+    const StreamServer = @import("../../server/network/stream_server.zig");
+    var backend: runtime_io.Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var listener = try StreamServer.init(io, .{});
+    defer listener.deinit();
+    try listener.listen(Address.initIp4(.{ 127, 0, 0, 1 }, 0));
+
+    var buffer: [2]Server.AcceptEvent = undefined;
+    var select = std.Io.Select(Server.AcceptEvent).init(io, &buffer);
+    try select.concurrent(.accepted, StreamServer.accept, .{ &listener, io });
+    const client = try listener.listen_address.ip.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    try io.sleep(.fromMilliseconds(50), .awake);
+
+    // The timer is reported first although the accept has finished too.
+    const accepted = try Server.collectAccept(&select, .{ .tick = {} });
+    var stream = (accepted orelse return error.ConnectionLost).stream;
+    stream.close();
 }

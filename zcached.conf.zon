@@ -32,7 +32,8 @@
     .maintenance = .{
         // Interval in milliseconds between expired-key purge passes.
         .expired_key_purge_interval_ms = 1000,
-        // Reserved shutdown deadline for service-manager coordination.
+        // Abandon the shutdown snapshot after this time if the AOF holds the same data; 0 = never.
+        // Without the AOF the snapshot is always completed.
         .shutdown_timeout_ms = 10000,
         // Save a snapshot during graceful shutdown.
         .save_on_shutdown = true,
@@ -41,7 +42,9 @@
     },
     .daemon = .{
         .enabled = false,
+        // Locked while the daemon runs; required in daemon mode unless --pid is used.
         .pid_path = null,
+        // Relative paths in this file resolve against it in daemon mode; null means "/".
         .working_directory = null,
     },
     // Token authentication and ACL configuration.
@@ -77,13 +80,14 @@
         // Global limit across shards in bytes; 0 = unlimited unless legacy max_memory is set.
         .limit = 0,
     },
-    // Default per-client buffer size in bytes
+    // Initial size of the receive and send buffer of each connection, at most 16 MiB; both grow on demand.
     .client_buffer = "4KiB",
-    // Log request and response payloads
-    .log_network_payloads = true,
+    // Log request and response payloads, including stored values and tokens.
+    // Enable only while debugging.
+    .log_network_payloads = false,
     // Minimum operational severity: .debug, .info, .warning, .@"error".
     .log = .{
-        .level = .debug,
+        .level = .info,
         // null uses the default ./log/zcached.log unless --log-path is supplied.
         .path = null,
         .stdout = false,
@@ -95,9 +99,10 @@
     // Maximum aggregate unread request bytes per connection; 0 disables the limit.
     .max_request_size = "10MiB",
     .tls = .{
-        .enabled = true,
-        .cert_path = "./src/tests/e2e/certificate.pem",
-        .key_path = "./src/tests/e2e/private_key.pem",
+        // Requires a build with -Dtls-enabled=true and your own certificate and key.
+        .enabled = false,
+        .cert_path = null,
+        .key_path = null,
         // Optional CA certificate path
         .ca_path = null,
         // Verification mode for client certificates

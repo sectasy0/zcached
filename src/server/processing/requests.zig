@@ -46,8 +46,9 @@ pub fn init(allocator: std.mem.Allocator, context: Context) !Processor {
 
 /// Processes complete frames until output reaches its flush threshold.
 /// Leaves unprocessed bytes in place and updates `receive_start`.
+/// Input of another protocol gets one error, and the connection must then be closed:
+/// a browser could otherwise be made to send commands inside an HTTP request.
 pub fn deframe(self: *Processor, connection: *Connection) void {
-    var start = connection.receive_start;
     const watermark = self.context.config.network.max_pending_response_bytes;
     const max_commands = self.context.config.network.max_pipeline_commands;
     var processed: usize = 0;
@@ -55,28 +56,16 @@ pub fn deframe(self: *Processor, connection: *Connection) void {
     while ((watermark == 0 or connection.tx_accumulator.items.len < watermark) and
         (max_commands == 0 or processed < max_commands))
     {
-        const request_end = std.mem.indexOfScalarPos(
-            u8,
-            connection.accumulator.items,
-            start,
-            consts.EXT_CHAR,
-        ) orelse break;
-
-        const request = connection.accumulator.items[start..request_end];
-
-        self.process(connection, request);
-
-        start = request_end + 1;
+        if (connection.hasForeignInput()) {
+            self.sendError(connection, error.Unprocessable);
+            connection.discardInput();
+            connection.closing = true;
+            return;
+        }
+        self.process(connection, connection.takeFrame() orelse break);
         processed += 1;
     }
-
-    if (start == connection.accumulator.items.len) {
-        // all the data has been processed, clear the buffer
-        connection.accumulator.clearRetainingCapacity();
-        connection.receive_start = 0;
-    } else {
-        connection.receive_start = start;
-    }
+    connection.releaseConsumed();
 }
 
 /// Decodes and executes one request payload, appending one terminated response or error.
@@ -89,9 +78,14 @@ pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
     const reader = stream.reader();
 
     const result: ZType = self.protocol.serialize(reader) catch |err| {
-        self.sendError(connection, err);
+        // The frame ended before its announced contents.
+        self.sendError(connection, if (err == error.EndOfStream) error.Unprocessable else err);
         return;
     };
+    if (stream.pos != request.len) {
+        self.sendError(connection, error.Unprocessable);
+        return;
+    }
 
     if (result != .array) {
         self.sendError(connection, error.UnknownCommand);
@@ -103,10 +97,6 @@ pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
     const max_response = self.context.config.network.max_response_bytes;
     const is_auth = command_set.items.len > 0 and command_set.items[0] == .str and
         std.ascii.eqlIgnoreCase(command_set.items[0].str, "AUTH");
-    if (self.context.config.log_network_payloads and !is_auth) {
-        self.context.resources.logger.logEvent(.Request, request);
-    }
-
     if (is_auth) {
         self.authenticate(connection, command_set);
         return;
@@ -117,6 +107,10 @@ pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
             self.sendError(connection, err);
             return;
         };
+    }
+
+    if (self.context.config.log_network_payloads and !namesAuth(command_set.items)) {
+        self.context.resources.logger.logEvent(.Request, request);
     }
 
     if (isGetCommand(command_set)) {
@@ -190,6 +184,11 @@ fn authenticate(
         command_set.items[1].str,
         self.context.config.auth,
     ) catch |err| {
+        const auth = self.context.resources.auth;
+        if (auth.failure_log.admit()) |suppressed| self.context.resources.logger.warn(
+            "event=auth_failed address={f} error={s} suppressed={d}",
+            .{ connection.address, @errorName(err), suppressed },
+        );
         self.sendError(connection, err);
         return;
     };
@@ -218,7 +217,7 @@ fn processGet(
     max_response: usize,
 ) void {
     const output_start = connection.tx_accumulator.items.len;
-    if (command_set.items.len < 2) {
+    if (command_set.items.len != 2) {
         self.failCommand(connection, error.InvalidCommand);
         return;
     }
@@ -252,17 +251,22 @@ fn processGet(
     }
 }
 
-/// Sends a command error and logs the error code without request-controlled text.
+/// Sends the error of a command that was dispatched.
 fn failCommand(
     self: *Processor,
     connection: *Connection,
     err: anyerror,
 ) void {
     self.sendError(connection, err);
-    self.context.resources.logger.warn(
-        "event=command_failed error={s}",
-        .{@errorName(err)},
-    );
+}
+
+/// Reports whether a request may carry a token, even if its name has a type that AUTH rejects.
+fn namesAuth(command_set: []const ZType) bool {
+    if (command_set.len == 0) return false;
+    return switch (command_set[0]) {
+        .str, .sstr => |name| std.ascii.eqlIgnoreCase(name, "AUTH"),
+        else => false,
+    };
 }
 
 /// Identifies GET case-insensitively so its value can be serialized without an intermediate copy.

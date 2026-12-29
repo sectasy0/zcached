@@ -1,5 +1,5 @@
 const GITHUB_BASE = "https://github.com/sectasy0/zcached";
-const GITHUB_BLOB = `${GITHUB_BASE}/blob/main/`;
+const GITHUB_BLOB = `${GITHUB_BASE}/blob/master/`;
 
 const documents = [
   { id: "readme", title: "Overview", section: "Start", path: "../README.md" },

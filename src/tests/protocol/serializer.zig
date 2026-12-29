@@ -2,7 +2,6 @@ const stdlib = @import("std");
 const std = struct {
     pub const testing = stdlib.testing;
     pub const array_list = stdlib.array_list;
-    pub const StringHashMap = stdlib.StringHashMap;
     pub const io = struct {
         pub const fixedBufferStream = @import("../../protocol/fixed_buffer_stream.zig").fixedBufferStream;
     };
@@ -250,7 +249,7 @@ test "serialize map with various types" {
     var handler = try HandlerType.init(std.testing.allocator);
     defer handler.deinit();
 
-    var hash = std.StringHashMap(types.ZType).init(std.testing.allocator);
+    var hash = types.ZType.Map.init(std.testing.allocator);
     defer hash.deinit();
 
     try hash.put("pimpek", .{ .null = {} });
@@ -264,7 +263,7 @@ test "serialize map with various types" {
     try hash.put("xd", .{ .array = array });
     try hash.put("someint", .{ .int = 50 });
     try hash.put("somefloat", .{ .float = 55.55 });
-    try hash.put("somenegaativeint", .{ .int = -120 });
+    try hash.put("somenegativeint", .{ .int = -120 });
     try hash.put("somenegativefloat", .{ .float = -50.123 });
 
     const result = try handler.process(reader);
@@ -317,7 +316,7 @@ test "serialize array with various types" {
 
     try array.append(.{ .array = second_array });
 
-    var map = std.StringHashMap(types.ZType).init(std.testing.allocator);
+    var map = types.ZType.Map.init(std.testing.allocator);
     defer map.deinit();
 
     try map.put("someint", int);
@@ -337,4 +336,20 @@ test "serialize array with various types" {
     try std.testing.expectEqualStrings("SET", result_array[0].str);
     try std.testing.expectEqualStrings("foo", result_array[1].str);
     try helpers.expectEqualZTypes(.{ .array = array }, result_array[2]);
+}
+
+test "nested array headers do not reserve memory for items that are missing" {
+    const allocator = stdlib.testing.allocator;
+    const count = 100_000;
+    const header = stdlib.fmt.comptimePrint("*{d}\r\n", .{count});
+    var input: stdlib.array_list.Managed(u8) = .init(allocator);
+    defer input.deinit();
+    for (0..serializer.MAX_DEPTH) |_| try input.appendSlice(header);
+    try input.appendNTimes('x', count);
+
+    var stream = fixed_buffer_stream.fixedBufferStream(input.items);
+    var parser = try serializer.SerializerT(@TypeOf(stream.reader())).init(allocator);
+    defer parser.deinit();
+    try stdlib.testing.expectError(error.Unprocessable, parser.process(stream.reader()));
+    try stdlib.testing.expect(parser.arena.queryCapacity() < 4 * 1024 * 1024);
 }

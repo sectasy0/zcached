@@ -64,8 +64,8 @@ try server.run(io);
 The production startup sequence is:
 
 1. Parse CLI and initialize the root evented runtime.
-2. Initialize logger and `Agent`.
-3. Load and validate `Config`.
+2. Load and validate `Config`, and detach in daemon mode.
+3. Initialize logger and `Agent`.
 4. Restore snapshots and construct `Memory`.
 5. Initialize and replay AOF, then install a full-state baseline if necessary.
 6. Start expiry, AOF, and snapshot scheduling.
@@ -83,7 +83,8 @@ Source: `src/server/config.zig`
 
 ```zig
 /// Loads defaults, parses the supplied ZON file, validates it, and returns owned config state.
-/// A missing file is valid and returns defaults; release the result with `deinit`.
+/// Without `file_path` the default file is optional; a named file must exist.
+/// Release the result with `deinit`.
 pub fn load(
     allocator: std.mem.Allocator,
     file_path: ?[]const u8,
@@ -96,7 +97,8 @@ pub fn load(
 - The returned `Config` owns its whitelist storage.
 - TLS, AOF, snapshot, and auth paths are allocator-owned copies.
 - Call `config.deinit()` exactly once.
-- A missing config file returns defaults; malformed or unknown ZON fields fail.
+- A missing default file returns defaults and sets `missing_file`; a missing named
+  file and malformed or unknown ZON fields fail.
 - Do not mutate owned path slices without respecting the stored allocator.
 
 ### Validation
@@ -127,7 +129,7 @@ processing:
 const context = Context{
     .resources = .{
         .memory = &memory,
-        .aof = .{ .ptr = &aof, .append_bytes = appendAOFBytes },
+        .aof = .{ .ptr = &aof, .append_bytes = appendAOFBytes, .commit = commitAOF },
         .logger = &logger,
         .agent = &agent,
         .metrics = &metrics,
@@ -321,7 +323,8 @@ Mutating commands:
 1. pre-encode the AOF record,
 2. mutate storage,
 3. append the prepared persistence bytes,
-4. clear the process-running flag if AOF append fails.
+4. clear the process-running flag if AOF append fails,
+5. release the mutation lock and wait in `commit` until the record is durable.
 
 ## `Memory`
 
@@ -387,15 +390,21 @@ pub fn init(allocator: std.mem.Allocator, context: Context) !AOF
 pub fn appendCommand(self: *AOF, command: []const ZType) !void
 /// Writes and syncs pending bytes, retaining them for retry on failure.
 pub fn flush(self: *AOF) !void
-/// Replays into staged storage and installs the Fabric only after complete success.
-pub fn replay(self: *AOF) !void
+/// Returns the complete records for replay after removing a torn tail.
+pub fn recover(self: *AOF) ![]u8
 /// Rebuilds and atomically replaces the journal from a current storage snapshot.
 pub fn rewrite(self: *AOF) void
-/// Starts the recurring flush callback for the `.everysec` strategy.
+/// Starts the background flushing that `.everysec` and `.always` need.
 pub fn start(self: *AOF) !void
-/// Cancels flush work, joins rewrite, attempts a final flush, and closes owned resources.
+/// Ends background work and attempts the final flush.
+pub fn stop(self: *AOF) !void
+/// Calls `stop` if needed and closes owned resources.
 pub fn deinit(self: *AOF) void
 ```
+
+[processing/replay.zig](../src/server/processing/replay.zig) executes the
+recovered records against staged storage and installs the Fabric only after
+complete success, so the storage modules do not depend on command processing.
 
 `replay` builds a staging Memory/Fabric, applies all records there, and installs
 the new storage only after the complete journal succeeds. A malformed complete

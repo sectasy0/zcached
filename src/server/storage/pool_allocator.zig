@@ -7,6 +7,7 @@ const max_order_count = @bitSizeOf(usize) - min_block_log2 + 1;
 
 const FreeBlock = struct {
     next: ?*FreeBlock,
+    previous: ?*FreeBlock,
 };
 
 const Chunk = struct {
@@ -14,15 +15,23 @@ const Chunk = struct {
     allocation: []u8,
     alignment: std.mem.Alignment,
     root_log2: u6,
+    /// For each minimum-sized unit, the log2 size of the free block starting
+    /// there, or zero. Tells in constant time whether a buddy is free.
+    free_log2: []u8,
     allocated_blocks: usize = 0,
     shrinkable: bool,
     next: ?*Chunk,
 };
 
-/// A growable buddy allocator backed by fixed chunks from a debug allocator.
+/// A growable buddy allocator backed by fixed chunks from another allocator.
+/// Allocation and release take time independent of the number of blocks and chunks.
 pub const PoolAllocator = struct {
     backing: std.mem.Allocator,
     chunks: ?*Chunk = null,
+    /// The chunk of the initial capacity, which is never released.
+    initial_chunk: ?*Chunk = null,
+    /// Growth chunks by address divided by their size, to which they are aligned.
+    growth_chunks: std.AutoHashMapUnmanaged(usize, *Chunk) = .empty,
     growth_chunk_size: usize = 0,
     initial_capacity: usize = 0,
     total_capacity: usize = 0,
@@ -68,9 +77,9 @@ pub const PoolAllocator = struct {
         std.debug.assert(self.allocated_blocks == 0);
         while (self.chunks) |chunk| {
             self.chunks = chunk.next;
-            self.backing.rawFree(chunk.allocation, chunk.alignment, @returnAddress());
-            self.backing.destroy(chunk);
+            self.destroyChunk(chunk);
         }
+        self.growth_chunks.deinit(self.backing);
         self.* = undefined;
     }
 
@@ -88,20 +97,20 @@ pub const PoolAllocator = struct {
 
     fn chunkFor(self: *const PoolAllocator, pointer: [*]const u8) ?*Chunk {
         const address = @intFromPtr(pointer);
-        var candidate = self.chunks;
-        while (candidate) |chunk| : (candidate = chunk.next) {
-            if (address >= @intFromPtr(chunk.storage.ptr) and
-                address < @intFromPtr(chunk.storage.ptr) + chunk.storage.len)
-            {
-                return chunk;
-            }
+        if (self.initial_chunk) |chunk| {
+            if (address -% @intFromPtr(chunk.storage.ptr) < chunk.storage.len) return chunk;
         }
-        return null;
+        if (self.growth_chunks.size == 0) return null;
+        return self.growth_chunks.get(address / self.growth_chunk_size);
     }
 
     fn addChunk(self: *PoolAllocator, capacity: usize, shrinkable: bool) !void {
+        if (shrinkable) try self.growth_chunks.ensureUnusedCapacity(self.backing, 1);
         const chunk = try self.backing.create(Chunk);
         errdefer self.backing.destroy(chunk);
+        const free_log2 = try self.backing.alloc(u8, capacity >> min_block_log2);
+        errdefer self.backing.free(free_log2);
+        @memset(free_log2, 0);
 
         const alignment_bytes = @min(capacity, self.max_chunk_alignment);
         const alignment = std.mem.Alignment.fromByteUnits(alignment_bytes);
@@ -117,6 +126,7 @@ pub const PoolAllocator = struct {
             .allocation = allocation[0..allocation_size],
             .alignment = alignment,
             .root_log2 = @intCast(std.math.log2_int(usize, capacity)),
+            .free_log2 = free_log2,
             .shrinkable = shrinkable,
             .next = self.chunks,
         };
@@ -132,7 +142,12 @@ pub const PoolAllocator = struct {
             }
         }
         self.chunks = chunk;
-        self.pushBlock(@ptrCast(@alignCast(ptr)), chunk.root_log2);
+        if (shrinkable) {
+            self.growth_chunks.putAssumeCapacityNoClobber(@intFromPtr(ptr) / capacity, chunk);
+        } else {
+            self.initial_chunk = chunk;
+        }
+        self.pushBlock(chunk, @ptrCast(@alignCast(ptr)), chunk.root_log2);
         self.total_capacity += capacity;
         if (shrinkable) self.last_growth_ns = runtime_io.timestampNanoseconds();
     }
@@ -150,82 +165,64 @@ pub const PoolAllocator = struct {
         return log2 - min_block_log2;
     }
 
-    fn pushBlock(self: *PoolAllocator, block: *FreeBlock, log2: u6) void {
-        const slot = &self.free_lists[index(log2)];
-        block.next = slot.*;
-        slot.* = block;
+    fn freeLog2(chunk: *Chunk, block: *FreeBlock) *u8 {
+        return &chunk.free_log2[(@intFromPtr(block) - @intFromPtr(chunk.storage.ptr)) >> min_block_log2];
     }
 
-    fn popBlock(self: *PoolAllocator, log2: u6) ?*FreeBlock {
-        const slot = &self.free_lists[index(log2)];
-        const block = slot.* orelse return null;
-        slot.* = block.next;
-        return block;
+    fn pushBlock(self: *PoolAllocator, chunk: *Chunk, block: *FreeBlock, log2: u6) void {
+        const head = &self.free_lists[index(log2)];
+        block.* = .{ .next = head.*, .previous = null };
+        if (head.*) |next| next.previous = block;
+        head.* = block;
+        freeLog2(chunk, block).* = log2;
     }
 
-    fn removeBlock(self: *PoolAllocator, target: *FreeBlock, log2: u6) bool {
-        var link = &self.free_lists[index(log2)];
-        while (link.*) |block| {
-            if (block == target) {
-                link.* = block.next;
-                return true;
-            }
-            link = &block.next;
-        }
-        return false;
+    fn removeBlock(self: *PoolAllocator, chunk: *Chunk, block: *FreeBlock, log2: u6) void {
+        std.debug.assert(freeLog2(chunk, block).* == log2);
+        if (block.previous) |previous| previous.next = block.next else self.free_lists[index(log2)] = block.next;
+        if (block.next) |next| next.previous = block.previous;
+        freeLog2(chunk, block).* = 0;
     }
 
     fn allocateBlock(self: *PoolAllocator, wanted: u6) ?[*]u8 {
-        var available = wanted;
-        while (available < max_order_count and self.free_lists[index(available)] == null) : (available += 1) {}
-        if (available == max_order_count) return null;
+        const block, var available = for (self.free_lists[index(wanted)..], wanted..) |head, log2| {
+            if (head) |block| break .{ block, @as(u6, @intCast(log2)) };
+        } else return null;
 
-        const block = self.popBlock(available).?;
+        const chunk = self.chunkFor(@ptrCast(block)).?;
+        self.removeBlock(chunk, block, available);
         while (available > wanted) {
             available -= 1;
             const buddy: *FreeBlock = @ptrFromInt(@intFromPtr(block) + (@as(usize, 1) << available));
-            self.pushBlock(buddy, available);
+            self.pushBlock(chunk, buddy, available);
         }
-        const chunk = self.chunkFor(@ptrCast(block)).?;
         chunk.allocated_blocks += 1;
         self.used_capacity += @as(usize, 1) << wanted;
         self.allocated_blocks += 1;
         return @ptrCast(block);
     }
 
-    fn releaseBlock(self: *PoolAllocator, pointer: [*]u8, log2: u6) void {
-        const chunk = self.chunkFor(pointer).?;
-        var block = @intFromPtr(pointer);
+    fn releaseBlock(self: *PoolAllocator, chunk: *Chunk, pointer: [*]u8, log2: u6) void {
+        const base = @intFromPtr(chunk.storage.ptr);
+        var offset = @intFromPtr(pointer) - base;
         var current = log2;
-        while (current < chunk.root_log2) {
-            const buddy_address = (block - @intFromPtr(chunk.storage.ptr)) ^ (@as(usize, 1) << current);
-            const buddy: *FreeBlock = @ptrFromInt(@intFromPtr(chunk.storage.ptr) + buddy_address);
-            if (!self.removeBlock(buddy, current)) break;
-            block = @min(block, @intFromPtr(buddy));
-            current += 1;
+        while (current < chunk.root_log2) : (current += 1) {
+            const buddy_offset = offset ^ (@as(usize, 1) << current);
+            const buddy: *FreeBlock = @ptrFromInt(base + buddy_offset);
+            if (freeLog2(chunk, buddy).* != current) break;
+            self.removeBlock(chunk, buddy, current);
+            offset = @min(offset, buddy_offset);
         }
-        self.pushBlock(@ptrFromInt(block), current);
+        self.pushBlock(chunk, @ptrFromInt(base + offset), current);
         chunk.allocated_blocks -= 1;
         self.used_capacity -= @as(usize, 1) << log2;
         self.allocated_blocks -= 1;
     }
 
-    fn removeChunk(self: *PoolAllocator, chunk: *Chunk) bool {
-        if (!chunk.shrinkable or chunk.allocated_blocks != 0) return false;
-        if (!self.removeBlock(@ptrCast(@alignCast(chunk.storage.ptr)), chunk.root_log2)) return false;
-
-        var link = &self.chunks;
-        while (link.*) |candidate| {
-            if (candidate == chunk) {
-                link.* = chunk.next;
-                break;
-            }
-            link = &candidate.next;
-        }
-        self.total_capacity -= chunk.storage.len;
+    fn destroyChunk(self: *PoolAllocator, chunk: *Chunk) void {
         self.backing.rawFree(chunk.allocation, chunk.alignment, @returnAddress());
+        self.backing.free(chunk.free_log2);
         self.backing.destroy(chunk);
-        return true;
     }
 
     pub fn maybeShrink(self: *PoolAllocator, now_ns: i96) void {
@@ -249,14 +246,20 @@ pub const PoolAllocator = struct {
         const minimum = @max(self.initial_capacity, @as(usize, @intFromFloat(
             @as(f64, @floatFromInt(self.total_capacity)) * (1.0 - self.shrink_factor),
         )));
-        var chunk = self.chunks;
-        while (chunk) |candidate| {
-            const next = candidate.next;
+        var link = &self.chunks;
+        while (link.*) |chunk| {
             if (self.total_capacity <= minimum) break;
-            if (candidate.shrinkable and self.total_capacity - candidate.storage.len >= minimum) {
-                _ = self.removeChunk(candidate);
+            if (!chunk.shrinkable or chunk.allocated_blocks != 0 or
+                self.total_capacity - chunk.storage.len < minimum)
+            {
+                link = &chunk.next;
+                continue;
             }
-            chunk = next;
+            link.* = chunk.next;
+            self.removeBlock(chunk, @ptrCast(@alignCast(chunk.storage.ptr)), chunk.root_log2);
+            _ = self.growth_chunks.remove(@intFromPtr(chunk.storage.ptr) / self.growth_chunk_size);
+            self.total_capacity -= chunk.storage.len;
+            self.destroyChunk(chunk);
         }
     }
 };
@@ -307,10 +310,8 @@ fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_le
 
 fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
     const self: *PoolAllocator = @ptrCast(@alignCast(context));
-    if (!self.contains(memory.ptr)) {
-        self.backing.rawFree(memory, alignment, ret_addr);
-        return;
-    }
-    self.releaseBlock(memory.ptr, PoolAllocator.blockLog2(memory.len, alignment).?);
+    const chunk = self.chunkFor(memory.ptr) orelse
+        return self.backing.rawFree(memory, alignment, ret_addr);
+    self.releaseBlock(chunk, memory.ptr, PoolAllocator.blockLog2(memory.len, alignment).?);
     self.maybeShrink(runtime_io.timestampNanoseconds());
 }

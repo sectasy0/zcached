@@ -6,11 +6,42 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
 
 jobs:
+  version:
+    name: Check the tag against src/version.zig
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # build.zig checks that build.zig.zon has the same version. A suffix such as
+      # v1.0.0-rc.1 marks a prerelease of that version.
+      - name: Compare versions
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^pub const string = "\(.*\)";$/\1/p' src/version.zig)"
+          [[ -n "$version" ]]
+          if [[ "$TAG" != "v$version" && "$TAG" != "v$version-"* ]]; then
+            echo "Tag $TAG does not match version $version in src/version.zig" >&2
+            exit 1
+          fi
+
+  tests:
+    needs: version
+    uses: ./.github/workflows/zcached-tests.yml
+
+  e2e:
+    needs: version
+    uses: ./.github/workflows/zcached-e2e.yml
+
   package:
     name: Package ${{ matrix.os }}
+    needs: [tests, e2e]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -33,7 +64,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Zig
         uses: ./.github/actions/install
@@ -46,12 +77,13 @@ jobs:
         if: runner.os == 'macOS'
         run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
+      # The baseline CPU keeps archives usable on machines older than the runner.
       - name: Build plain release
-        run: zig build ${{ matrix.target }} -Doptimize=ReleaseFast
+        run: zig build ${{ matrix.target }} -Dcpu=baseline -Doptimize=fast
 
       - name: Build TLS release
         if: runner.os != 'macOS'
-        run: zig build ${{ matrix.target }} -Dtls-enabled=true -Doptimize=ReleaseFast
+        run: zig build ${{ matrix.target }} -Dcpu=baseline -Dtls-enabled=true -Doptimize=fast
 
       - name: Build TLS release
         if: runner.os == 'macOS'
@@ -59,20 +91,20 @@ jobs:
           OPENSSL_DIR="$(brew --prefix openssl)"
           [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
           export OPENSSL_DIR
-          zig build -Dtls-enabled=true -Doptimize=ReleaseFast
+          zig build -Dcpu=baseline -Dtls-enabled=true -Doptimize=fast
 
       - name: Create release archives
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          staging="${RUNNER_TEMP}/zcached-${{ github.ref_name }}-${{ matrix.os }}"
+          staging="${RUNNER_TEMP}/zcached-${TAG}-${{ matrix.os }}"
           mkdir -p "$staging/include" "$staging/lib" "$staging/examples"
           cp zig-out/bin/zcached "$staging/"
           cp zig-out/bin/zcached_tls "$staging/"
           cp zig-out/bin/zcached-cli "$staging/"
           cp zig-out/include/zcached.h "$staging/include/"
-          cp zig-out/lib/libzcached-1.0.0.a "$staging/lib/"
+          cp zig-out/lib/libzcached-*.a "$staging/lib/"
           cp -a zig-out/lib/libzcached*.so* "$staging/lib/" 2>/dev/null || true
           cp -a zig-out/lib/libzcached*.dylib "$staging/lib/" 2>/dev/null || true
           cp examples/capi.c "$staging/examples/"
@@ -86,11 +118,11 @@ jobs:
             openssl_library_flags=(-L"$OPENSSL_DIR/lib")
           fi
           cc -std=c11 -I"$staging/include" "${openssl_library_flags[@]}" \
-            "$staging/examples/capi.c" "$staging/lib/libzcached-1.0.0.a" \
+            "$staging/examples/capi.c" "$staging"/lib/libzcached-*.a \
             -lssl -lcrypto -o "$staging/capi-smoke"
           rm "$staging/capi-smoke"
 
-          archive="zcached-${{ github.ref_name }}-${{ matrix.os }}.tar.gz"
+          archive="zcached-${TAG}-${{ matrix.os }}.tar.gz"
           tar -C "$staging" -czf "$archive" .
 
       - name: Create Windows archive
@@ -98,24 +130,25 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $staging = Join-Path $env:RUNNER_TEMP "zcached-${{ github.ref_name }}-${{ matrix.os }}"
+          $staging = Join-Path $env:RUNNER_TEMP "zcached-$env:TAG-${{ matrix.os }}"
           New-Item -ItemType Directory -Force $staging, "$staging\include", "$staging\lib", "$staging\examples", "$staging\docs" | Out-Null
           Copy-Item zig-out\bin\zcached.exe, zig-out\bin\zcached_tls.exe, zig-out\bin\zcached-cli.exe $staging
           Copy-Item zig-out\bin\zcached.dll $staging
           Copy-Item zig-out\include\zcached.h "$staging\include"
-          Copy-Item zig-out\lib\libzcached-1.0.0.lib "$staging\lib"
+          Copy-Item zig-out\lib\libzcached-*.lib "$staging\lib"
           Copy-Item zig-out\lib\zcached.lib "$staging\lib"
           Copy-Item examples\capi.c "$staging\examples"
           Copy-Item docs "$staging\docs" -Recurse
           Copy-Item README.md, LICENSE, zcached.conf.zon, CHANGELOG.md $staging
+          $library = (Get-Item "$staging\lib\libzcached-*.lib").FullName
           zig cc ${{ matrix.cc_target }} -std=c11 -I"$staging\include" "$staging\examples\capi.c" `
-            "$staging\lib\libzcached-1.0.0.lib" -lws2_32 -lmswsock -o "$staging\capi-smoke.exe"
+            $library -lws2_32 -lmswsock -o "$staging\capi-smoke.exe"
           Remove-Item "$staging\capi-smoke.exe"
-          $archive = "zcached-${{ github.ref_name }}-${{ matrix.os }}.zip"
+          $archive = "zcached-$env:TAG-${{ matrix.os }}.zip"
           Compress-Archive -Path "$staging\*" -DestinationPath $archive -Force
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: zcached-${{ matrix.os }}
           path: zcached-${{ github.ref_name }}-${{ matrix.os }}.*
@@ -125,10 +158,12 @@ jobs:
     name: Publish GitHub release
     needs: package
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: zcached-*
           path: dist
@@ -146,13 +181,24 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" dist/* --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "${{ github.ref_name }}" \
+            prerelease=()
+            [[ "$TAG" != *-* ]] || prerelease=(--prerelease)
+            gh release create "$TAG" \
               --verify-tag \
-              --title "zcached ${{ github.ref_name }}" \
+              --title "zcached $TAG" \
+              "${prerelease[@]}" \
               dist/*
           fi
+
+  image:
+    needs: release
+    uses: ./.github/workflows/publish-image.yml
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

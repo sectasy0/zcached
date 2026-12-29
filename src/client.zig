@@ -6,6 +6,7 @@
 const std = @import("std");
 const protocol = @import("protocol/types.zig");
 const Deserializer = @import("protocol/deserializer.zig").Deserializer;
+const framing = @import("protocol/frame.zig");
 const fixed_buffer_stream = @import("protocol/fixed_buffer_stream.zig");
 const Parser = @import("protocol/serializer.zig").SerializerT(fixed_buffer_stream.FixedBufferStream.Reader);
 const tls = @import("client_tls.zig");
@@ -105,6 +106,40 @@ pub const Response = struct {
     }
 };
 
+/// Request bytes that may be sent while nobody receives. Smaller than the default
+/// socket buffers of every supported system.
+const unattended_bytes = 16 * 1024;
+/// Request bytes sent between two looks at the received replies.
+const batch_bytes = 64 * 1024;
+
+/// Receives raw bytes until it is canceled or the stream ends.
+const Receiver = struct {
+    io: std.Io,
+    socket: std.Io.net.Stream,
+    mutex: std.Io.Mutex = .init,
+    /// Received bytes that the client has not taken yet, protected by `mutex`.
+    bytes: std.array_list.Managed(u8),
+
+    fn run(self: *Receiver) anyerror!void {
+        var buffer: [16 * 1024]u8 = undefined;
+        while (true) {
+            const count = try readPlain(self.io, self.socket, &buffer, .none);
+            if (count == 0) return;
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            try self.bytes.appendSlice(buffer[0..count]);
+        }
+    }
+
+    /// Replaces the contents of `output` with the bytes received since the last call.
+    fn take(self: *Receiver, output: *std.array_list.Managed(u8)) void {
+        output.clearRetainingCapacity();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        std.mem.swap(std.array_list.Managed(u8), &self.bytes, output);
+    }
+};
+
 pub const Client = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -115,6 +150,10 @@ pub const Client = struct {
     options: Options,
     tls_context: ?tls.Context = null,
     incoming: std.array_list.Managed(u8),
+    /// Length of the prefix of `incoming` that has been decoded.
+    consumed: usize = 0,
+    /// Boundary search for the first response that has not been decoded.
+    scanner: framing.Scanner = .{},
     closed: bool = false,
 
     pub fn connect(
@@ -189,34 +228,104 @@ pub const Client = struct {
     fn pipelineConnected(self: *Client, requests: []const Request) ![]Response {
         if (self.socket == null) return error.ConnectionClosed;
 
-        for (requests) |request| {
-            const frame = encodeRequest(self.allocator, request) catch |err| {
-                self.failConnection();
-                return err;
-            };
-            defer self.allocator.free(frame);
-            self.writeAll(frame) catch |err| {
-                self.failConnection();
-                return err;
-            };
-        }
+        // After a failure, replies can no longer be matched to their requests.
+        errdefer self.failConnection();
 
-        var responses = try self.allocator.alloc(Response, requests.len);
+        const responses = try self.allocator.alloc(Response, requests.len);
         var complete: usize = 0;
         errdefer {
             for (responses[0..complete]) |*response| response.deinit();
             self.allocator.free(responses);
         }
-        for (responses) |*response| {
-            const frame = self.readFrame() catch |err| {
-                self.failConnection();
-                return err;
-            };
-            defer self.allocator.free(frame);
-            response.* = try decodeResponse(self.allocator, frame);
-            complete += 1;
+
+        var outgoing = std.array_list.Managed(u8).init(self.allocator);
+        defer outgoing.deinit();
+        var encoded: usize = 0;
+        while (encoded < requests.len and outgoing.items.len <= unattended_bytes) : (encoded += 1)
+            try appendRequest(&outgoing, requests[encoded]);
+
+        // The server answers a request before reading the next one, and stops reading
+        // while its replies are not received. One request, or a few that fit into the
+        // socket buffers, can be sent regardless; more need a receiver on the side.
+        if (requests.len == 1 or outgoing.items.len <= unattended_bytes) {
+            try self.writeAll(outgoing.items);
+        } else {
+            try self.sendWhileReceiving(requests[encoded..], &outgoing, responses, &complete);
+        }
+        while (complete < responses.len) {
+            try self.takeResponses(responses, &complete);
+            if (complete < responses.len) try self.receive();
         }
         return responses;
+    }
+
+    /// Sends `outgoing` and the remaining requests while a concurrent task receives.
+    /// The task only moves raw bytes: the TLS session and the decoder stay with the
+    /// caller, which picks the bytes up after every batch it has sent.
+    fn sendWhileReceiving(
+        self: *Client,
+        remaining: []const Request,
+        outgoing: *std.array_list.Managed(u8),
+        responses: []Response,
+        complete: *usize,
+    ) !void {
+        const socket = self.socket orelse return error.ConnectionClosed;
+        var receiver: Receiver = .{ .io = self.io, .socket = socket, .bytes = .init(self.allocator) };
+        defer receiver.bytes.deinit();
+        // Without concurrency, a pipeline that fills the socket buffers ends in a write timeout.
+        var task: ?std.Io.Future(anyerror!void) = self.io.concurrent(Receiver.run, .{&receiver}) catch null;
+        defer if (task) |*running| running.cancel(self.io) catch {};
+
+        var received = std.array_list.Managed(u8).init(self.allocator);
+        defer received.deinit();
+        var records = std.array_list.Managed(u8).init(self.allocator);
+        defer records.deinit();
+        var encoded: usize = 0;
+        while (outgoing.items.len != 0) {
+            const deadline = timeout(self.io, self.options.write_timeout_ms);
+            if (self.tls_context) |*context| {
+                records.clearRetainingCapacity();
+                try context.seal(outgoing.items, &records);
+                try writePlain(self.io, socket, records.items, deadline);
+            } else try writePlain(self.io, socket, outgoing.items, deadline);
+
+            receiver.take(&received);
+            try self.accept(received.items);
+            try self.takeResponses(responses, complete);
+
+            outgoing.clearRetainingCapacity();
+            while (encoded < remaining.len and outgoing.items.len < batch_bytes) : (encoded += 1)
+                try appendRequest(outgoing, remaining[encoded]);
+        }
+
+        const outcome = if (task) |*running| running.cancel(self.io) else {};
+        task = null;
+        receiver.take(&received);
+        try self.accept(received.items);
+        try self.takeResponses(responses, complete);
+        if (complete.* < responses.len) outcome catch |err| if (err != error.Canceled) return err;
+    }
+
+    /// Adds bytes read from the socket to `incoming`, decrypting them if necessary.
+    fn accept(self: *Client, bytes: []const u8) !void {
+        self.discardConsumed();
+        if (self.tls_context) |*context| return context.open(bytes, &self.incoming);
+        try self.incoming.appendSlice(bytes);
+    }
+
+    /// Decodes the complete replies in `incoming`.
+    fn takeResponses(self: *Client, responses: []Response, complete: *usize) !void {
+        while (complete.* < responses.len) : (complete.* += 1) {
+            const pending = self.incoming.items[self.consumed..];
+            const length = self.scanner.scan(pending) orelse {
+                if (pending.len > self.options.max_response_bytes) return error.ResponseTooLarge;
+                return;
+            };
+            if (length > self.options.max_response_bytes) return error.ResponseTooLarge;
+            responses[complete.*] = try decodeResponse(self.allocator, pending[0..length]);
+            self.scanner = .{};
+            self.consumed += length + 1;
+        }
     }
 
     pub fn ping(self: *Client) !Response {
@@ -462,51 +571,35 @@ pub const Client = struct {
     fn writeAll(self: *Client, bytes: []const u8) !void {
         const socket = self.socket orelse return error.ConnectionClosed;
         const deadline = timeout(self.io, self.options.write_timeout_ms);
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            if (self.tls_context) |*context| {
-                offset += try context.write(socket, bytes[offset..], deadline);
-                continue;
-            }
-            const vectors = [_][]const u8{bytes[offset..]};
-            const written = try (try self.io.operateTimeout(.{ .net_write = .{
-                .socket_handle = socket.socket.handle,
-                .data = &vectors,
-                .splat = 1,
-            } }, deadline)).net_write;
-            if (written == 0) return error.ConnectionClosed;
-            offset += written;
-        }
+        if (self.tls_context) |*context| {
+            var offset: usize = 0;
+            while (offset < bytes.len) offset += try context.write(socket, bytes[offset..], deadline);
+        } else try writePlain(self.io, socket, bytes, deadline);
     }
 
-    fn readFrame(self: *Client) ![]u8 {
+    /// Waits for more bytes and appends them to `incoming`.
+    fn receive(self: *Client) !void {
         const socket = self.socket orelse return error.ConnectionClosed;
-        while (true) {
-            if (std.mem.indexOfScalar(u8, self.incoming.items, '\x03')) |index| {
-                if (index > self.options.max_response_bytes) return error.ResponseTooLarge;
-                const frame = try self.allocator.dupe(u8, self.incoming.items[0..index]);
-                const consumed = index + 1;
-                std.mem.copyForwards(u8, self.incoming.items, self.incoming.items[consumed..]);
-                self.incoming.shrinkRetainingCapacity(self.incoming.items.len - consumed);
-                return frame;
-            }
+        self.discardConsumed();
+        const before = self.incoming.items.len;
+        try self.incoming.resize(before + self.options.read_chunk_bytes);
+        errdefer self.incoming.shrinkRetainingCapacity(before);
+        const deadline = timeout(self.io, self.options.read_timeout_ms);
+        const read = if (self.tls_context) |*context|
+            try context.read(socket, self.incoming.items[before..], deadline)
+        else
+            try readPlain(self.io, socket, self.incoming.items[before..], deadline);
+        if (read == 0) return error.ConnectionClosed;
+        self.incoming.shrinkRetainingCapacity(before + read);
+    }
 
-            if (self.incoming.items.len > self.options.max_response_bytes)
-                return error.ResponseTooLarge;
-
-            const before = self.incoming.items.len;
-            try self.incoming.resize(before + self.options.read_chunk_bytes);
-            const deadline = timeout(self.io, self.options.read_timeout_ms);
-            const read = (if (self.tls_context) |*context|
-                context.read(socket, self.incoming.items[before..], deadline)
-            else
-                readPlain(self.io, socket, self.incoming.items[before..], deadline)) catch |err| {
-                self.incoming.shrinkRetainingCapacity(before);
-                return err;
-            };
-            self.incoming.shrinkRetainingCapacity(before + read);
-            if (read == 0) return error.ConnectionClosed;
-        }
+    /// Removes decoded replies from the front of `incoming`.
+    fn discardConsumed(self: *Client) void {
+        if (self.consumed == 0) return;
+        const pending = self.incoming.items.len - self.consumed;
+        std.mem.copyForwards(u8, self.incoming.items, self.incoming.items[self.consumed..]);
+        self.incoming.shrinkRetainingCapacity(pending);
+        self.consumed = 0;
     }
 
     fn failConnection(self: *Client) void {
@@ -611,6 +704,8 @@ pub const Client = struct {
             self.socket = null;
         }
         self.incoming.clearRetainingCapacity();
+        self.consumed = 0;
+        self.scanner = .{};
     }
 };
 
@@ -623,7 +718,11 @@ fn connectTimed(io: std.Io, address: *const std.Io.net.IpAddress, milliseconds: 
     };
     var futures: [2]Result = undefined;
     var select = std.Io.Select(Result).init(io, &futures);
-    defer select.cancelDiscard();
+    // Both tasks may finish together; a connection that lost the race must be closed.
+    defer while (select.cancel()) |late| switch (late) {
+        .connected => |result| if (result) |stream| stream.close(io) else |_| {},
+        .deadline => {},
+    };
     try select.concurrent(.connected, connectPlain, .{ io, address });
     try select.concurrent(.deadline, std.Io.sleep, .{ io, .fromMilliseconds(milliseconds), .awake });
     return switch (try select.await()) {
@@ -637,6 +736,20 @@ fn connectTimed(io: std.Io, address: *const std.Io.net.IpAddress, milliseconds: 
 
 fn connectPlain(io: std.Io, address: *const std.Io.net.IpAddress) !std.Io.net.Stream {
     return address.connect(io, .{ .mode = .stream });
+}
+
+fn writePlain(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, deadline: std.Io.Timeout) !void {
+    var offset: usize = 0;
+    while (offset < bytes.len) {
+        const vectors = [_][]const u8{bytes[offset..]};
+        const written = try (try io.operateTimeout(.{ .net_write = .{
+            .socket_handle = socket.socket.handle,
+            .data = &vectors,
+            .splat = 1,
+        } }, deadline)).net_write;
+        if (written == 0) return error.ConnectionClosed;
+        offset += written;
+    }
 }
 
 fn readPlain(io: std.Io, socket: std.Io.net.Stream, buffer: []u8, deadline: std.Io.Timeout) !usize {
@@ -673,15 +786,19 @@ fn deinitOptions(allocator: std.mem.Allocator, options: *Options) void {
 }
 
 pub fn encodeRequest(allocator: std.mem.Allocator, request: Request) ![]u8 {
-    if (request.command.len == 0) return error.InvalidRequest;
-
     var output = std.array_list.Managed(u8).init(allocator);
     errdefer output.deinit();
-    try output.print("*{d}\r\n", .{request.arguments.len + 1});
-    try Deserializer.write(&output, .{ .str = request.command });
-    for (request.arguments) |argument| try Deserializer.write(&output, argument);
-    try output.append('\x03');
+    try appendRequest(&output, request);
     return output.toOwnedSlice();
+}
+
+fn appendRequest(output: *std.array_list.Managed(u8), request: Request) !void {
+    if (request.command.len == 0) return error.InvalidRequest;
+
+    try output.print("*{d}\r\n", .{request.arguments.len + 1});
+    try Deserializer.write(output, .{ .str = request.command });
+    for (request.arguments) |argument| try Deserializer.write(output, argument);
+    try output.append(framing.DELIMITER);
 }
 
 pub fn decodeResponse(allocator: std.mem.Allocator, frame: []const u8) !Response {

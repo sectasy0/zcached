@@ -230,12 +230,12 @@ test "ASAVE returns immediately and serializes background saves" {
     while (fixture.memory.?.isSaveInProgress() and runtime_io.timestampNanoseconds() < limit)
         try runtime_io.get().sleep(.fromMilliseconds(10), .awake);
     try std.testing.expect(!fixture.memory.?.isSaveInProgress());
-    try std.testing.expect(fixture.memory.?.last_save.load(.monotonic) > 0);
+    try std.testing.expect(fixture.memory.?.persister.last_save.load(.monotonic) > 0);
 
     const filename = try std.fmt.allocPrint(
         allocator,
         "{s}/dump_{d}.zcpf",
-        .{ path, fixture.memory.?.last_save.load(.monotonic) },
+        .{ path, fixture.memory.?.persister.last_save.load(.monotonic) },
     );
     defer allocator.free(filename);
     const file = try fs.cwd().openFile(filename, .{});
@@ -518,4 +518,88 @@ test "GET serializes stored values directly into the connection output" {
     try fixture.memory.?.putExpiring("key", .{ .str = "value" }, 1);
     processor.process(&connection, @constCast("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"));
     try std.testing.expectEqualStrings("-NOT_FOUND\r\n\x03", connection.tx_accumulator.items);
+}
+
+fn expectExchange(fixture: *ContextFixture, request: []const u8, expected: []const u8) !void {
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, fixture.context());
+    defer processor.deinit();
+    try connection.accumulator.appendSlice(request);
+    processor.deframe(&connection);
+    try std.testing.expectEqualStrings(expected, connection.tx_accumulator.items);
+    try std.testing.expect(!connection.hasUnread());
+}
+
+test "a stored value containing a complete frame is not executed" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const payload = "a\x03*1\r\n$5\r\nFLUSH\r\n\x03z";
+    try fixture.memory.?.put("existing", .{ .int = 1 });
+
+    const bulk = std.fmt.comptimePrint("${d}\r\n{s}\r\n", .{ payload.len, payload });
+    try expectExchange(&fixture, "*3\r\n$3\r\nSET\r\n$4\r\nuser\r\n" ++ bulk ++ "\x03" ++
+        "*2\r\n$3\r\nGET\r\n$4\r\nuser\r\n\x03", "+OK\r\n\x03" ++ bulk ++ "\x03");
+    try std.testing.expectEqual(@as(i64, 2), fixture.memory.?.size());
+}
+
+test "bytes after the command value reject the whole frame" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    try expectExchange(&fixture, "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:1\r\nextra\x03", "-UNPROCESSABLE\r\n\x03");
+    try std.testing.expectError(error.NotFound, fixture.memory.?.get("key"));
+}
+
+/// Encodes an empty array wrapped in `depth - 1` single-element arrays.
+fn nestedArrays(comptime depth: usize) *const [depth * 4]u8 {
+    const levels: [depth][4]u8 = @splat("*1\r\n".*);
+    const outer: [depth * 4]u8 = @bitCast(levels);
+    const result = outer[0 .. (depth - 1) * 4].* ++ "*0\r\n".*;
+    return &result;
+}
+
+test "nesting is limited before it can exhaust a fiber stack" {
+    const MAX_DEPTH = @import("../../protocol/serializer.zig").MAX_DEPTH;
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    // The command array is the first level.
+    const deepest = comptime nestedArrays(MAX_DEPTH - 1);
+    try expectExchange(&fixture, "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n" ++ deepest ++ "\x03" ++
+        "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03", "+OK\r\n\x03" ++ deepest ++ "\x03");
+    try expectExchange(&fixture, "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n*1\r\n" ++ deepest ++ "\x03", "-UNPROCESSABLE\r\n\x03");
+    try expectExchange(&fixture, comptime nestedArrays(100_000) ++ "\x03", "-UNPROCESSABLE\r\n\x03");
+}
+
+test "appending a line break to a simple string keeps its reply framed" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    try expectExchange(&fixture, "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n+ab\r\n\x03" ++
+        "*3\r\n$6\r\nAPPEND\r\n$3\r\nkey\r\n$5\r\n\r\n\x03:1\r\n\x03" ++
+        "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03", "+OK\r\n\x03:7\r\n\x03$7\r\nab\r\n\x03:1\r\n\x03");
+}
+
+test "a large request does not pin parser memory" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    fixture.config.log_network_payloads = false;
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, fixture.context());
+    defer processor.deinit();
+
+    // Every element needs its own space in the parsed array.
+    const count = 50_000;
+    var request: std.array_list.Managed(u8) = .init(std.testing.allocator);
+    defer request.deinit();
+    try request.print("*{d}\r\n", .{count});
+    for (0..count) |_| try request.appendSlice(":1\r\n");
+    processor.process(&connection, request.items);
+    try std.testing.expect(processor.protocol.serializer.arena.queryCapacity() <= 64 * 1024);
 }

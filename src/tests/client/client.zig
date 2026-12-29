@@ -329,3 +329,149 @@ test "TLS and reconnect options are validated before connecting" {
         }),
     );
 }
+
+test "delimiter bytes inside values do not split requests or replies" {
+    const payload = "a\x03*1\r\n$5\r\nFLUSH\r\n\x03z";
+    const encoded = std.fmt.comptimePrint("${d}\r\n{s}\r\n", .{ payload.len, payload });
+    const request = try zcached.encodeRequest(std.testing.allocator, .{
+        .command = "SET",
+        .arguments = &.{ .{ .str = "k" }, .{ .str = payload }, .{ .sstr = "x\r\n+y" } },
+    });
+    defer std.testing.allocator.free(request);
+    try std.testing.expectEqualStrings("*4\r\n$3\r\nSET\r\n$1\r\nk\r\n" ++ encoded ++ "$5\r\nx\r\n+y\r\n\x03", request);
+
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var listener = try listen(io);
+    defer listener.deinit(io);
+    var pair = try connectPair(io, &listener);
+    defer pair.client.deinit();
+    defer pair.peer.close(io);
+
+    var writer = pair.peer.writer(io, &.{});
+    try writer.interface.writeAll(encoded ++ "\x03" ++ pong_response);
+    var value = try pair.client.get("k");
+    defer value.deinit();
+    try std.testing.expectEqualStrings(payload, (try value.expectValue()).str);
+    var pong = try pair.client.ping();
+    defer pong.deinit();
+    try std.testing.expectEqualStrings("PONG", (try pong.expectValue()).sstr);
+}
+
+test "a malformed reply closes the connection instead of shifting later replies" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var listener = try listen(io);
+    defer listener.deinit(io);
+    var pair = try connectPair(io, &listener);
+    defer pair.client.deinit();
+    defer pair.peer.close(io);
+
+    var writer = pair.peer.writer(io, &.{});
+    try writer.interface.writeAll("?\r\n\x03" ++ "$5\r\nstale\r\n\x03");
+    if (pair.client.pipeline(&.{ .{ .command = "PING" }, .{ .command = "PING" } })) |_| {
+        return error.MalformedReplyAccepted;
+    } else |_| {}
+    try std.testing.expect(pair.client.socket == null);
+    try std.testing.expectEqual(@as(usize, 0), pair.client.incoming.items.len);
+}
+
+const large_reply = "$4096\r\n" ++ @as([4096]u8, @splat('v')) ++ "\r\n\x03";
+
+/// Answers every request before reading the next one, like the server does.
+fn replyLarge(io: Io, stream: Io.net.Stream, count: usize) !void {
+    var read_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    var writer = stream.writer(io, &.{});
+    for (0..count) |_| {
+        _ = try reader.interface.takeDelimiterInclusive('\x03');
+        try writer.interface.writeAll(large_reply);
+    }
+}
+
+fn expectLargePipeline(io: Io) !void {
+    var listener = try listen(io);
+    defer listener.deinit(io);
+    var pair = try connectPair(io, &listener);
+    defer pair.client.deinit();
+    defer pair.peer.close(io);
+    pair.client.options.write_timeout_ms = 3_000;
+
+    // Both directions exceed what the socket buffers hold.
+    const key: [1024]u8 = @splat('k');
+    const requests: [8_000]zcached.Request = @splat(.{ .command = "GET", .arguments = &.{.{ .str = &key }} });
+    var server = try io.concurrent(replyLarge, .{ io, pair.peer, requests.len + 1 });
+    defer server.cancel(io) catch {};
+    const responses = try pair.client.pipeline(&requests);
+    defer {
+        for (responses) |*response| response.deinit();
+        std.testing.allocator.free(responses);
+    }
+    for (responses) |response| try std.testing.expectEqual(@as(usize, 4096), (try response.expectValue()).str.len);
+
+    // The connection is still aligned with the requests.
+    var next = try pair.client.get("k");
+    defer next.deinit();
+    try std.testing.expectEqual(@as(usize, 4096), (try next.expectValue()).str.len);
+    try std.testing.expectEqual(pair.client.incoming.items.len, pair.client.consumed);
+    try server.await(io);
+}
+
+test "a pipeline larger than the socket buffers completes on the evented loop" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    try expectLargePipeline(backend.io());
+}
+
+test "a pipeline larger than the socket buffers completes on threads" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    try expectLargePipeline(std.testing.io);
+}
+
+test "a connection established together with the deadline is closed" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const Mock = struct {
+        threadlocal var base: Io = undefined;
+        threadlocal var opened: usize = 0;
+        threadlocal var closed: usize = 0;
+
+        fn connect(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            const socket = try base.vtable.netConnectIp(userdata, address, options);
+            opened += 1;
+            const previous = base.swapCancelProtection(.blocked);
+            defer _ = base.swapCancelProtection(previous);
+            base.sleep(.fromMilliseconds(30), .awake) catch unreachable;
+            return socket;
+        }
+
+        fn close(userdata: ?*anyopaque, sockets: []const Io.net.Socket) void {
+            closed += sockets.len;
+            base.vtable.netClose(userdata, sockets);
+        }
+    };
+    Mock.base = backend.io();
+    Mock.opened = 0;
+    Mock.closed = 0;
+    var listener = try listen(Mock.base);
+    defer listener.deinit(Mock.base);
+    var vtable = Mock.base.vtable.*;
+    vtable.netConnectIp = Mock.connect;
+    vtable.netClose = Mock.close;
+    try std.testing.expectError(error.Timeout, zcached.Client.connect(
+        std.testing.allocator,
+        .{ .userdata = Mock.base.userdata, .vtable = &vtable },
+        "127.0.0.1",
+        listener.socket.address.ip4.port,
+        null,
+        .{ .connect_timeout_ms = 5, .reconnect_attempts = 0 },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), Mock.opened);
+    try std.testing.expectEqual(@as(usize, 1), Mock.closed);
+}

@@ -68,8 +68,8 @@ See [commands.md](internals/commands.md) for the complete command contract and
 
 `SAVE` writes a timestamped snapshot; `ASAVE` schedules the same operation
 without blocking the command connection. `LASTSAVE` reports completion time.
-The newest valid snapshot is restored first and AOF is replayed afterward.
-An AOF baseline supersedes the snapshot. Legacy journals without a baseline
+An AOF that starts with a baseline supersedes snapshots. Otherwise the newest
+valid snapshot is restored first and the AOF is replayed afterward. Legacy journals without a baseline
 can replay mutations already present in a snapshot; heed the startup warning
 and verify restored data.
 
@@ -88,7 +88,7 @@ verify the returned process status is zero.
 Build the TLS variant and configure a PEM certificate and matching key:
 
 ```sh
-zig build -Dtls-enabled=true -Doptimize=ReleaseSafe
+zig build -Dtls-enabled=true -Doptimize=safe
 ```
 
 ```zon
@@ -135,8 +135,11 @@ cc -std=c11 -Izig-out/include examples/capi.c \
   zig-out/lib/libzcached-1.0.0.a -lssl -lcrypto -o capi-example
 ```
 
-Client connections are thread-affine: use one client per OS thread rather than
-sharing one handle across concurrent calls. Responses and pipelines have
+On macOS with Homebrew, add `-L"$(brew --prefix openssl)/lib"` so that the linker
+finds OpenSSL.
+
+Use one client per OS thread: a C handle works only on the thread that created
+it, and calls from another thread return `ZCACHED_RESULT_WRONG_THREAD`. Responses and pipelines have
 explicit caller-owned lifetimes documented in [client.md](internals/client.md).
 
 ## Monitoring and shutdown

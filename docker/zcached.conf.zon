@@ -1,0 +1,28 @@
+// Configuration used inside the container. The full list of settings is in zcached.conf.zon
+// at the root of the repository.
+.{
+    // Published ports are forwarded to the container's own address, so loopback is unreachable
+    // from outside. The host side decides who can connect: publish the port on 127.0.0.1, or
+    // enable .auth and .tls before publishing it on another interface.
+    .address = "0.0.0.0",
+    .port = 7556,
+    // Without .whitelist all addresses are allowed. Docker can replace client addresses with
+    // the address of its network gateway, so a list may not tell clients apart.
+    .auth = .{
+        .enabled = false,
+        .path = "/etc/zcached/auth.zon",
+    },
+    // /var/lib/zcached is the data volume and belongs to the unprivileged zcached user.
+    .aof = .{
+        .flush_strategy = .everysec,
+        .path = "/var/lib/zcached/appendonly.aof",
+    },
+    .snapshot = .{
+        .path = "/var/lib/zcached/snapshots",
+    },
+    .log = .{
+        .level = .info,
+        .path = "/var/lib/zcached/log/zcached.log",
+        .stdout = true,
+    },
+}

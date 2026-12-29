@@ -18,9 +18,9 @@ pub const Deserializer = struct {
         self.arena.deinit();
     }
 
-    /// Discards prior output while retaining arena capacity for reuse.
+    /// Discards prior output while retaining a bounded capacity for reuse.
     pub fn reset(self: *Deserializer) void {
-        _ = self.arena.reset(.retain_capacity);
+        _ = self.arena.reset(.{ .retain_with_limit = 64 * 1024 });
     }
 
     /// Encodes one value; the returned slice is borrowed until reset or deinit.
@@ -34,13 +34,13 @@ pub const Deserializer = struct {
     pub fn encodedLen(input: types.ZType) anyerror!usize {
         return switch (input) {
             .str => |text| addLengths(&.{ 5 + decimalLength(text.len), text.len }),
-            .sstr => |text| addLengths(&.{ 1, text.len, 2 }),
+            .sstr => |text| if (fitsSimpleString(text))
+                addLengths(&.{ 1, text.len, 2 })
+            else
+                encodedLen(.{ .str = text }),
             .int => |value| decimalLengthSigned(value) + 3,
-            .float => |value| blk: {
-                var buffer: [128]u8 = undefined;
-                const text = try std.fmt.bufPrint(&buffer, ",{d}\r\n", .{value});
-                break :blk text.len;
-            },
+            // Extreme magnitudes need more than 300 digits.
+            .float => |value| @intCast(std.fmt.count(",{d}\r\n", .{value})),
             .bool => 4,
             .null => 3,
             .array => |array| blk: {
@@ -72,6 +72,12 @@ pub const Deserializer = struct {
             },
             else => error.UnsuportedType,
         };
+    }
+
+    /// Simple strings are one non-empty line. Other text, for example after APPEND
+    /// adds a line break, must be sent as a length-prefixed bulk string.
+    fn fitsSimpleString(text: []const u8) bool {
+        return text.len != 0 and std.mem.indexOfAny(u8, text, "\r\n") == null;
     }
 
     fn addLengths(lengths: []const usize) !usize {
@@ -111,6 +117,7 @@ pub const Deserializer = struct {
                 try output.appendSlice("\r\n");
             },
             .sstr => |text| {
+                if (!fitsSimpleString(text)) return write(output, .{ .str = text });
                 try output.append('+');
                 try output.appendSlice(text);
                 try output.appendSlice("\r\n");

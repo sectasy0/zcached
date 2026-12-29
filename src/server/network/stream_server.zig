@@ -91,7 +91,7 @@ pub fn accept(self: *StreamServer, io: std.Io) std.Io.net.Server.AcceptError!Con
     const socket = try listener.accept(io);
     return .{
         .stream = .{ .io = io, .socket = socket },
-        .address = Address.fromIp(socket.socket.address),
+        .address = Address.fromIp(socket.socket.address).unmapped(),
     };
 }
 

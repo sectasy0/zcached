@@ -216,7 +216,7 @@
         <pre class="code-pane active" data-pane="build"><code><span class="comment"># Build optimized binaries</span>
 <span class="prompt">git clone</span> https://github.com/sectasy0/zcached
 <span class="prompt">cd</span> zcached
-<span class="prompt">zig build</span> -Doptimize=ReleaseFast
+<span class="prompt">zig build</span> -Doptimize=fast
 
 <span class="comment"># Run and connect</span>
 <span class="prompt">./zig-out/bin/zcached</span>
@@ -227,7 +227,7 @@
 <span class="comment"># Talk to port 7556</span>
 <span class="prompt">zcached-cli</span> --host 127.0.0.1 PING
 
-<span class="comment"># Persist /var/lib/zcached in production</span></code></pre>
+<span class="comment"># Data is kept in the zcached-data volume</span></code></pre>
         <pre class="code-pane" data-pane="auth"><code><span class="comment"># Generate a cryptographically secure token</span>
 <span class="prompt">zcached-cli</span> token generate --hash
 

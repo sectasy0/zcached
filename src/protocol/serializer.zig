@@ -8,6 +8,18 @@ const types = @import("types.zig");
 /// Optional upper bound for bulk-string payloads; zero disables the limit.
 pub var MAX_BULK_LEN: usize = 0;
 
+/// Deepest accepted nesting of collections. Parsing, copying, comparing, and
+/// freeing recurse once per level and must fit in a fiber stack.
+pub const MAX_DEPTH: usize = 128;
+
+/// Items for which an array reserves space before they are parsed. A declared
+/// count alone must not, or nested headers in a small frame reserve gigabytes.
+const RESERVED_ITEMS = 64;
+
+/// Largest arena capacity kept by `reset`, so one large value is not pinned
+/// for the rest of the connection.
+pub const MAX_RETAINED: usize = 64 * 1024;
+
 /// Errors raised while recognizing wire values or allocating parsed data.
 const SerializerError = error{
     /// The input contains an unsupported marker or malformed value.
@@ -36,6 +48,16 @@ pub fn SerializerT(comptime GenericReader: type) type {
 
         /// Owns nested values and slices produced while parsing.
         arena: std.heap.ArenaAllocator,
+        /// Collections currently being parsed.
+        depth: usize = 0,
+        /// Deepest nesting accepted.
+        max_depth: usize = MAX_DEPTH,
+        /// Whether error values are accepted. Only servers send them.
+        accept_errors: bool = true,
+
+        /// Limit for reading files: they may hold values stored before network
+        /// input was limited, and are read on a thread with a larger stack.
+        pub const MAX_STORED_DEPTH = 1024;
 
         /// Initializes the arena from a caller-owned allocator.
         pub fn init(allocator: std.mem.Allocator) !Self {
@@ -44,15 +66,26 @@ pub fn SerializerT(comptime GenericReader: type) type {
             };
         }
 
-        /// Frees parsed values while retaining arena capacity for reuse.
+        /// Frees parsed values while retaining up to `MAX_RETAINED` bytes for reuse.
         pub fn reset(self: *Self) void {
-            _ = self.arena.reset(.retain_capacity);
+            _ = self.arena.reset(.{ .retain_with_limit = MAX_RETAINED });
         }
 
         /// Reads and parses one value beginning at the reader's current position.
         /// Malformed input and allocation failures are returned as `SerializerError`.
         pub fn process(self: *Self, reader: GenericReader) SerializerError!types.ZType {
             const request_type: u8 = try reader.readByte();
+            const nested = switch (request_type) {
+                '*', '%', '~', '/' => true,
+                else => false,
+            };
+            if (nested) {
+                if (self.depth == self.max_depth) return error.Unprocessable;
+                self.depth += 1;
+            }
+            defer if (nested) {
+                self.depth -= 1;
+            };
             switch (request_type) {
                 '+' => return try self.serializeSimpleString(reader),
                 '$' => return try self.serializeString(reader),
@@ -163,7 +196,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
 
             var result = try std.array_list.Managed(types.ZType).initCapacity(
                 self.arena.allocator(),
-                array_len,
+                @min(array_len, RESERVED_ITEMS),
             );
 
             for (0..array_len) |_| {
@@ -188,9 +221,9 @@ pub fn SerializerT(comptime GenericReader: type) type {
             return .{ .null = {} };
         }
 
-        // Only for client side, server should never receive an error
-        /// Parses a client-side error line into a compatibility value.
+        /// Parses an error reply; rejected unless `accept_errors` is set.
         fn serializeError(self: *Self, reader: GenericReader) SerializerError!types.ZType {
+            if (!self.accept_errors) return error.Unprocessable;
             const error_message = try self.takeLineSlice(reader);
 
             if (error_message.len < 1) return error.Unprocessable;
@@ -216,7 +249,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
             if (entries > (reader.context.buffer.len - reader.context.pos) / 2)
                 return error.InvalidLength;
 
-            var result = std.StringHashMap(types.ZType).init(self.arena.allocator());
+            var result = types.ZType.Map.init(self.arena.allocator());
 
             for (0..entries) |_| {
                 const key = try self.process(reader);

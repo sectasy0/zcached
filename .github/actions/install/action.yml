@@ -1,49 +1,54 @@
 name: "Install zig"
-description: "Downloads and extracts zig compiler"
+description: "Downloads the Zig compiler, verifies its checksum and adds it to PATH"
 
 runs:
   using: "composite"
   steps:
-    - name: Install zig 0.17.1
+    # The version comes from build.zig.zon, the checksums from tools/zig.sha256.
+    # The compiler is unpacked outside the checkout, so that no build or packaging
+    # step can pick it up.
+    - name: Install Zig
       if: runner.os != 'Windows'
       run: |
         set -euo pipefail
-        ZIG_VERSION="0.17.1"
-
         case "${RUNNER_OS}-${RUNNER_ARCH}" in
-          Linux-X64)
-            ZIG_TRIPLE="x86_64-linux"
-            ;;
-          Linux-ARM64)
-            ZIG_TRIPLE="aarch64-linux"
-            ;;
-          macOS-X64)
-            ZIG_TRIPLE="x86_64-macos"
-            ;;
-          macOS-ARM64)
-            ZIG_TRIPLE="aarch64-macos"
-            ;;
+          Linux-X64) triple="x86_64-linux" ;;
+          Linux-ARM64) triple="aarch64-linux" ;;
+          macOS-X64) triple="x86_64-macos" ;;
+          macOS-ARM64) triple="aarch64-macos" ;;
           *)
             echo "Unsupported runner: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
             exit 1
             ;;
         esac
 
-        ARCHIVE="zig-${ZIG_TRIPLE}-${ZIG_VERSION}.tar.xz"
-        curl -sSfL "https://ziglang.org/download/${ZIG_VERSION}/${ARCHIVE}" | tar -xJ
-        echo "${GITHUB_WORKSPACE}/zig-${ZIG_TRIPLE}-${ZIG_VERSION}" >> "$GITHUB_PATH"
+        version="$(sed -n 's/.*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)"
+        name="zig-${triple}-${version}"
+        checksum="$(grep " ${name}.tar.xz\$" tools/zig.sha256)"
+        cd "$RUNNER_TEMP"
+        curl -fsSLO "https://ziglang.org/download/${version}/${name}.tar.xz"
+        echo "$checksum" | shasum -a 256 -c -
+        tar -xJf "${name}.tar.xz"
+        rm "${name}.tar.xz"
+        echo "${RUNNER_TEMP}/${name}" >> "$GITHUB_PATH"
       shell: bash
 
-    - name: Install Zig 0.17.1 on Windows
+    - name: Install Zig on Windows
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
         $ErrorActionPreference = "Stop"
-        $version = "0.17.1"
-        $triple = "x86_64-windows"
-        $archive = "zig-$triple-$version.zip"
-        Invoke-WebRequest "https://ziglang.org/download/$version/$archive" -OutFile $archive
-        Expand-Archive $archive -DestinationPath .
-        Add-Content $env:GITHUB_PATH "$env:GITHUB_WORKSPACE\zig-$triple-$version"
+        $version = (Select-String -Path build.zig.zon -Pattern '\.minimum_zig_version = "([^"]+)"').Matches[0].Groups[1].Value
+        $name = "zig-x86_64-windows-$version"
+        $line = Select-String -Path tools\zig.sha256 -SimpleMatch "$name.zip"
+        if (-not $line) { throw "No checksum for $name.zip in tools/zig.sha256" }
+        $expected = $line.Line.Split(" ")[0]
+        $archive = Join-Path $env:RUNNER_TEMP "$name.zip"
+        Invoke-WebRequest "https://ziglang.org/download/$version/$name.zip" -OutFile $archive
+        $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
+        if ($actual -ne $expected) { throw "Checksum mismatch for $name.zip: $actual" }
+        Expand-Archive $archive -DestinationPath $env:RUNNER_TEMP
+        Remove-Item $archive
+        Add-Content $env:GITHUB_PATH (Join-Path $env:RUNNER_TEMP $name)
         choco install openssl -y --no-progress
         Add-Content $env:GITHUB_PATH "C:\Program Files\OpenSSL-Win64\bin"

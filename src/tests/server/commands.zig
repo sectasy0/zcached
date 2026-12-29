@@ -10,6 +10,7 @@ const sets = @import("../../protocol/types.zig").sets;
 const commands = @import("../../server/processing/commands.zig");
 const Memory = @import("../../server/storage/memory.zig");
 const Context = @import("../../server/context.zig");
+const Clients = @import("../../server/network/clients.zig");
 
 fn runCommand(handler: *commands.Handler, items: []const ZType) !commands.Handler.Result {
     var command: std.array_list.Managed(ZType) = .init(handler.allocator);
@@ -40,9 +41,84 @@ test "INFO, COMMAND and CLIENT provide server introspection" {
     }
     types.ztype_free(&command_result.ok, std.testing.allocator);
 
-    try std.testing.expectEqualStrings("id=0 addr=unknown name=\r\n", (try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "LIST" } })).ok.str);
+    var clients = try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "LIST" } });
+    defer types.ztype_free(&clients.ok, std.testing.allocator);
+    try std.testing.expectEqualStrings("id=0 addr=unknown name=\r\n", clients.ok.str);
     try std.testing.expectEqual(@as(i64, 0), (try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "ID" } })).ok.int);
     try std.testing.expectEqual(error.InvalidCommand, (try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "SETNAME" }, .{ .str = "cache" } })).err);
+}
+
+test "CLIENT reports the connected clients" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    var handler = commands.Handler.init(std.testing.allocator, fixture.context());
+
+    var registry: Clients = .{};
+    var first: Clients.Client = undefined;
+    var second: Clients.Client = undefined;
+    registry.add(&first, .initIp4(.{ 10, 0, 0, 1 }, 1000));
+    registry.add(&second, try .parseIp("::1", 2000));
+    handler.client = &second;
+
+    try std.testing.expectEqual(@as(i64, 2), (try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "ID" } })).ok.int);
+    var both = try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "LIST" } });
+    defer types.ztype_free(&both.ok, std.testing.allocator);
+    try std.testing.expectEqualStrings("id=1 addr=10.0.0.1:1000 name=\r\nid=2 addr=[::1]:2000 name=\r\n", both.ok.str);
+
+    registry.remove(&first);
+    var one = try runCommand(&handler, &.{ .{ .str = "CLIENT" }, .{ .str = "LIST" } });
+    defer types.ztype_free(&one.ok, std.testing.allocator);
+    try std.testing.expectEqualStrings("id=2 addr=[::1]:2000 name=\r\n", one.ok.str);
+}
+
+fn freeMget(handler: *commands.Handler, result: *commands.Handler.Result) void {
+    var name = [_]ZType{.{ .str = "MGET" }};
+    const command: std.array_list.Managed(ZType) = .fromOwnedSlice(handler.allocator, &name);
+    handler.free(&command, result);
+}
+
+test "MGET and KEYS stop copying at the response limit" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    fixture.config.network.max_response_bytes = 256 * 1024;
+
+    const value: [100 * 1024]u8 = @splat('v');
+    for ([_][]const u8{ "a", "b", "c", "d" }) |key| try fixture.memory.?.put(key, .{ .str = &value });
+
+    var counting: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var handler = commands.Handler.init(counting.allocator(), fixture.context());
+
+    // A repeated key is read once.
+    const repeated: [100]ZType = @splat(.{ .str = "a" });
+    var result = try runCommand(&handler, &([_]ZType{.{ .str = "MGET" }} ++ repeated));
+    try std.testing.expectEqual(@as(usize, 1), result.ok.map.count());
+    freeMget(&handler, &result);
+    try std.testing.expect(counting.allocated_bytes < 2 * value.len);
+
+    counting.allocated_bytes = 0;
+    try std.testing.expectEqual(error.ResponseTooLarge, (try runCommand(&handler, &.{
+        .{ .str = "MGET" }, .{ .str = "a" }, .{ .str = "b" }, .{ .str = "c" }, .{ .str = "d" },
+    })).err);
+    try std.testing.expect(counting.allocated_bytes < 3 * value.len);
+
+    fixture.config.network.max_response_bytes = 0;
+    result = try runCommand(&handler, &.{ .{ .str = "MGET" }, .{ .str = "a" }, .{ .str = "b" }, .{ .str = "c" }, .{ .str = "missing" } });
+    try std.testing.expectEqual(@as(usize, 4), result.ok.map.count());
+    try std.testing.expectEqual(ZType.null, result.ok.map.get("missing").?);
+    freeMget(&handler, &result);
+
+    fixture.memory.?.flush();
+    var key: [1024]u8 = @splat('k');
+    for (0..500) |index| {
+        _ = try std.fmt.bufPrint(&key, "{d}", .{index});
+        try fixture.memory.?.put(&key, .{ .int = 1 });
+    }
+    fixture.config.network.max_response_bytes = 256 * 1024;
+    counting.allocated_bytes = 0;
+    try std.testing.expectEqual(error.ResponseTooLarge, (try runCommand(&handler, &.{.{ .str = "KEYS" }})).err);
+    try std.testing.expect(counting.allocated_bytes < 1024);
 }
 
 test "public commands reject unsupported extra arguments" {
@@ -97,6 +173,28 @@ test "AOF commit failure stops server after memory mutation" {
     const rejected = try runCommand(&handler, &.{ .{ .str = "SET" }, .{ .str = "key" }, .{ .str = "new" } });
     try std.testing.expectEqual(error.ServerShuttingDown, rejected.err);
     try std.testing.expectEqualStrings("value", (try fixture.memory.?.get("key")).str);
+}
+
+test "a failed commit rejects the command and stops the server" {
+    const FailCommit = struct {
+        fn appendBytes(_: *anyopaque, _: []const u8) anyerror!void {}
+        fn commit(_: *anyopaque) anyerror!void {
+            return error.NoSpaceLeft;
+        }
+    };
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    defer fixtures.running.store(true, .release);
+    var context = fixture.context();
+    var state: u8 = 0;
+    context.resources.aof = .{ .ptr = &state, .append_bytes = FailCommit.appendBytes, .commit = FailCommit.commit };
+    var handler = commands.Handler.init(std.testing.allocator, context);
+    // Reads do not wait for the journal.
+    try std.testing.expectEqualStrings("PONG", (try runCommand(&handler, &.{.{ .str = "PING" }})).ok.sstr);
+    const result = try runCommand(&handler, &.{ .{ .str = "GSET" }, .{ .str = "key" }, .{ .str = "owned" } });
+    try std.testing.expectEqual(error.NoSpaceLeft, result.err);
+    try std.testing.expect(!fixtures.running.load(.acquire));
 }
 
 test "DELETE rejects a non-string key" {
@@ -759,7 +857,7 @@ test "should handle LASTSAVE command" {
     defer fixture.deinit();
     try fixture.create_memory();
 
-    const expected = fixture.memory.?.last_save.load(.monotonic);
+    const expected = fixture.memory.?.persister.last_save.load(.monotonic);
 
     var cmd_handler = commands.Handler.init(fixture.allocator, fixture.context());
 
@@ -772,8 +870,8 @@ test "should handle LASTSAVE command" {
     try helper.expectEqualZTypes(result.ok, .{ .int = expected });
 }
 
-// Checks SAVE reports failure when storage is empty.
-test "should SAVE return error.SaveFailure when there is no data" {
+// An empty snapshot is what makes a preceding FLUSH durable.
+test "should SAVE an empty database" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
     try fixture.create_memory();
@@ -786,7 +884,7 @@ test "should SAVE return error.SaveFailure when there is no data" {
 
     const result = cmd_handler.process(&command_set);
 
-    try std.testing.expectEqual(result.err, error.SaveFailure);
+    try std.testing.expectEqualStrings("OK", result.ok.sstr);
 }
 
 // Checks SIZEOF reports encoded byte sizes for supported value types.
@@ -795,7 +893,7 @@ test "should handle SIZEOF command" {
     defer fixture.deinit();
     try fixture.create_memory();
 
-    var my_map = std.StringHashMap(ZType).init(fixture.allocator);
+    var my_map = ZType.Map.init(fixture.allocator);
     try my_map.put("123", .{ .int = 50 });
     defer my_map.deinit();
 
@@ -1108,10 +1206,22 @@ test "should COPY return error.KeyNotString" {
     command_set.items[1] = .{ .str = "strparam" };
     result = cmd_handler.process(&command_set);
     try std.testing.expectEqual(result.err, error.KeyNotString);
+}
 
-    command_set.items[2] = .{ .str = "strparam" };
-    result = cmd_handler.process(&command_set);
-    try std.testing.expectEqual(result.err, error.KeyNotString);
+test "COPY rejects anything but REPLACE as its third argument" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    try fixture.memory.?.put("from", .{ .int = 1 });
+    try fixture.memory.?.put("to", .{ .int = 2 });
+    var handler = commands.Handler.init(fixture.allocator, fixture.context());
+
+    const copy: [3]ZType = .{ .{ .str = "COPY" }, .{ .str = "from" }, .{ .str = "to" } };
+    for ([_]ZType{ .{ .str = "REPLACED" }, .{ .str = "" }, .{ .sstr = "REPLACE" }, .{ .int = 1 }, .null }) |modifier|
+        try std.testing.expectEqual(error.InvalidCommand, (try runCommand(&handler, &(copy ++ .{modifier}))).err);
+    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("to")).int);
+    _ = (try runCommand(&handler, &(copy ++ .{ZType{ .str = "replace" }}))).ok;
+    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("to")).int);
 }
 
 // Checks COPY without REPLACE rejects an existing destination.

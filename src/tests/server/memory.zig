@@ -7,6 +7,7 @@ const Fabric = @import("../../server/storage/fabric.zig");
 const types = @import("../../protocol/types.zig");
 const helper = @import("../helper.zig");
 const sync = @import("sync");
+const PoolAllocator = @import("../../server/storage/pool_allocator.zig").PoolAllocator;
 
 fn keyForShard(fabric: *Fabric, index: usize, buffer: []u8) ![]const u8 {
     var candidate: usize = 0;
@@ -130,7 +131,6 @@ test "pool aligns large chunks when backing allocator limits alignment" {
     };
 
     var limited: LimitedAlignmentAllocator = .{ .backing = std.testing.allocator };
-    const PoolAllocator = @import("../../server/storage/pool_allocator.zig").PoolAllocator;
     var pool = try PoolAllocator.init(.{ .ptr = &limited, .vtable = &LimitedAlignmentAllocator.vtable }, 64, 512 * 1024, false, 0, 0, 0);
     defer pool.deinit();
     pool.max_chunk_alignment = 64 * 1024;
@@ -564,4 +564,136 @@ test "unlimited storage supports mutations through shard allocators" {
     fixture.memory.?.flush();
 
     try std.testing.expectEqual(@as(i64, 0), fixture.memory.?.size());
+}
+
+test "pool blocks never overlap and always merge back" {
+    var pool = try PoolAllocator.init(std.testing.allocator, 4096, 16 * 1024, false, 1, 1, 0);
+    defer pool.deinit();
+    const allocator = pool.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+
+    var live: [300]?[]u8 = @splat(null);
+    for (0..30_000) |_| {
+        const slot = random.uintLessThan(usize, live.len);
+        if (live[slot]) |bytes| {
+            // Another block written over this one would change the pattern.
+            for (bytes) |byte| try std.testing.expectEqual(@as(u8, @truncate(slot)), byte);
+            allocator.free(bytes);
+            live[slot] = null;
+        } else {
+            const bytes = try allocator.alloc(u8, 1 + random.uintLessThan(usize, @as(usize, 1) << random.intRangeAtMost(u6, 1, 15)));
+            @memset(bytes, @truncate(slot));
+            live[slot] = bytes;
+        }
+    }
+    for (&live) |*slot| if (slot.*) |bytes| allocator.free(bytes);
+    try std.testing.expectEqual(@as(usize, 0), pool.used_capacity);
+    // Fully merged growth chunks are releasable, and the initial one is whole again.
+    pool.maybeShrink(0);
+    try std.testing.expectEqual(@as(usize, 4096), pool.total_capacity);
+    const whole = try allocator.alloc(u8, 4096);
+    defer allocator.free(whole);
+    try std.testing.expect(pool.contains(whole.ptr));
+}
+
+test "map stays correct and compact under churn" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 1, .default_capacity = 8 });
+    defer fabric.deinit();
+    const shard = &fabric.shards[0];
+    var buffer: [32]u8 = undefined;
+    const window = 500;
+    for (0..20_000) |index| {
+        try fabric.put(try std.fmt.bufPrint(&buffer, "key{d}", .{index}), .{ .int = @intCast(index) });
+        if (index < window) continue;
+        try std.testing.expect(fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index - window})));
+        try std.testing.expect(shard.removals <= @max(shard.map.capacity() / 8, 8));
+        if (index % 97 != 0) continue;
+        for (index - window + 1..index + 1) |present|
+            try std.testing.expectEqual(@as(i64, @intCast(present)), (try fabric.get(try std.fmt.bufPrint(&buffer, "key{d}", .{present}))).int);
+    }
+    try std.testing.expectEqual(@as(usize, window), fabric.size());
+    try std.testing.expect(shard.map.capacity() <= 2048);
+
+    for (0..20_000) |index| _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
+    try std.testing.expect(shard.map.capacity() <= 64);
+}
+
+test "shard choice and map slot use independent hashes" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 16 });
+    defer fabric.deinit();
+    var slots: std.StaticBitSet(16) = .empty;
+    var buffer: [32]u8 = undefined;
+    for (0..4000) |index| {
+        const key = try std.fmt.bufPrint(&buffer, "key{d}", .{index});
+        if (fabric.shardIndex(key) == 0) slots.set(@intCast(fabric.shards[0].map.ctx.hash(key) % 16));
+    }
+    try std.testing.expectEqual(@as(usize, 16), slots.count());
+}
+
+test "purge skips shards without due entries and finds later deadlines" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 1 });
+    defer fabric.deinit();
+    const shard = &fabric.shards[0];
+    const now = Fabric.unixMillis();
+    try fabric.putExpiring("soon", .{ .int = 1 }, now + 1000);
+    try fabric.putExpiring("later", .{ .int = 1 }, now + 5000);
+    try fabric.put("forever", .{ .int = 1 });
+    try std.testing.expectEqual(@as(usize, 0), shard.purgeExpired(now));
+    try std.testing.expectEqual(@as(usize, 1), shard.purgeExpired(now + 1000));
+    try std.testing.expectEqual(now + 5000, shard.next_expiry);
+    try std.testing.expect(fabric.expireAt("later", now + 3000));
+    try std.testing.expectEqual(@as(usize, 1), shard.purgeExpired(now + 3000));
+    try std.testing.expectEqual(@as(usize, 0), shard.expiring);
+    try std.testing.expectEqual(@as(usize, 1), fabric.size());
+}
+
+test "a write at the memory limit reclaims expired entries" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 2, .default_capacity = 8, .limit = 256 * 1024 });
+    defer fabric.deinit();
+    const block: [100 * 1024]u8 = @splat('x');
+    try fabric.putExpiring("a", .{ .str = &block }, Fabric.unixMillis() + 20);
+    try fabric.putExpiring("b", .{ .str = &block }, Fabric.unixMillis() + 20);
+    @import("runtime_io").sleepNanoseconds(40 * std.time.ns_per_ms);
+    // No purge has run, so both expired values still occupy memory.
+    try fabric.put("c", .{ .str = &block });
+    try fabric.putAll(&.{ .{ .str = "d" }, .{ .str = &block } });
+    try std.testing.expectError(error.MemoryLimitExceeded, fabric.put("e", .{ .str = &block }));
+}
+
+test "every allocation failure under a limit is reported as the limit" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 2, .default_capacity = 8, .limit = 64 * 1024 });
+    defer fabric.deinit();
+    var buffer: [32]u8 = undefined;
+    const idle = fabric.memoryUsed();
+    var stored: usize = 0;
+    for (0..20_000) |index| {
+        fabric.put(try std.fmt.bufPrint(&buffer, "key{d}", .{index}), .{ .int = 1 }) catch |err| {
+            try std.testing.expectEqual(error.MemoryLimitExceeded, err);
+            continue;
+        };
+        stored += 1;
+    }
+    try std.testing.expect(stored > 0 and stored < 20_000);
+    // Deleting everything returns the memory of the maps as well.
+    for (0..20_000) |index| _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
+    try std.testing.expect(fabric.memoryUsed() == idle);
+    const large: [40 * 1024]u8 = @splat('x');
+    try fabric.put("large", .{ .str = &large });
+}
+
+test "MSET that overwrites existing keys does not enlarge their map" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 1, .default_capacity = 8 });
+    defer fabric.deinit();
+    var names: [1000][8]u8 = undefined;
+    var entries: [2000]types.ZType = undefined;
+    for (&names, 0..) |*name, index| {
+        entries[index * 2] = .{ .str = try std.fmt.bufPrint(name, "key{d}", .{index}) };
+        entries[index * 2 + 1] = .{ .int = @intCast(index) };
+    }
+    try fabric.putAll(&entries);
+    const capacity = fabric.shards[0].map.capacity();
+    try fabric.putAll(&entries);
+    try std.testing.expectEqual(capacity, fabric.shards[0].map.capacity());
+    try std.testing.expectEqual(@as(usize, 1000), fabric.size());
 }

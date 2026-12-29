@@ -34,8 +34,8 @@ pub const ZType = union(enum) {
 
     /// Managed list type used by the array variant.
     pub const Array = std.array_list.Managed(ZType);
-    /// String-keyed map type used by the map variant.
-    pub const Map = std.StringHashMap(ZType);
+    /// Insertion-ordered, string-keyed map type used by the map variant.
+    pub const Map = @import("map.zig").Map;
 
     /// Ordered set type used by the set variant.
     pub const Set = sets.Set(ZType);
@@ -73,7 +73,7 @@ pub fn ztype_copy(value: ZType, allocator: std.mem.Allocator) anyerror!ZType {
             return .{ .array = result };
         },
         .map => |v| {
-            var result = std.StringHashMap(ZType).init(allocator);
+            var result = ZType.Map.init(allocator);
             errdefer {
                 var partial: ZType = .{ .map = result };
                 ztype_free(&partial, allocator);
@@ -152,7 +152,7 @@ pub fn ztype_free(value: *ZType, allocator: std.mem.Allocator) void {
             );
         },
         .map => |v| {
-            defer value.*.map.deinit();
+            defer value.map.deinit();
 
             var iter = v.iterator();
             while (iter.next()) |item| {
@@ -179,6 +179,7 @@ pub fn ztype_free(value: *ZType, allocator: std.mem.Allocator) void {
                 );
             }
         },
-        else => unreachable,
+        // Error messages are never owned by the value.
+        .err => {},
     }
 }

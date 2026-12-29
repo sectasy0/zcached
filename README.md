@@ -12,10 +12,20 @@ Welcome to `zcached`, a nimble and efficient in-memory caching system resembling
 ## Introduction
 `zcached` aims to offer rapid, in-memory caching akin to widely-used databases such as Redis. Its focus lies in user-friendliness, efficiency, and agility, making it suitable for various applications requiring swift data retrieval and storage.
 
+Two differences from Redis matter before you choose zcached:
+
+- **There is no eviction policy.** When `.memory.limit` is reached and no expired
+  keys can be reclaimed, writes fail with `MEMORY_LIMIT_EXCEEDED` until keys expire
+  or are deleted. Existing keys are never removed to make room. Without a limit,
+  which is the default, memory use is unbounded.
+- **Redis clients do not work.** The [wire protocol](docs/internals/protocol.md)
+  resembles RESP, but every frame ends with an additional `0x03` byte and some types
+  and commands differ. Use `zcached-cli` or the bundled Zig and C clients.
+
 Crafted using Zig, a versatile, modern, compiled programming language, `zcached` prides itself on a zero-dependency architecture. This unique feature enables seamless compilation and execution across systems equipped with a Zig compiler, ensuring exceptional portability and deployment ease.
 
 ## Features
-- - **Zero-Dependency Architecture**: The server is built with Zig and has no
+- **Zero-Dependency Architecture**: The server is built with Zig and has no
   package dependencies for plaintext use. OpenSSL is required for the
   TLS-enabled server and for the client libraries.
 - **Lightweight Design**: Engineered for efficiency, `zcached` boasts a small memory footprint and minimal CPU usage, optimizing performance while conserving resources.
@@ -37,6 +47,7 @@ commands and manages the local `auth.zon` principals file:
 ```sh
 zig-out/bin/zcached-cli PING
 ZCACHED_CLI_TOKEN=secret zig-out/bin/zcached-cli SET app:key value
+zig-out/bin/zcached-cli --host 192.0.2.10 --tls --ca ./ca.pem PING
 zig-out/bin/zcached-cli auth list --file ./auth.zon
 ```
 
@@ -89,8 +100,11 @@ shared shard locks and must be released with `deinit()`, even on early exit.
   handshake). `.network.request_timeout_ms` limits how long an incomplete frame
   can take to arrive, even if the client keeps sending fragments. `0` disables
   either timeout.
+- `.auth.timeout_ms` limits the whole time from accepting a connection to a
+  successful `AUTH`, including the TLS handshake and writes.
 - `.max_request_size` bounds unread request bytes per connection. It protects
-  both fragmented and pipelined input; `0` disables the limit.
+  both fragmented and pipelined input; `0` disables the limit. With
+  authentication on, a client may send at most 16 KiB before it authenticates.
 - `.network.max_pipeline_commands` and `.network.max_pending_response_bytes`
   split a pipeline into batches by command count or queued response bytes.
   Reaching either boundary flushes the completed replies before processing the
@@ -112,6 +126,8 @@ shared shard locks and must be released with `deinit()`, even on early exit.
 - `.log.level` filters operational messages (`.debug`, `.info`, `.warning`,
   `.@"error"`). `log_network_payloads` separately controls payload logs and is
   disabled by default because request and response data may contain secrets.
+- `--config-path` must name an existing file. Without it, a missing
+  `./zcached.conf.zon` means built-in defaults and a warning.
 - TLS is disabled by default. Build with `zig build -Dtls-enabled=true`, then
   set `.tls.enabled = true`, `.tls.cert_path` to a PEM certificate chain
   (server certificate first), and `.tls.key_path` to its matching private key.
@@ -125,32 +141,37 @@ Use `zcached-cli` for one-shot command execution, or send framed requests
 over TCP as shown below. zcached uses its own protocol and is not wire-compatible
 with standard Redis clients.
 
+The examples work in bash and zsh. `nc` variants differ: with GNU netcat, `-w` does not
+end the command while the server keeps the connection open; stop it with Ctrl+C.
+
 #### SET
-Set a key to hold the string value. If key already holds a value, it is overwritten, regardless of its type.
+Set a key to hold a value of any supported type. If the key already holds a value, it is overwritten, regardless of its type.
 ```bash
-echo "*3\r\n\$3\r\nSET\r\n\$9\r\nmycounter\r\n:42\r\nx03" | netcat -N localhost 7556
+printf '*3\r\n$3\r\nSET\r\n$9\r\nmycounter\r\n:42\r\n\003' | nc -w 1 127.0.0.1 7556
 ```
 
+A map with two entries (`printf` needs `%%` for a literal `%`):
 ```bash
-echo "*3\r\n\$3\r\nSET\r\n\$9\r\nmycounter\r\n%2\r\n+first\r\n:1\r\n+second\r\n:2\r\nx03" | netcat -N localhost 7556
+printf '*3\r\n$3\r\nSET\r\n$5\r\nmymap\r\n%%2\r\n+first\r\n:1\r\n+second\r\n:2\r\n\003' | nc -w 1 127.0.0.1 7556
 ```
 
 #### Command Breakdown:
 - `*3\r\n` - number of elements in the array (commands are always arrays)
-- `\$3\r\nSET\r\n` - `$3` denotes the following string as 3 bytes long, SET is the command
-- `\$9\r\nmycounter\r\n` - `$9` means that the next string is 9 bytes long, `mycounter` is the key
+- `$3\r\nSET\r\n` - `$3` denotes the following string as 3 bytes long, SET is the command
+- `$9\r\nmycounter\r\n` - `$9` means that the next string is 9 bytes long, `mycounter` is the key
 - `:42\r\n` - `:` indicates the next string is a number, `42` is the value
+- `\003` - the byte `0x03` in octal, which ends every frame
 
 #### GET
-Retrieve the value of a key. If the key doesn’t exist, `-not found` is returned. GET only accepts strings as keys.
+Retrieve the value of a key. If the key doesn’t exist, `-NOT_FOUND` is returned. GET only accepts strings as keys.
 ```bash
-echo "*2\r\n\$3\r\nGET\r\n\$9\r\nmycounter\r\n\x03" | netcat -N localhost 7556
+printf '*2\r\n$3\r\nGET\r\n$9\r\nmycounter\r\n\003' | nc -w 1 127.0.0.1 7556
 ```
 
 #### PING
 Returns `PONG`. This command is often used to test if a connection is still alive, or to measure latency.
 ```bash
-echo "*1\r\n\$4\r\nPING\r\n\x03" | netcat -N localhost 7556
+printf '*1\r\n$4\r\nPING\r\n\003' | nc -w 1 127.0.0.1 7556
 ```
 
 #### Key expiration
@@ -384,12 +405,11 @@ The runtime manages worker threads and backend lifetimes. Network tasks receive
 AOF's `everysec` flush is a recurring task on the database's background queue,
 not a dedicated flush thread. Due recurring work runs before the ready FIFO;
 shutdown cancels the recurring task and flushes the remaining buffer.
-Network payload logs remain enabled and are written in batches of approximately
-64 KiB or by a recurring one-second flush on that same queue. Shutdown drains
-ready log tasks before the logger's final flush.
+Network payload logs are disabled by default. If `.log_network_payloads` enables
+them, they are written in batches; shutdown writes the remaining records.
 
 Socket reads go directly into the receive accumulator, with chunks growing
-from 4 KiB to 64 KiB after full reads. Partial frames retain an unread offset;
+from `client_buffer` (4 KiB by default) to 64 KiB after full reads. Partial frames retain an unread offset;
 consumed prefixes are reclaimed only when the next read needs tail space.
 
 Responses are encoded directly into the transmit buffer, and command arenas
@@ -402,14 +422,18 @@ shard still uses its own allocator.
 
 ## Release verification
 
-Versioned Git tags trigger release archives for Linux x86_64/aarch64, macOS
-x86_64/aarch64, and Windows x86_64/aarch64. Plaintext binaries are available on
-all targets, including TLS server binaries and C/Zig clients.
+Versioned Git tags trigger the unit, end-to-end, and Docker tests, and then
+release archives for Linux x86_64/aarch64, macOS aarch64, and Windows
+x86_64/aarch64. There is no archive for Intel Macs; build from source there. Each
+archive contains the plaintext and TLS servers, `zcached-cli`, and the C client
+libraries.
 
 Verify a downloaded archive against the release manifest:
 
 ```bash
-sha256sum -c SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+# macOS
+shasum -a 256 --ignore-missing -c SHA256SUMS
 ```
 
 Always verify `SHA256SUMS` itself through the GitHub Release UI or another

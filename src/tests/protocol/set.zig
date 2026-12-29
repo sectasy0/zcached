@@ -534,3 +534,63 @@ test "SetUnordered with ZType null" {
     try std.testing.expect(set.contains(ZType{ .null = {} }));
     try std.testing.expectEqual(ZType{ .null = {} }, set.remove(ZType{ .null = {} }).?.key);
 }
+
+const fixed_buffer_stream = @import("../../protocol/fixed_buffer_stream.zig");
+const Parser = @import("../../protocol/serializer.zig").SerializerT(fixed_buffer_stream.FixedBufferStream.Reader);
+
+/// Parses a set and returns how many of its elements are distinct.
+fn distinctElements(encoded: []const u8) !usize {
+    var parser = try Parser.init(std.testing.allocator);
+    defer parser.deinit();
+    var stream = fixed_buffer_stream.fixedBufferStream(encoded);
+    return switch (try parser.process(stream.reader())) {
+        inline .set, .uset => |set| set.count(),
+        else => error.NotASet,
+    };
+}
+
+test "sets compare nested values by content" {
+    const cases = [_]struct { []const u8, usize }{
+        // Arrays: ordered, with repeated elements.
+        .{ "*2\r\n:1\r\n:1\r\n*2\r\n:1\r\n:1\r\n", 1 },
+        .{ "*2\r\n:1\r\n:2\r\n*2\r\n:2\r\n:1\r\n", 2 },
+        .{ "*1\r\n:1\r\n*2\r\n:1\r\n:1\r\n", 2 },
+        // Maps: every entry must match, in any order.
+        .{ "%2\r\n+a\r\n:1\r\n+b\r\n:2\r\n%2\r\n+b\r\n:2\r\n+a\r\n:1\r\n", 1 },
+        .{ "%2\r\n+a\r\n:1\r\n+b\r\n:2\r\n%2\r\n+a\r\n:1\r\n+b\r\n:3\r\n", 2 },
+        .{ "%1\r\n+a\r\n:1\r\n%2\r\n+a\r\n:1\r\n+b\r\n:2\r\n", 2 },
+        // Sets: membership, in any order.
+        .{ "~2\r\n:1\r\n:2\r\n~2\r\n:2\r\n:1\r\n", 1 },
+        .{ "/2\r\n:1\r\n:2\r\n/2\r\n:2\r\n:1\r\n", 1 },
+        .{ "/2\r\n*1\r\n:1\r\n:2\r\n/2\r\n:2\r\n*1\r\n:3\r\n", 2 },
+        .{ "~0\r\n/0\r\n", 2 },
+        // Floats: hashing and equality agree on zeros and NaN.
+        .{ ",0\r\n,-0\r\n", 1 },
+        .{ ",nan\r\n,nan\r\n", 1 },
+        // Error values are only seen by clients.
+        .{ "-A\r\n-A\r\n", 1 },
+        .{ "-A\r\n-B\r\n", 2 },
+    };
+    inline for (cases) |case| {
+        try std.testing.expectEqual(case[1], try distinctElements("~2\r\n" ++ case[0]));
+        try std.testing.expectEqual(case[1], try distinctElements("/2\r\n" ++ case[0]));
+    }
+}
+
+test "comparing large nested collections is not quadratic" {
+    const allocator = std.testing.allocator;
+    const count = 40_000;
+    for ("*~/") |marker| {
+        var encoded: std.array_list.Managed(u8) = .init(allocator);
+        defer encoded.deinit();
+        try encoded.appendSlice("~2\r\n");
+        for (0..2) |_| {
+            try encoded.print("{c}{d}\r\n", .{ marker, count });
+            for (0..count) |number| try encoded.print(":{d}\r\n", .{number});
+        }
+        const started = std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds();
+        try std.testing.expectEqual(@as(usize, 1), try distinctElements(encoded.items));
+        // Comparing every pair of elements takes several seconds in any build mode.
+        try std.testing.expect(std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds() - started < 2000);
+    }
+}

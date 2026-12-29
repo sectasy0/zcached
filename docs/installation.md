@@ -1,11 +1,11 @@
 ## Building from Source
 ### Prerequisites
-- [zig](https://ziglang.org/download/) (0.17.1)
+- [zig](https://ziglang.org/download/) 0.17.1 or a later 0.17 release
 - Linux, macOS, or Windows 10 1809 and newer.
 
 The network reactor supports aarch64 and x86_64. Linux must allow `io_uring_setup`
-and provide the `IORING_FEAT_NODROP` and `IORING_FEAT_EXT_ARG` features. Containers
-may need a seccomp policy that allows io_uring syscalls. A denied or unsupported
+and provide the `IORING_FEAT_NODROP` and `IORING_FEAT_EXT_ARG` features. Docker's
+default seccomp profile blocks io_uring; see [Docker](operations.md#docker). A denied or unsupported
 ring fails startup explicitly; there is no automatic threaded/epoll fallback.
 macOS uses kqueue. Windows uses an IOCP/overlapped WinSock reactor and loads
 OpenSSL 3 DLLs dynamically for TLS. `zig build test-io` exercises the actual native backend;
@@ -32,13 +32,13 @@ cd zcached
 # Build the plaintext server (TLS remains unavailable in this binary).
 zig build
 # Production build: optimized code and the scalable SMP allocator.
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 # Build and install the TLS-enabled server variant.
 zig build -Dtls-enabled=true
 # Build versioned static/shared client libraries and the C header.
 zig build client
 ```
-Debug and ReleaseSafe builds retain the debug allocator and leak checks.
+Builds with `-Doptimize=debug` (the default) and `-Doptimize=safe` retain the debug allocator and leak checks.
 
 **4. Run the executable.**
 ```bash
@@ -47,32 +47,31 @@ Debug and ReleaseSafe builds retain the debug allocator and leak checks.
 ---
 
 ## Docker 🐳
-> zcached source is available under `~/source` inside docker.
-
-For production state volumes, resource limits, health checks, and service
-supervision, see the [operations guide](operations.md).
+For volumes, the seccomp profile, exposing the port, and TLS, see the
+[operations guide](operations.md#docker).
 
 ### Prerequisites
 - [Docker Compose](https://docs.docker.com/compose/install/)
-- [docker-compose.yml](https://github.com/sectasy0/zcached/raw/master/docker-compose.yml)
-- [zcached.conf.example](https://github.com/sectasy0/zcached/raw/master/zcached.conf.example)
+- A clone of this repository, or `docker-compose.yml` together with the files
+  `docker/zcached.conf.zon` and `docker/seccomp.json` in the same layout.
 
 ### Steps
-**1. Modify the config.**
-- Rename the config file from `zcached.conf.example` to `zcached.conf`.
-- Change the `address` field to `0.0.0.0`.
-- Remove the addresses from the whitelist. The line should look like this: `whitelist=`.
+**1. Adjust the configuration if needed.**
+
+`docker/zcached.conf.zon` is mounted at `/etc/zcached/zcached.conf.zon`. It listens on
+all addresses inside the container. The published port is bound to `127.0.0.1` on
+the host, so only this machine can connect.
 
 **2. Run the container.**
-> Remember to keep the `docker-compose.yml` and `zcached.conf` files in the same directory!
 ```bash
-docker compose up
+docker compose up -d
+docker compose exec server zcached-cli PING
 ```
 
 ## Installation script
 
-- [zig](https://ziglang.org/download/) (0.17.1)
-- Linux, macOS, or Windows 10 1809 and newer.
+- [zig](https://ziglang.org/download/) 0.17.1 or a later 0.17 release
+- Linux with systemd
 
 This process is similar to building from source, but it simplifies the setup by using an installation script to compile and configure `zcached` to run with your system. If you prefer not to use systemd configuration, please refer to the instructions in the `Building from Source` section.
 
@@ -81,9 +80,9 @@ This process is similar to building from source, but it simplifies the setup by 
 git clone https://github.com/sectasy0/zcached
 ```
 **2. Run script.**
-Ensure that `zig` is available in your system's PATH, or set the `ZIG_ENV` environment variable to specify the path to `zig` if necessary.
+Ensure that `zig` is available in your system's PATH, or set the `ZIG_PATH` environment variable to the path of the `zig` executable. The script needs root; with `sudo` it compiles as the calling user.
 ```bash
-sh install.sh
+sudo ZIG_PATH="$(command -v zig)" ./install.sh
 ```
 **3. Start zcached.**
 ```bash
@@ -94,7 +93,7 @@ On Windows, build and run the native binaries directly. For TLS, ensure the
 OpenSSL 3 runtime DLLs are installed on `PATH`.
 
 ```powershell
-zig build -Doptimize=ReleaseFast
+zig build -Dtls-enabled=true -Doptimize=fast
 .\zig-out\bin\zcached_tls.exe --config-path .\zcached.conf.zon
 .\zig-out\bin\zcached-cli.exe --host 127.0.0.1 --port 7556 PING
 ```

@@ -314,14 +314,36 @@ pub fn parkSocket(self: anytype, key: Reactor.Key, timeout: Io.Timeout) anyerror
     return self.parkSchedulerSocket(key, timeout);
 }
 
+/// Marks the active fiber as parked, so that a wakeup, its deadline, or cancellation
+/// can enqueue it. The caller holds the backend mutex and then switches to the scheduler.
+pub fn beginPark(self: anytype, fiber: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool) void {
+    fiber.wait = wait;
+    fiber.deadline = timeout.toTimestamp(self.blocking.io());
+    if (fiber.deadline != null) self.scheduler.addDeadline(self.allocator, fiber);
+    fiber.cancelable = cancelable;
+    fiber.parked = true;
+}
+
+/// Clears the wait state of a resumed fiber. The caller holds the backend mutex.
+pub fn endPark(self: anytype, fiber: anytype) void {
+    self.scheduler.removeDeadline(fiber);
+    fiber.wait = .none;
+    fiber.deadline = null;
+}
+
+/// Whether `deadline` has passed. Durations must have been converted to a deadline.
+pub fn expired(self: anytype, deadline: Io.Timeout) bool {
+    return switch (deadline) {
+        .none => false,
+        .deadline => |timestamp| timestamp.durationFromNow(self.io()).raw.nanoseconds <= 0,
+        .duration => unreachable,
+    };
+}
+
 pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool, comptime socket_wait: bool) if (socket_wait) anyerror!void else Io.Cancelable!void {
     const fiber = self.active().?;
     if (cancelable) try checkCancel(self);
     self.mutex.lock();
-    if (wait == .futex and @atomicLoad(u32, wait.futex.ptr, .acquire) != wait.futex.expected) {
-        self.mutex.unlock();
-        return;
-    }
     if (cancelable and fiber.cancel_requested and fiber.protection == .unblocked) {
         fiber.cancel_requested = false;
         self.mutex.unlock();
@@ -337,17 +359,11 @@ pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool,
             unreachable;
         };
     }
-    fiber.wait = wait;
-    fiber.deadline = timeout.toTimestamp(self.blocking.io());
-    if (fiber.deadline != null) self.scheduler.addDeadline(self.allocator, fiber);
-    fiber.cancelable = cancelable;
-    fiber.parked = true;
+    beginPark(self, fiber, wait, timeout, cancelable);
     self.mutex.unlock();
     self.switchToScheduler();
     self.mutex.lock();
-    self.scheduler.removeDeadline(fiber);
-    fiber.wait = .none;
-    fiber.deadline = null;
+    endPark(self, fiber);
     if (wait == .socket) {
         self.scheduler.removeSocketWaiter(fiber, wait.socket);
         if (!self.scheduler.socket_waiters.contains(wait.socket)) self.reactor.disarm(wait.socket) catch |err| {
@@ -387,10 +403,6 @@ pub fn run(self: anytype) noreturn {
                 self.scheduler.unlink(fiber);
                 self.scheduler.destroy(self.allocator, fiber);
             }
-        }
-        if (self.stopping) {
-            self.mutex.unlock();
-            self.returnToMain();
         }
         self.scheduler.wakeExpired(self.blocking.io());
         var timeout = self.scheduler.nextDeadline(self.blocking.io());

@@ -6,7 +6,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 
 ### Added
 
-- Stable RESP-compatible wire protocol and typed scalar/compound values.
+- Stable wire protocol with RESP-like encodings and typed scalar/compound values.
+  It is not compatible with Redis clients.
 - Snapshot and AOF recovery, rewrite, integrity checks, retention, TTL, and
   asynchronous save support.
 - TLS, token authentication, command ACLs, key-prefix authorization, and
@@ -17,19 +18,83 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `zcached-cli`, benchmark/profiling tools, and automated E2E coverage.
 - Long-running soak, high-concurrency stress, memory-growth monitoring, and
   ThreadSanitizer build modes.
-- Multi-architecture Linux/macOS CI and release archives, plus multi-platform
-  Docker publishing.
+- Linux x86_64/aarch64 and macOS aarch64 CI and release archives, plus
+  multi-platform Docker publishing.
+- Values may contain any byte, including the frame delimiter `0x03`.
+- The Docker image starts with `/etc/zcached/zcached.conf.zon`, listens on port 7556,
+  and keeps its data in `/var/lib/zcached`. `docker-compose.yml` publishes the port
+  on the host's loopback interface only.
+- Releases are published only after all tests pass for a tag that matches the source
+  version. Release binaries target the baseline CPU of their architecture.
 - Native Windows x86_64/aarch64 plaintext server and client support through a
   dedicated IOCP/overlapped WinSock reactor, with Windows unit/E2E CI and ZIP releases.
+- `CLIENT LIST` and `CLIENT ID` report real connection ids and addresses.
+
+### Durability and performance
+
+- AOF rewrites and snapshots stream the state while mutations continue.
+- With `.always`, concurrent clients share AOF syncs.
+- Freeing memory, bulk deletes, and `FLUSH` no longer slow down with the number
+  of stored keys, and lookups stay fast when keys are constantly replaced.
+- A server refuses to start if its snapshots cannot be restored, or if another
+  process uses the same port, AOF, or snapshot directory.
+- Persistence failures are reported through the exit status. The final snapshot and
+  AOF flush also happen when the network layer fails.
+- `.maintenance.shutdown_timeout_ms` limits the shutdown snapshot when the AOF holds
+  the same data, and `.client_buffer` sets the initial buffer size of connections.
+- A snapshot loads even if it exceeds `.memory.limit`; the server logs a warning and
+  rejects writes until memory is freed.
+- Snapshots saved after the system clock moved back are still loaded as the newest.
+- Expired keys are reclaimed before a write fails at the memory limit.
+- Mutations of a key whose previous value had expired survive a restart.
+
+### Fixed
+
+- Clients: pipelines of any length complete instead of stalling, failed connects
+  release their resources, C handles used on another thread return
+  `ZCACHED_RESULT_WRONG_THREAD` instead of hanging, and the C library leaves the
+  host's signal handlers alone. Network timeouts no longer make each request
+  slower with every idle connection.
+
+### Changed
+
+- The server rejects unknown command-line options and a missing `--config-path`
+  file, and daemon mode uses `.daemon.working_directory`, reports startup failures
+  to the launching command, and locks its PID file.
+- Logging runs on its own thread with a bounded queue, defaults to `.info`, and
+  records expected client errors only at `.debug` level.
+- `zcached-cli` supports TLS, prints results to standard output, and exits with a
+  non-zero status on errors.
 
 ### Security
 
+- New log files are private to the server account, and every log record is one
+  escaped line. `zcached-cli auth` keeps the mode and owner of `auth.zon` and
+  accepts only what the server accepts; simultaneous edits are all kept.
 - TLS credentials and client verification requirements are validated at
   startup.
 - Authentication tokens are stored only as SHA-256 hashes in `auth.zon`.
 - Network payload logging is disabled by default.
 - Resource limits bound requests, pipelines, responses, active clients, and
   stored memory.
+- Failed `AUTH` attempts are limited and logged per source address. One deadline
+  covers a connection until it authenticates, and its input is limited to 16 KiB.
+- Commands whose reply depends on the stored value need read access: `INCR`, `DECR`,
+  `APPEND`, `EXPIRE`, `PERSIST`, `MSETNX`, and `COPY` without `REPLACE`. `EXPIRE` and
+  `GETEX` need delete access when they delete the key. `*` in a deny list denies every
+  command. `AUTH RELOAD` reads the file only for administrators.
+- Input of other protocols, such as HTTP, closes the connection.
+- Truncated frames return `UNPROCESSABLE`, and `GET` and `COPY` return
+  `INVALID_COMMAND` for unsupported arguments.
+- Error values in requests are rejected. Nested sets, maps, and arrays compare by
+  content, with keyed hashing that crafted input cannot slow down.
+- `MGET` and `KEYS` stop at the response limit, and large buffers are released when
+  a connection goes quiet.
+- Failed TLS handshakes no longer leak memory, and TLS sessions resume when client
+  certificates are verified.
+- The server survives a shortage of file descriptors and raises its open-file limit
+  at startup. Logs show client addresses, and the whitelist matches IPv4-mapped ones.
+- Very large and very small floats are encoded with their exact length.
 
 ### Compatibility
 

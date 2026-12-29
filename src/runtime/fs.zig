@@ -2,12 +2,22 @@
 //! Handles own their underlying resources and must be closed; operations return
 //! platform errors unless their signatures are infallible.
 const std = @import("std");
+const builtin = @import("builtin");
 const runtime_io = @import("runtime_io");
 
 const Io = std.Io;
 
+/// Largest request passed to the system at once: macOS rejects 2 GiB and more.
+const max_transfer = 1 << 30;
+
 /// Standard-library path utilities used with directory handles.
 pub const path = Io.Dir.path;
+
+/// Permissions for files holding stored data: accessible only to the owner.
+/// Windows files inherit the access rules of their directory.
+pub const private_file: Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+/// Permissions for directories created for stored data.
+pub const private_dir: Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
 
 /// An open file handle whose operations use the current runtime I/O interface.
 pub const File = struct {
@@ -49,7 +59,7 @@ pub const File = struct {
     pub fn readAll(self: File, buffer: []u8) !usize {
         var total: usize = 0;
         while (total < buffer.len) {
-            const count = try self.read(buffer[total..]);
+            const count = try self.read(buffer[total..][0..@min(buffer.len - total, max_transfer)]);
             if (count == 0) break;
             total += count;
         }
@@ -82,7 +92,12 @@ pub const File = struct {
 
     /// Writes all bytes, retrying or suspending as required by the active I/O.
     pub fn writeAll(self: File, bytes: []const u8) !void {
-        try self.inner.writeStreamingAll(runtime_io.get(), bytes);
+        var rest = bytes;
+        while (rest.len != 0) {
+            const length = @min(rest.len, max_transfer);
+            try self.inner.writeStreamingAll(runtime_io.get(), rest[0..length]);
+            rest = rest[length..];
+        }
     }
 
     /// Writes one streaming chunk and returns the number of bytes accepted.
@@ -93,6 +108,15 @@ pub const File = struct {
     /// Creates a streaming writer using caller-owned scratch storage.
     pub fn writer(self: File, buffer: []u8) Io.File.Writer {
         return self.inner.writerStreaming(runtime_io.get(), buffer);
+    }
+
+    /// Waits until written data has reached the storage device itself.
+    pub fn sync(self: File) !void {
+        try self.inner.sync(runtime_io.get());
+        // On macOS fsync leaves data in the drive's volatile cache. Some network
+        // and external file systems do not support flushing it, so ignore errors.
+        if (builtin.os.tag.isDarwin())
+            _ = std.posix.system.fcntl(self.inner.handle, std.posix.F.FULLFSYNC, @as(c_int, 1));
     }
 
     /// Seeks to `offset` bytes relative to end-of-file; negative targets fail.
@@ -107,6 +131,11 @@ pub const File = struct {
     /// Acquires the requested file lock, potentially waiting through runtime I/O.
     pub fn lock(self: File, lock_type: Lock) !void {
         try self.inner.lock(runtime_io.get(), lock_type);
+    }
+
+    /// Attempts to acquire the lock; returns false if another handle holds it.
+    pub fn tryLock(self: File, lock_type: Lock) !bool {
+        return self.inner.tryLock(runtime_io.get(), lock_type);
     }
 
     /// Releases the file lock held through this handle.
@@ -164,6 +193,11 @@ pub const Dir = struct {
         try self.inner.createDirPath(runtime_io.get(), path_arg);
     }
 
+    /// Like `makePath`, but new directories are accessible only to the owner.
+    pub fn makePrivatePath(self: Dir, path_arg: []const u8) !void {
+        _ = try self.inner.createDirPathStatus(runtime_io.get(), path_arg, private_dir);
+    }
+
     /// Removes a file relative to this directory.
     pub fn deleteFile(self: Dir, path_arg: []const u8) !void {
         try self.inner.deleteFile(runtime_io.get(), path_arg);
@@ -204,6 +238,73 @@ pub const Dir = struct {
             return self.inner.next(runtime_io.get());
         }
     };
+};
+
+/// Makes a rename or creation of `file_path` durable by syncing its directory.
+/// Windows journals directory changes and offers no equivalent operation.
+pub fn syncParent(file_path: []const u8) !void {
+    if (builtin.os.tag == .windows) return;
+    const dir = try cwd().openDir(path.dirname(file_path) orelse ".", .{ .iterate = true });
+    defer dir.close();
+    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.inner.handle))) {
+        // Some filesystems do not support syncing directories.
+        .SUCCESS, .INVAL => return,
+        .INTR => continue,
+        .IO => return error.InputOutput,
+        else => |err| return std.posix.unexpectedErrno(err),
+    };
+}
+
+/// Takes an exclusive advisory lock by creating `lock_path` or opening it.
+/// Returns `AlreadyLocked` if another process holds it. The operating system
+/// drops the lock when the file closes or the process ends, so a crash never
+/// leaves it behind.
+pub fn acquireLock(lock_path: []const u8) !File {
+    const file = try cwd().createFile(lock_path, .{ .truncate = false, .permissions = private_file });
+    errdefer file.close();
+    if (!try file.tryLock(.exclusive)) return error.AlreadyLocked;
+    return file;
+}
+
+/// Exclusive right to replace files in one directory, held until `release`.
+pub const DirectoryLock = struct {
+    file: File,
+
+    /// Waits up to `timeout_ms` for the lock on the directory of `file_path`.
+    /// POSIX locks the directory itself, which leaves no lock file behind that
+    /// another user could not open; Windows needs a file next to `file_path`.
+    pub fn acquire(allocator: std.mem.Allocator, file_path: []const u8, timeout_ms: i64) !DirectoryLock {
+        const deadline = runtime_io.awakeMilliseconds() + timeout_ms;
+        while (true) {
+            if (try tryAcquire(allocator, file_path)) |file| return .{ .file = file };
+            if (runtime_io.awakeMilliseconds() >= deadline) return error.AlreadyLocked;
+            runtime_io.sleepNanoseconds(10 * std.time.ns_per_ms);
+        }
+    }
+
+    pub fn release(self: DirectoryLock) void {
+        self.file.close();
+    }
+
+    fn tryAcquire(allocator: std.mem.Allocator, file_path: []const u8) !?File {
+        if (builtin.os.tag == .windows) {
+            const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{file_path});
+            defer allocator.free(lock_path);
+            return acquireLock(lock_path) catch |err| if (err == error.AlreadyLocked) null else err;
+        }
+        const dir = try cwd().openDir(path.dirname(file_path) orelse ".", .{ .iterate = true });
+        errdefer dir.close();
+        while (true) switch (std.posix.errno(std.posix.system.flock(dir.inner.handle, std.posix.LOCK.EX | std.posix.LOCK.NB))) {
+            .SUCCESS => return .{ .inner = .{ .handle = dir.inner.handle, .flags = .{ .nonblocking = false } } },
+            .AGAIN => {
+                dir.close();
+                return null;
+            },
+            .INTR => continue,
+            // Network filesystems may support locks on files only.
+            else => return error.FileLocksUnsupported,
+        };
+    }
 };
 
 /// Returns a wrapper for the process current working directory.

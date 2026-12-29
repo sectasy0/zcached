@@ -13,8 +13,17 @@ const Mode = enum {
     all,
 };
 
+/// Flush strategies of the server's append-only file.
+const AofStrategy = enum {
+    no,
+    auto,
+    everysec,
+    always,
+};
+
 const Options = struct {
     mode: Mode = .all,
+    aof: AofStrategy = .everysec,
     duration_secs: u64 = 300,
     stress_duration_secs: ?u64 = null,
     soak_clients: usize = 16,
@@ -22,6 +31,7 @@ const Options = struct {
     requests_per_client: usize = 1_000,
     reconnect_every: usize = 1_000,
     max_memory_growth_mib: usize = 16,
+    max_rss_growth_mib: usize = 64,
 
     fn parse(args: []const [:0]const u8) !Options {
         if (args.len < 2) return error.MissingServerPath;
@@ -33,6 +43,8 @@ const Options = struct {
             const value = args[index + 1];
             if (std.mem.eql(u8, name, "--mode")) {
                 result.mode = std.meta.stringToEnum(Mode, value) orelse return error.InvalidMode;
+            } else if (std.mem.eql(u8, name, "--aof")) {
+                result.aof = std.meta.stringToEnum(AofStrategy, value) orelse return error.InvalidAofStrategy;
             } else if (std.mem.eql(u8, name, "--duration-secs")) {
                 result.duration_secs = try parsePositive(u64, value);
             } else if (std.mem.eql(u8, name, "--stress-duration-secs")) {
@@ -47,17 +59,26 @@ const Options = struct {
                 result.reconnect_every = try parseBounded(usize, value, 1, 1_000_000);
             } else if (std.mem.eql(u8, name, "--max-memory-growth-mib")) {
                 result.max_memory_growth_mib = try parsePositive(usize, value);
+            } else if (std.mem.eql(u8, name, "--max-rss-growth-mib")) {
+                result.max_rss_growth_mib = try parsePositive(usize, value);
             } else {
                 return error.UnknownOption;
             }
         }
         return result;
     }
+
+    /// Server connection limit: every worker at once, plus the monitor and
+    /// connections that are still closing while a worker reconnects.
+    fn maxClients(self: Options) usize {
+        return @max(self.soak_clients, self.stress_clients) + 32;
+    }
 };
 
 const Shared = struct {
     io: Io,
     address: Io.net.IpAddress,
+    server_pid: std.process.Child.Id,
     client_count: usize = 0,
     ready_count: std.atomic.Value(usize) = .init(0),
     ready: Io.Event = .unset,
@@ -131,6 +152,9 @@ const MemoryStats = struct {
     peak: usize,
     final: usize,
     samples: usize,
+    /// Resident memory once every worker is connected, or null where it cannot be measured.
+    rss_baseline: ?usize,
+    rss_peak: usize,
 };
 
 const WorkloadResult = struct {
@@ -145,6 +169,10 @@ const MemoryMonitor = struct {
     peak: usize,
     final: usize,
     samples: usize = 0,
+    /// Set by `runWorkers` before the workload starts; sampling begins afterwards.
+    measure_rss: std.atomic.Value(bool) = .init(false),
+    rss_baseline: ?usize = null,
+    rss_peak: usize = 0,
     result: ?anyerror = null,
 
     fn run(self: *MemoryMonitor) void {
@@ -157,9 +185,16 @@ const MemoryMonitor = struct {
         self.record(self.baseline);
         while (self.running.load(.acquire)) {
             self.record(try readUsedMemory(self.shared));
+            try self.recordRss();
             try self.shared.io.sleep(.fromMilliseconds(100), .awake);
         }
         self.record(try readUsedMemory(self.shared));
+        try self.recordRss();
+    }
+
+    fn recordRss(self: *MemoryMonitor) !void {
+        if (!self.measure_rss.load(.acquire)) return;
+        self.rss_peak = @max(self.rss_peak, try readRss(self.shared) orelse return);
     }
 
     fn record(self: *MemoryMonitor, value: usize) void {
@@ -177,6 +212,8 @@ const MemoryMonitor = struct {
             .peak = self.peak,
             .final = self.final,
             .samples = self.samples,
+            .rss_baseline = self.rss_baseline,
+            .rss_peak = self.rss_peak,
         };
     }
 };
@@ -193,15 +230,22 @@ fn parseBounded(comptime T: type, value: []const u8, minimum: T, maximum: T) !T 
     return parsed;
 }
 
+/// Opens one connection at a time and waits for a reply on it, so that a burst of
+/// clients cannot overflow the listen backlog, which macOS caps at 128.
 fn connect(shared: *Shared, io: Io) !client.Client {
     try shared.connect_mutex.lock(shared.io);
     defer shared.connect_mutex.unlock(shared.io);
-    return client.Client.connect(allocator, io, "127.0.0.1", shared.address.getPort(), null, .{
+    var zclient = try client.Client.connect(allocator, io, "127.0.0.1", shared.address.getPort(), null, .{
         .connect_timeout_ms = 0,
         .read_timeout_ms = 30_000,
         .write_timeout_ms = 30_000,
         .reconnect_attempts = 0,
     });
+    errdefer zclient.deinit();
+    var response = try zclient.ping();
+    defer response.deinit();
+    try expectValue(response, .{ .sstr = "PONG" });
+    return zclient;
 }
 
 fn readUsedMemory(shared: *Shared) !usize {
@@ -221,6 +265,20 @@ fn readUsedMemory(shared: *Shared) !usize {
     const value_start = marker_index + marker.len;
     const value_end = std.mem.indexOfScalarPos(u8, info, value_start, '\r') orelse info.len;
     return std.fmt.parseInt(usize, info[value_start..value_end], 10);
+}
+
+/// Returns the server's resident set size in bytes, or null on Windows.
+fn readRss(shared: *Shared) !?usize {
+    if (@import("builtin").os.tag == .windows) return null;
+    var pid_buffer: [32]u8 = undefined;
+    const pid = try std.fmt.bufPrint(&pid_buffer, "{d}", .{shared.server_pid});
+    const result = try std.process.run(allocator, shared.io, .{
+        .argv = &.{ "ps", "-o", "rss=", "-p", pid },
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    const kib = try std.fmt.parseInt(usize, std.mem.trim(u8, result.stdout, " \n"), 10);
+    return kib * 1024;
 }
 
 fn expectValue(response: client.Response, expected: client.Value) !void {
@@ -337,6 +395,8 @@ fn runWorkers(
     }
 
     try shared.ready.wait(shared.io);
+    monitor.rss_baseline = try readRss(shared);
+    monitor.measure_rss.store(true, .release);
     shared.start.set(shared.io);
     for (threads[0..spawned]) |thread| thread.join();
     spawned = 0;
@@ -369,33 +429,30 @@ fn waitForServer(shared: *Shared) !void {
             },
             else => return err,
         };
-        defer zclient.deinit();
-        var response = try zclient.ping();
-        defer response.deinit();
-        try expectValue(response, .{ .sstr = "PONG" });
+        zclient.deinit();
         return;
     }
     std.debug.print("Server did not accept connections on port {d}\n", .{shared.address.getPort()});
     return error.ServerStartupTimeout;
 }
 
-fn createConfig(io: Io, root: []const u8, port: u16) !void {
+fn createConfig(io: Io, root: []const u8, port: u16, options: Options) !void {
     var buffer: [2048]u8 = undefined;
     const config = try std.fmt.bufPrint(
         &buffer,
         \\.{{
         \\    .address = "127.0.0.1", .port = {d}, .workers = 8,
-        \\    .max_clients = 128, .client_buffer = 4096,
+        \\    .max_clients = {d}, .client_buffer = 4096,
         \\    .memory = .{{ .limit = 0 }},
         \\    .log_network_payloads = false,
         \\    .tls = .{{ .enabled = false }},
         \\    .snapshot = .{{ .path = "{s}/snapshots", .interval_secs = 0 }},
-        \\    .aof = .{{ .flush_strategy = .no, .path = "{s}/appendonly.aof" }},
+        \\    .aof = .{{ .flush_strategy = .{s}, .path = "{s}/appendonly.aof", .rewrite_min_size = "1MiB" }},
         \\    .whitelist = .{{ "127.0.0.1" }},
         \\}}
         \\
     ,
-        .{ port, root, root },
+        .{ port, options.maxClients(), root, @tagName(options.aof), root },
     );
     const path = try std.fmt.allocPrint(allocator, "{s}/config.zon", .{root});
     defer allocator.free(path);
@@ -415,16 +472,20 @@ fn stopServer(io: Io, process: *std.process.Child) !void {
         return error.ServerExitedUncleanly;
 }
 
-fn expectMemoryBounded(result: WorkloadResult, max_growth_mib: usize) !void {
+fn expectMemoryBounded(result: WorkloadResult, options: Options) !void {
+    const memory = result.memory;
+    try expectGrowthBounded("stored data", memory.baseline, memory.peak, options.max_memory_growth_mib);
+    if (memory.rss_baseline) |baseline|
+        try expectGrowthBounded("resident", baseline, memory.rss_peak, options.max_rss_growth_mib);
+}
+
+fn expectGrowthBounded(name: []const u8, baseline: usize, peak: usize, max_growth_mib: usize) !void {
     const max_growth = try std.math.mul(usize, max_growth_mib, 1024 * 1024);
-    const growth = if (result.memory.peak >= result.memory.baseline)
-        result.memory.peak - result.memory.baseline
-    else
-        0;
+    const growth = peak -| baseline;
     if (growth > max_growth) {
         std.debug.print(
-            "memory growth exceeded limit: peak={d} baseline={d} growth={d} limit={d}\n",
-            .{ result.memory.peak, result.memory.baseline, growth, max_growth },
+            "{s} memory growth exceeded limit: peak={d} baseline={d} growth={d} limit={d}\n",
+            .{ name, peak, baseline, growth, max_growth },
         );
         return error.MemoryGrowthLimitExceeded;
     }
@@ -434,7 +495,8 @@ fn mib(bytes: usize) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0);
 }
 
-fn runSoak(shared: *Shared, options: Options) !void {
+/// Runs the soak workload and returns the resulting counter value.
+fn runSoak(shared: *Shared, options: Options) !i64 {
     try initializeCounter(shared);
     const deadline_ns = std.Io.Clock.awake.now(shared.io).nanoseconds +
         try std.math.mul(i96, @intCast(options.duration_secs), std.time.ns_per_s);
@@ -446,11 +508,12 @@ fn runSoak(shared: *Shared, options: Options) !void {
         deadline_ns,
         options.reconnect_every,
     );
-    try verifyCounter(shared, @intCast(result.operations));
-    try expectMemoryBounded(result, options.max_memory_growth_mib);
+    const counter: i64 = @intCast(result.operations);
+    try verifyCounter(shared, counter);
+    try expectMemoryBounded(result, options);
     const elapsed_secs = @as(f64, @floatFromInt(std.Io.Clock.awake.now(shared.io).nanoseconds - start)) /
         @as(f64, std.time.ns_per_s);
-    std.debug.print("soak: {d} clients, {d} iterations, {d:.2}s, {d:.0} iter/s, memory {d:.2}/{d:.2}/{d:.2} MiB baseline/peak/final ({d} samples)\n", .{
+    std.debug.print("soak: {d} clients, {d} iterations, {d:.2}s, {d:.0} iter/s, memory {d:.2}/{d:.2}/{d:.2} MiB baseline/peak/final ({d} samples), RSS {d:.0}/{d:.0} MiB baseline/peak\n", .{
         options.soak_clients,
         result.operations,
         elapsed_secs,
@@ -459,10 +522,14 @@ fn runSoak(shared: *Shared, options: Options) !void {
         mib(result.memory.peak),
         mib(result.memory.final),
         result.memory.samples,
+        mib(result.memory.rss_baseline orelse 0),
+        mib(result.memory.rss_peak),
     });
+    return counter;
 }
 
-fn runStress(shared: *Shared, options: Options) !void {
+/// Runs the stress workload and returns the resulting counter value.
+fn runStress(shared: *Shared, options: Options) !i64 {
     try initializeCounter(shared);
     const deadline_ns = if (options.stress_duration_secs) |duration_secs|
         std.Io.Clock.awake.now(shared.io).nanoseconds +
@@ -477,15 +544,16 @@ fn runStress(shared: *Shared, options: Options) !void {
         deadline_ns,
         options.reconnect_every,
     );
-    try verifyCounter(shared, @intCast(result.operations));
-    try expectMemoryBounded(result, options.max_memory_growth_mib);
+    const counter: i64 = @intCast(result.operations);
+    try verifyCounter(shared, counter);
+    try expectMemoryBounded(result, options);
     if (iterations != null) {
         try std.testing.expectEqual(
             std.math.mul(usize, options.stress_clients, options.requests_per_client),
             result.operations,
         );
     }
-    std.debug.print("stress: {d} clients, {d} pipeline iterations, {d} validated commands, memory {d:.2}/{d:.2}/{d:.2} MiB baseline/peak/final ({d} samples)\n", .{
+    std.debug.print("stress: {d} clients, {d} pipeline iterations, {d} validated commands, memory {d:.2}/{d:.2}/{d:.2} MiB baseline/peak/final ({d} samples), RSS {d:.0}/{d:.0} MiB baseline/peak\n", .{
         options.stress_clients,
         result.operations,
         result.operations * 4,
@@ -493,6 +561,18 @@ fn runStress(shared: *Shared, options: Options) !void {
         mib(result.memory.peak),
         mib(result.memory.final),
         result.memory.samples,
+        mib(result.memory.rss_baseline orelse 0),
+        mib(result.memory.rss_peak),
+    });
+    return counter;
+}
+
+fn startServer(io: Io, argv: []const []const u8) !std.process.Child {
+    return std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
     });
 }
 
@@ -513,6 +593,7 @@ fn runReliability(init: std.process.Init) !void {
             \\  [--stress-clients 1..512] [--requests 1..1000000]
             \\  [--stress-duration-secs N]
             \\  [--reconnect-every 1..1000000] [--max-memory-growth-mib N]
+            \\  [--aof no|auto|everysec|always] [--max-rss-growth-mib N]
             \\
         , .{});
         return err;
@@ -534,35 +615,39 @@ fn runReliability(init: std.process.Init) !void {
     };
 
     const address = try reservePort(io);
-    try createConfig(io, root, address.getPort());
+    try createConfig(io, root, address.getPort(), options);
     const config_path = try std.fmt.allocPrint(allocator, "{s}/config.zon", .{root});
     defer allocator.free(config_path);
     const log_path = try std.fmt.allocPrint(allocator, "{s}/server.log", .{root});
     defer allocator.free(log_path);
     const argv = [_][]const u8{ args[1], "--config-path", config_path, "--log-path", log_path };
-    var process = try std.process.spawn(io, .{
-        .argv = &argv,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .inherit,
-    });
+    var process = try startServer(io, &argv);
     var stopped = false;
     defer if (!stopped) process.kill(io);
 
-    var shared: Shared = .{ .io = io, .address = address };
+    var shared: Shared = .{ .io = io, .address = address, .server_pid = process.id.? };
     try waitForServer(&shared);
 
-    switch (options.mode) {
+    const counter = switch (options.mode) {
         .soak => try runSoak(&shared, options),
         .stress => try runStress(&shared, options),
-        .all => {
-            try runSoak(&shared, options);
+        .all => all: {
+            _ = try runSoak(&shared, options);
             resetShared(&shared);
-            try runStress(&shared, options);
+            break :all try runStress(&shared, options);
         },
-    }
-    try stopServer(io, &process);
+    };
     stopped = true;
+    try stopServer(io, &process);
+
+    // On Windows the server is killed, which may lose the last unflushed second.
+    if (options.aof == .no or @import("builtin").os.tag == .windows) return;
+    process = try startServer(io, &argv);
+    stopped = false;
+    try waitForServer(&shared);
+    try verifyCounter(&shared, counter);
+    stopped = true;
+    try stopServer(io, &process);
 }
 
 pub fn main(init: std.process.Init) !void {

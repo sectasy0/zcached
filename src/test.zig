@@ -1,15 +1,17 @@
 comptime {
+    _ = @import("tests/helper.zig");
     _ = @import("tests/protocol/handler.zig");
     _ = @import("tests/protocol/serializer.zig");
     _ = @import("tests/protocol/deserializer.zig");
     _ = @import("tests/protocol/types.zig");
     _ = @import("tests/protocol/set.zig");
+    _ = @import("tests/protocol/frame.zig");
     _ = @import("tests/protocol/conformance.zig");
 
     _ = @import("tests/server/config.zig");
     _ = @import("tests/server/cli.zig");
     _ = @import("tests/server/logger.zig");
-    _ = @import("tests/server/tracing.zig");
+    if (@import("builtin").os.tag != .windows) _ = @import("tests/server/daemon.zig");
     _ = @import("tests/server/utils.zig");
 
     _ = @import("tests/background/fifo.zig");
@@ -23,6 +25,7 @@ comptime {
     _ = @import("tests/server/errors.zig");
     _ = @import("tests/server/requests.zig");
     _ = @import("tests/server/access.zig");
+    _ = @import("tests/server/auth.zig");
 
     _ = @import("tests/server/memory.zig");
     _ = @import("tests/server/snapshot.zig");

@@ -1,15 +1,15 @@
 # Supported platforms and requirements
 
-zcached 1.0 supports the following native release targets:
+zcached 1.0 supports the following native targets:
 
-| Operating system | Architecture | Event backend |
-| --- | --- | --- |
-| Linux | x86_64 | io_uring |
-| Linux | aarch64 | io_uring |
-| macOS | x86_64 | kqueue |
-| macOS | aarch64 (Apple Silicon) | kqueue |
-| Windows | x86_64 | IOCP/overlapped WinSock reactor |
-| Windows | aarch64 | IOCP/overlapped WinSock reactor |
+| Operating system | Architecture | Event backend | Release archive |
+| --- | --- | --- | --- |
+| Linux | x86_64 | io_uring | yes |
+| Linux | aarch64 | io_uring | yes |
+| macOS | x86_64 | kqueue | no; build from source, not covered by CI |
+| macOS | aarch64 (Apple Silicon) | kqueue | yes |
+| Windows | x86_64 | IOCP/overlapped WinSock reactor | yes |
+| Windows | aarch64 | IOCP/overlapped WinSock reactor | yes |
 
 Native Windows plaintext and TLS server/client support is available. Windows
 loads OpenSSL 3 dynamically at runtime, so `libssl-3-*.dll` and
@@ -17,7 +17,7 @@ loads OpenSSL 3 dynamically at runtime, so `libssl-3-*.dll` and
 
 ## Build requirements
 
-- Zig 0.17.1. This is a hard requirement of the build scripts.
+- Zig 0.17.1 or a later 0.17 release. The build rejects other versions.
 - A Unix libc and C linker on Unix targets, or Zig's MinGW C runtime on Windows.
 - OpenSSL 3 headers and libraries for TLS binaries and tests on Unix targets.
 - OpenSSL 3 runtime DLLs on Windows (`libssl-3-x64.dll` /
@@ -33,7 +33,8 @@ also creates client libraries whose public ABI includes TLS.
 ## Containers
 
 Official images target `linux/amd64` and `linux/arm64`. The runtime must allow
-the io_uring syscall set; restrictive seccomp profiles can prevent startup.
+the io_uring syscall set, which Docker's default seccomp profile blocks; see the
+[operations guide](operations.md#docker) for a suitable profile.
 zcached reports the unsupported ring as a startup failure rather than silently
 using a different network backend.
 
@@ -42,10 +43,10 @@ The container runs as the unprivileged `zcached` user.
 
 ## Verification coverage
 
-CI runs native Debug tests on Linux x86_64/aarch64, macOS aarch64, and Windows
-x86_64, and builds Debug, ReleaseSafe, and ReleaseFast variants including TLS.
+CI runs the native tests in the debug, safe, and fast build modes on Linux
+x86_64/aarch64, macOS aarch64, and Windows x86_64, and builds the TLS server in each.
+It also starts the Docker image with `docker-compose.yml` on Linux x86_64.
 A separate Linux x86_64 ThreadSanitizer smoke test runs the concurrent stress
 workload. Windows ARM64 test binaries are cross-compiled and linked on
 `windows-latest`; CI does not currently run native Windows ARM64 tests.
-The macOS x86_64 release is built separately and is not covered by the native
-test matrix.
+macOS x86_64 is neither built nor tested by CI.

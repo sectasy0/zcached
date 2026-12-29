@@ -7,6 +7,13 @@ const Connection = @import("connection.zig");
 const StreamServer = @import("stream_server.zig");
 const Context = @import("../context.zig");
 const Processor = @import("../processing/requests.zig").Processor;
+const Clients = @import("clients.zig");
+const LogLimiter = @import("log_limiter.zig");
+const consts = @import("consts.zig");
+const descriptors = @import("descriptors.zig");
+const socket = @import("socket.zig");
+const deadline = socket.deadline;
+const earlier = socket.earlier;
 
 /// Current server type, used by lifecycle and worker methods.
 const Server = @This();
@@ -20,6 +27,19 @@ allocator: std.mem.Allocator,
 /// Global client admission budget owned by the main acceptor.
 admission: std.Io.Semaphore,
 failed: std.atomic.Value(bool) = .init(false),
+clients: Clients = .{},
+accept_log: LogLimiter = .{ .burst = 1, .interval_seconds = 10 },
+handshake_log: LogLimiter = .{},
+/// Called once the listener and every worker are running.
+on_ready: ?*const fn () void = null,
+/// Called when shutdown begins, before waiting for commands that still run.
+on_stopping: ?struct { context: *anyopaque, call: *const fn (*anyopaque) void } = null,
+
+/// Pause after a failed accept; it doubles with every failure up to the maximum.
+const min_backoff_ms = 10;
+const max_backoff_ms = 1000;
+/// Time allowed for the last reply before a connection is closed.
+const final_reply_ms = 1000;
 
 const WorkerInbound = struct {
     allocator: std.mem.Allocator,
@@ -70,6 +90,8 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server 
         context.resources.logger.info("# zcached is running with TLS enabled", .{});
     }
 
+    descriptors.reserve(context.resources.logger, context.config.max_clients, context.config.workers);
+
     return .{
         .transport = try StreamServer.init(io, .{
             .reuse_address = true,
@@ -84,13 +106,13 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server 
 
 /// Starts the listener and worker runtimes, then joins started workers on shutdown.
 pub fn run(self: *Server, io: std.Io) !void {
-    self.context.resources.logger.info("# starting zcached server on tcp://{any} | workers={}", .{
+    self.context.resources.logger.info("# starting zcached server on tcp://{f} | workers={}", .{
         self.context.config.address,
         self.context.config.workers,
     });
     self.transport.listen(self.context.config.getAddress()) catch |err| {
         self.context.resources.logger.err(
-            "# startup failed: listener on tcp://{any}: {any}",
+            "# startup failed: listener on tcp://{f}: {any}",
             .{ self.context.config.address, err },
         );
         return err;
@@ -145,7 +167,7 @@ pub fn run(self: *Server, io: std.Io) !void {
         started += 1;
     }
     self.context.resources.logger.info(
-        "# zcached is ready on tcp://{any} | workers={} | tls={}",
+        "# zcached is ready on tcp://{f} | workers={} | tls={}",
         .{
             self.context.config.address,
             started,
@@ -153,7 +175,10 @@ pub fn run(self: *Server, io: std.Io) !void {
         },
     );
 
+    if (self.on_ready) |onReady| onReady();
+
     self.acceptAndDispatch(io, queues);
+    if (self.on_stopping) |hook| hook.call(hook.context);
     for (queues) |*queue| queue.available.post(io);
     for (workers[0..started]) |*worker| worker.join();
     started = 0;
@@ -191,61 +216,41 @@ fn runWorker(io: std.Io, self: *Server, inbound: *WorkerInbound) void {
 
 fn acceptAndDispatch(self: *Server, io: std.Io, queues: []WorkerInbound) void {
     defer self.context.running.store(false, .seq_cst);
-    const Result = union(enum) {
-        accepted: std.Io.net.Server.AcceptError!StreamServer.Connection,
-        tick: std.Io.Cancelable!void,
-    };
     var next_worker: usize = 0;
+    var backoff_ms: i64 = min_backoff_ms;
     while (self.context.running.load(.seq_cst)) {
-        self.admission.wait(io) catch |err| {
-            if (err == error.Canceled) return;
-            self.context.resources.logger.err("# admission wait failed: {any}", .{err});
-            self.context.running.store(false, .seq_cst);
-            self.failed.store(true, .release);
-            return;
+        self.admission.waitTimeout(io, deadline(io, 100)) catch |err| switch (err) {
+            error.Canceled => return,
+            // Every permit is in use; look for a shutdown request again.
+            error.Timeout => continue,
         };
-        var results: [2]Result = undefined;
-        var select = std.Io.Select(Result).init(io, &results);
-        defer select.cancelDiscard();
-        select.concurrent(.accepted, StreamServer.accept, .{ &self.transport, io }) catch |err| {
+        const accepted = acceptNext(&self.transport, io) catch |err| {
             self.admission.post(io);
-            self.context.resources.logger.err("# failed to schedule accept: {any}", .{err});
-            self.context.running.store(false, .seq_cst);
-            self.failed.store(true, .release);
-            return;
+            switch (err) {
+                error.Canceled => return,
+                error.ConnectionAborted => continue,
+                error.SocketNotListening => {
+                    self.context.resources.logger.err("# accept failed: {any}", .{err});
+                    self.failed.store(true, .release);
+                    return;
+                },
+                // Usually a shortage of descriptors or memory, which passes when clients leave.
+                else => {
+                    if (self.accept_log.admit()) |suppressed| self.context.resources.logger.err(
+                        "# accept failed, retrying: {s} (suppressed={d})",
+                        .{ @errorName(err), suppressed },
+                    );
+                    io.sleep(.fromMilliseconds(backoff_ms), .awake) catch return;
+                    backoff_ms = @min(backoff_ms * 2, max_backoff_ms);
+                    continue;
+                },
+            }
         };
-        select.concurrent(.tick, std.Io.sleep, .{ io, .fromMilliseconds(100), .awake }) catch |err| {
+        const connection = accepted orelse {
             self.admission.post(io);
-            self.context.resources.logger.err("# failed to schedule accept timeout: {any}", .{err});
-            self.context.running.store(false, .seq_cst);
-            self.failed.store(true, .release);
-            return;
+            continue;
         };
-        const event = select.await() catch |err| {
-            self.admission.post(io);
-            self.context.resources.logger.err("# acceptor wait failed: {any}", .{err});
-            self.context.running.store(false, .seq_cst);
-            self.failed.store(true, .release);
-            return;
-        };
-        const connection = switch (event) {
-            .accepted => |result| result catch |err| {
-                self.admission.post(io);
-                if (err == error.Canceled) return;
-                if (err == error.ConnectionAborted) continue;
-                self.context.resources.logger.err("# accept failed: {any}", .{err});
-                self.context.running.store(false, .seq_cst);
-                self.failed.store(true, .release);
-                return;
-            },
-            .tick => |result| {
-                self.admission.post(io);
-                result catch |err| {
-                    if (err == error.Canceled) return;
-                };
-                continue;
-            },
-        };
+        backoff_ms = min_backoff_ms;
         var dispatched = false;
         for (0..queues.len) |_| {
             if (queues[next_worker].tryPush(connection, io)) {
@@ -262,6 +267,47 @@ fn acceptAndDispatch(self: *Server, io: std.Io, queues: []WorkerInbound) void {
             self.context.resources.logger.warn("# accepted connection dropped: all worker inboxes are full", .{});
         }
     }
+}
+
+/// Outcome of one of the tasks that `acceptNext` waits for.
+pub const AcceptEvent = union(enum) {
+    accepted: std.Io.net.Server.AcceptError!StreamServer.Connection,
+    tick: std.Io.Cancelable!void,
+};
+
+/// Accepts one connection, or returns null after a short wait so that the caller can notice shutdown.
+fn acceptNext(transport: *StreamServer, io: std.Io) !?StreamServer.Connection {
+    var buffer: [2]AcceptEvent = undefined;
+    var select = std.Io.Select(AcceptEvent).init(io, &buffer);
+    errdefer if (collectAccept(&select, null)) |accepted| {
+        if (accepted) |connection| {
+            var stream = connection.stream;
+            stream.close();
+        }
+    } else |_| {};
+    try select.concurrent(.accepted, StreamServer.accept, .{ transport, io });
+    try select.concurrent(.tick, std.Io.sleep, .{ io, .fromMilliseconds(100), .awake });
+    const first = try select.await();
+    return collectAccept(&select, first);
+}
+
+/// Ends the remaining tasks and returns the accepted connection, even if it
+/// arrived while the accept was being cancelled.
+pub fn collectAccept(
+    select: *std.Io.Select(AcceptEvent),
+    first: ?AcceptEvent,
+) std.Io.net.Server.AcceptError!?StreamServer.Connection {
+    var outcome: std.Io.net.Server.AcceptError!?StreamServer.Connection = null;
+    var next = first orelse select.cancel();
+    while (next) |event| : (next = select.cancel()) switch (event) {
+        .accepted => |result| if (result) |connection| {
+            outcome = connection;
+        } else |err| if (err != error.Canceled) {
+            outcome = err;
+        },
+        .tick => {},
+    };
+    return outcome;
 }
 
 fn consumeConnections(self: *Server, io: std.Io, inbound: *WorkerInbound) std.Io.Cancelable!void {
@@ -284,99 +330,121 @@ fn consumeConnections(self: *Server, io: std.Io, inbound: *WorkerInbound) std.Io
 }
 
 /// Applies access and TLS checks, then processes framed requests until the client closes.
+/// With authentication on, one deadline covers everything up to a successful AUTH.
 fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Cancelable!void {
-    const deadline = @import("socket.zig").deadline;
-    const network = self.context.config.network;
+    const config = self.context.config;
+    const network = config.network;
+    const logger = self.context.resources.logger;
+    const metrics = self.context.resources.metrics;
     defer self.admission.post(io);
     var accepted = incoming;
     defer accepted.stream.close();
 
-    access.verify(self.context.config, self.context.resources.logger, accepted.address) catch return;
+    access.verify(config, logger, accepted.address) catch return;
 
-    self.transport.upgrade(&accepted.stream, deadline(io, network.idle_timeout_ms)) catch |err| {
+    var auth_deadline: std.Io.Timeout = if (config.auth.enabled) deadline(io, config.auth.timeout_ms) else .none;
+
+    self.transport.upgrade(&accepted.stream, earlier(deadline(io, network.idle_timeout_ms), auth_deadline)) catch |err| {
         if (err == error.Canceled) return error.Canceled;
-        self.context.resources.logger.err("# TLS handshake failed: {any}", .{err});
+        if (socket.expired(io, auth_deadline)) metrics.authTimeout();
+        if (self.handshake_log.admit()) |suppressed| logger.err(
+            "# TLS handshake failed: address={f} error={s} suppressed={d}",
+            .{ accepted.address, @errorName(err), suppressed },
+        );
         return;
     };
 
-    var connection = Connection.init(self.allocator, accepted) catch |err| {
-        self.context.resources.logger.err("# failed to initialize connection: {any}", .{err});
+    var connection = Connection.init(self.allocator, accepted, config.client_buffer) catch |err| {
+        logger.err("# failed to initialize connection: {any}", .{err});
         return;
     };
     defer connection.deinit();
     var processor = Processor.init(self.allocator, self.context) catch |err| {
-        self.context.resources.logger.err("# failed to initialize request processor: {any}", .{err});
+        logger.err("# failed to initialize request processor: {any}", .{err});
         return;
     };
     defer processor.deinit();
-    self.context.resources.metrics.connectionOpened();
-    defer self.context.resources.metrics.connectionClosed();
+    var client: Clients.Client = undefined;
+    self.clients.add(&client, accepted.address);
+    defer self.clients.remove(&client);
+    processor.cmd_handler.client = &client;
+    metrics.connectionOpened();
+    defer metrics.connectionClosed();
 
-    self.context.resources.logger.info("# new connection from: {any}", .{accepted.address});
-    defer self.context.resources.logger.info("# connection with client closed: {any}", .{accepted.address});
+    logger.info("# new connection from: {f}", .{accepted.address});
+    defer logger.info("# connection with client closed: {f}", .{accepted.address});
 
     var request_deadline: std.Io.Timeout = .none;
-    var auth_deadline = if (self.context.config.auth.enabled)
-        deadline(io, self.context.config.auth.timeout_ms)
-    else
-        .none;
     while (self.context.running.load(.seq_cst)) {
-        const idle_deadline = deadline(io, network.idle_timeout_ms);
-        var read_deadline = if (request_deadline == .none) idle_deadline else if (idle_deadline == .none or
-            request_deadline.deadline.raw.nanoseconds <= idle_deadline.deadline.raw.nanoseconds) request_deadline else idle_deadline;
-        if (!connection.auth.isAuthenticated() and auth_deadline != .none and
-            (read_deadline == .none or auth_deadline.deadline.raw.nanoseconds < read_deadline.deadline.raw.nanoseconds))
-            read_deadline = auth_deadline;
-        const max_size = self.context.config.max_request_size;
-        connection.readPendingTimed(if (max_size == 0) std.math.maxInt(usize) else max_size, read_deadline) catch |err| {
-            self.context.resources.metrics.requestBytes(connection.last_read_bytes);
-            switch (err) {
-                error.IncompleteMessage => {
-                    if (request_deadline == .none) request_deadline = deadline(io, network.request_timeout_ms);
-                    continue;
-                },
-                error.Canceled => return error.Canceled,
-                error.Timeout => {
-                    self.context.resources.metrics.readTimeout();
-                    if (self.context.config.auth.enabled and !connection.auth.isAuthenticated()) {
-                        self.context.resources.metrics.authTimeout();
-                        processor.sendConnectionError(&connection, error.AuthTimeout);
-                        connection.writePendingTimed(deadline(io, network.write_timeout_ms)) catch |write_err|
-                            self.context.resources.logger.debug("# failed to send auth timeout: {any}", .{write_err});
-                    }
-                    return;
-                },
-                error.ConnectionClosed, error.ConnectionResetByPeer, error.SocketUnconnected => return,
-                error.MessageTooLarge => {
-                    self.context.resources.metrics.requestLimitRejected();
-                    self.context.resources.logger.warn("# request rejected: input size limit exceeded", .{});
-                    return;
-                },
-                else => {
-                    self.context.resources.logger.err("# failed to read request: {any}", .{err});
-                    return;
-                },
-            }
+        const read_deadline = earlier(request_deadline, earlier(deadline(io, network.idle_timeout_ms), auth_deadline));
+        connection.readPendingQuiet(self.requestLimit(&connection), read_deadline) catch |err| switch (err) {
+            // Other protocols may never send a frame terminator, so they are answered at once.
+            error.IncompleteMessage => if (!connection.hasForeignInput()) {
+                metrics.requestBytes(connection.last_read_bytes);
+                if (request_deadline == .none) request_deadline = deadline(io, network.request_timeout_ms);
+                continue;
+            },
+            else => {
+                metrics.requestBytes(connection.last_read_bytes);
+                switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.Timeout => {
+                        metrics.readTimeout();
+                        if (config.auth.enabled and !connection.auth.isAuthenticated()) {
+                            metrics.authTimeout();
+                            processor.sendConnectionError(&connection, error.AuthTimeout);
+                            // The deadline has passed; this only lets the reply leave the server.
+                            connection.writePendingTimed(earlier(
+                                deadline(io, network.write_timeout_ms),
+                                deadline(io, final_reply_ms),
+                            )) catch |write_err|
+                                logger.debug("# failed to send auth timeout: {any}", .{write_err});
+                        }
+                        return;
+                    },
+                    error.ConnectionClosed, error.ConnectionResetByPeer, error.SocketUnconnected => return,
+                    error.MessageTooLarge => {
+                        metrics.requestLimitRejected();
+                        logger.warn("# request rejected: input size limit exceeded", .{});
+                        return;
+                    },
+                    else => {
+                        logger.err("# failed to read request: {any}", .{err});
+                        return;
+                    },
+                }
+            },
         };
-        self.context.resources.metrics.requestBytes(connection.last_read_bytes);
-        // A completed frame starts a new deadline only if this read also began the next frame.
-        const ends_in_frame = connection.accumulator.items[connection.accumulator.items.len - 1] == @import("consts.zig").EXT_CHAR;
-        request_deadline = if (ends_in_frame) .none else deadline(io, network.request_timeout_ms);
+        metrics.requestBytes(connection.last_read_bytes);
+        // Bytes left after the complete frames belong to a request begun by this read.
+        const next_request_deadline = deadline(io, network.request_timeout_ms);
         while (true) {
             processor.deframe(&connection);
             if (connection.auth.isAuthenticated()) auth_deadline = .none;
             if (connection.tx_accumulator.items.len == 0) break;
             const batch_bytes = connection.tx_accumulator.items.len;
-            connection.writePendingTimed(deadline(io, network.write_timeout_ms)) catch |err| {
+            connection.writePendingTimed(earlier(deadline(io, network.write_timeout_ms), auth_deadline)) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
-                self.context.resources.metrics.writeFailed();
-                self.context.resources.logger.err("# failed to write response: {any}", .{err});
+                if (err == error.Timeout and socket.expired(io, auth_deadline)) metrics.authTimeout();
+                metrics.writeFailed();
+                logger.err("# failed to write response: {any}", .{err});
                 return;
             };
-            self.context.resources.metrics.responseBatch(batch_bytes);
+            metrics.responseBatch(batch_bytes);
+            if (connection.closing) return;
             if (!connection.hasPendingFrame()) break;
         }
+        request_deadline = if (connection.hasUnread()) next_request_deadline else .none;
     }
+}
+
+/// Unread request bytes this connection may buffer; clients that still have to
+/// authenticate get only what an AUTH command needs.
+fn requestLimit(self: *const Server, connection: *const Connection) usize {
+    const configured = self.context.config.max_request_size;
+    const limit = if (configured == 0) std.math.maxInt(usize) else configured;
+    if (!self.context.config.auth.enabled or connection.auth.isAuthenticated()) return limit;
+    return @min(limit, consts.UNAUTHENTICATED_REQUEST_SIZE);
 }
 
 /// Closes the listener and releases any transport-owned TLS context.

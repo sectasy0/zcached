@@ -6,13 +6,14 @@ const std = struct {
         pub const fixedBufferStream = @import("../../protocol/fixed_buffer_stream.zig").fixedBufferStream;
     };
 };
+const fs = @import("fs");
 const Logger = @import("../../server/logger.zig");
 const errors = @import("../../server/processing/errors.zig");
 
 fn expectReply(err: anyerror, expected: []const u8) !void {
     var buffer: [128]u8 = undefined;
     var stream = std.io.fixedBufferStream(&buffer);
-    var logger = try Logger.init(std.testing.allocator, null, null, false);
+    var logger = try Logger.init(std.testing.allocator, null, false);
     defer logger.deinit();
 
     try errors.handle(stream.writer().any(), err, &logger);
@@ -63,4 +64,26 @@ test "error replies contain only stable error codes" {
 test "error replies never include request-controlled text" {
     try expectReply(error.UnknownCommand, "-UNKNOWN_COMMAND\r\n\x03");
     try expectReply(error.NotFound, "-NOT_FOUND\r\n\x03");
+}
+
+test "expected client errors are not logged at the default level" {
+    const path = "./tmp/command-errors.log";
+    fs.cwd().deleteFile(path) catch {};
+    defer fs.cwd().deleteFile(path) catch {};
+    var logger = try Logger.init(std.testing.allocator, path, false);
+    defer logger.deinit();
+    var buffer: [128]u8 = undefined;
+
+    for ([_]anyerror{ error.NotFound, error.UnknownCommand, error.NoAuth, error.MemoryLimitExceeded, error.InvalidCommand }) |err| {
+        var stream = std.io.fixedBufferStream(&buffer);
+        try errors.handle(stream.writer().any(), err, &logger);
+    }
+    try std.testing.expectEqual(@as(u64, 0), (try logger.file.stat()).size);
+
+    for ([_]anyerror{ error.SaveFailure, error.Unexpected }) |err| {
+        const before = (try logger.file.stat()).size;
+        var stream = std.io.fixedBufferStream(&buffer);
+        try errors.handle(stream.writer().any(), err, &logger);
+        try std.testing.expect((try logger.file.stat()).size > before);
+    }
 }

@@ -18,11 +18,24 @@ zcpf%N\r\n
 ...
 ```
 
-`N` is the entry count. The CRC-32 is an eight-digit hexadecimal checksum of
+`N` is the decimal entry count. Writers pad it with leading zeros to 20 digits,
+so that it can be filled in after the entries have been streamed; readers must
+accept any width. The CRC-32 is an eight-digit hexadecimal checksum of
 all key, value, and deadline bytes after the checksum header. Every entry
 includes an absolute Unix-millisecond deadline; `0` means no expiry. The
 reader requires this header and checksum and rejects legacy or incomplete
-files. It falls back to the newest older snapshot that passes validation.
+files. It falls back to the newest older snapshot that passes validation. Only
+damage causes this fallback. If a valid snapshot cannot be loaded for another
+reason, such as a lack of system memory, or if every snapshot is damaged, startup
+fails and leaves the files unchanged. `.memory.limit` does not apply while a
+snapshot is loaded, so a server that saved at its limit can start again.
+
+A snapshot holds the state of one instant although writes continue while it is
+written: a shard is written out before the first later write changes it.
+
+If the system clock has moved back, a new snapshot is named one millisecond after
+the newest existing one, so that it is still the one selected at the next start.
+
 After every successful manual or scheduled save, `keep_last` is applied to
 the snapshot directory. The just-completed snapshot is always protected from
 deletion so clock rollback or a file with a future timestamp cannot remove
@@ -39,38 +52,52 @@ fatal: the server rejects the command and begins shutdown instead of continuing
 with a RAM/AOF divergence. Multi-key `MSET` stages all values and reserves all
 destination shard capacity before installing any key.
 
+Records describe effects that replay can reproduce. `INCR`, `DECR`, and `APPEND`
+are journaled as `SET` when they created the key, and a successful `MSETNX` as
+`MSET`: replay keeps expired values until it has finished, so it could not tell
+that the original command had ignored one.
+
 An AOF rewrite creates a full-state baseline beginning with `FLUSH`, followed
 by `SET` records for stored values. Values with an expiry use the `PXAT`
-absolute Unix-millisecond deadline argument. AOF-enabled mutations are
-serialized through their journal append; rewrite holds the same mutation lock
-while capturing and installing the baseline. Subsequent mutations are appended
-as command records.
+absolute Unix-millisecond deadline argument. The baseline is streamed to
+`<path>.rewrite` while mutations continue to be journaled to the current file.
+Their records are then copied after the baseline, mutations wait while the last
+of them are copied and synced, and an atomic rename installs the new file.
 
-AOF replay terminates at record boundaries, skips malformed command records,
-and truncates an unterminated torn tail left by an interrupted write before
-accepting new writes. If truncation or syncing fails, startup aborts.
+A record ends with the byte `0x03` after its command array. Readers follow the
+declared lengths, so that byte may also occur inside values. Replay removes an
+incomplete last record, as left by an interrupted write, before accepting new
+writes. If the removed bytes contain `0x03`, they are first saved to
+`<path>.torn`. A malformed complete record, or a damaged length followed by
+intact records, aborts startup with the journal unchanged. Records carry no
+checksum: a changed byte inside a value is not detected.
+
 Successful AOF writes are synced before the buffered bytes are discarded.
 After a write or sync failure, retrying a buffered AOF flush first removes
 the incomplete or unconfirmed batch and writes it again from its original
 offset. If the process crashes before retrying, a fully written record whose
 sync failed may still be replayed; its durability was not confirmed.
-AOF rewrites are written and synced to a separate file before an atomic
-rename replaces the previous journal.
+After creating or renaming a file, zcached syncs its directory where the
+platform supports it. On macOS it also flushes the drive cache.
+
+A running server holds advisory locks on `<path>.lock` and on `.lock` in the
+snapshot directory. A second server using either path refuses to start. The
+operating system releases the locks when the process ends; the files remain.
 
 ## Recovery precedence
 
-Startup restores the newest valid snapshot first, independent of whether
-snapshots are manual or scheduled. If AOF is enabled, its records are replayed
-after the snapshot. Before accepting requests, the server installs a full
-baseline if the AOF does not already start with one. A baseline's `FLUSH`
-makes the AOF authoritative over snapshot contents on subsequent starts.
-For a legacy non-baseline journal and snapshot, the server retains the old
-overlay behavior on the first startup and logs a warning: the files do not
-identify which journal mutations are already in the snapshot, so non-idempotent
-operations may be repeated. Back up and verify the recovered state.
-If the snapshot directory is missing or contains no valid snapshot, startup
-continues with AOF-only recovery. When AOF is disabled, recovery is
-snapshot-only.
+If AOF is enabled and starts with a baseline, startup rebuilds the state from it
+alone, because the baseline's `FLUSH` would discard a snapshot anyway. A warning
+is logged if a snapshot is newer than the last AOF write.
+
+Otherwise the newest valid snapshot is restored first, independent of whether
+snapshots are manual or scheduled, and the AOF, if enabled, is replayed over it.
+Before accepting requests, the server then installs a full baseline.
+For a legacy non-baseline journal and snapshot, the server logs a warning: the
+files do not identify which journal mutations are already in the snapshot, so
+non-idempotent operations may be repeated. Back up and verify the recovered state.
+If there is no snapshot, startup continues with AOF-only recovery. When AOF is
+disabled, recovery is snapshot-only.
 
 ## Compatibility guarantees
 
@@ -85,4 +112,4 @@ reader for prior formats or provide a documented migration tool.
 
 These guarantees cover format compatibility, not recovery from corruption.
 Snapshot replay requires the CRC header and validates all entries; AOF replay
-may skip malformed records.
+rejects a journal with malformed records.

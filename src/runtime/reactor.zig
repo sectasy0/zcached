@@ -59,11 +59,14 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         overlapped: winsock.WSAOVERLAPPED = .{},
         key: Key,
         accepted: ?winsock.SOCKET = null,
-        write_bytes: []const u8 = &.{},
-        writes: usize = 0,
+        /// Private copy of the bytes being sent: a cancelled send may still read them
+        /// after the caller has freed its buffer.
+        write_bytes: []u8 = &.{},
         buffer: [128]u8 = undefined,
         byte: u8 = undefined,
     };
+    /// Upper bound for one overlapped send, and therefore for its copy.
+    const max_write_bytes = 64 * 1024;
     const ConnectAddress = struct { bytes: [128]u8, length: usize };
 
     allocator: std.mem.Allocator,
@@ -141,7 +144,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         var armed = false;
         defer if (!armed) {
             _ = self.active.remove(key);
-            self.allocator.destroy(pending);
+            self.destroy(pending);
         };
 
         self.active.putAssumeCapacity(key, pending);
@@ -159,9 +162,9 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
                     &pending.overlapped,
                 );
             } else if (self.writes.fetchRemove(key)) |bytes| {
-                pending.write_bytes = bytes.value;
+                pending.write_bytes = try self.allocator.dupe(u8, bytes.value[0..@min(bytes.value.len, max_write_bytes)]);
 
-                try winsock.sendPendingBuffer(winsock.fromHandle(key.fd), &pending.overlapped, bytes.value);
+                try winsock.sendPendingBuffer(winsock.fromHandle(key.fd), &pending.overlapped, pending.write_bytes);
             } else return error.MissingWindowsWrite;
         } else if (winsock.isListener(winsock.fromHandle(key.fd))) {
             const family = try winsock.socketFamily(winsock.fromHandle(key.fd));
@@ -180,6 +183,12 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
         self.pending_operations += 1;
         armed = true;
+    }
+
+    /// Frees a record whose operation has completed or was never started.
+    fn destroy(self: *Self, pending: *Pending) void {
+        self.allocator.free(pending.write_bytes);
+        self.allocator.destroy(pending);
     }
 
     pub fn disarm(self: *Self, key: Key) void {
@@ -243,7 +252,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
             const active = self.active.get(pending.key);
             if (active == null or active.? != pending) {
                 if (pending.accepted) |accepted| winsock.close(accepted);
-                self.allocator.destroy(pending);
+                self.destroy(pending);
                 continue;
             }
             _ = self.active.remove(pending.key);
@@ -264,7 +273,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
                 self.completed_writes.putAssumeCapacity(pending.key, bytes);
             }
             events[0] = pending.key;
-            self.allocator.destroy(pending);
+            self.destroy(pending);
             return 1;
         }
     }
@@ -326,7 +335,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
             if (pending.accepted) |accepted| winsock.close(accepted);
 
-            self.allocator.destroy(pending);
+            self.destroy(pending);
             self.pending_operations -= 1;
         }
     }

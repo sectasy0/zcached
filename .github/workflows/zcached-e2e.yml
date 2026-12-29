@@ -1,19 +1,26 @@
 name: zcached end-to-end
 
 on:
+  # The release workflow calls this one, so tags are not tested twice.
+  workflow_call:
   push:
+    branches:
+      - "**"
     paths-ignore:
       - "**/README.md"
       - ".gitignore"
       - "LICENSE"
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   e2e-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Zig
         uses: ./.github/actions/install
@@ -32,7 +39,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install zig
       uses: ./.github/actions/install
@@ -51,7 +58,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Homebrew dependencies
         run: |
@@ -62,7 +69,7 @@ jobs:
         uses: ./.github/actions/install
 
       - name: Configure macOS SDK
-        run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> $GITHUB_ENV
+        run: echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
 
       - name: Lint code
         uses: ./.github/actions/lint
@@ -76,3 +83,41 @@ jobs:
           [[ -d "$OPENSSL_DIR/lib" ]] || OPENSSL_DIR="$(brew --prefix openssl@3)"
           export OPENSSL_DIR
           zig build e2e-client
+
+  docker-compose:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the image used by docker-compose.yml
+        run: docker build -t sectasy/zcached:latest .
+
+      - name: Start the service and reach it through the published port
+        run: |
+          set -euo pipefail
+          docker compose up -d --pull never
+          for _ in $(seq 1 30); do
+            # shellcheck disable=SC2016
+            reply="$(printf '*1\r\n$4\r\nPING\r\n\003' | nc -w 1 127.0.0.1 7556 | tr -d '\r\n\003' || true)"
+            [[ "$reply" == "+PONG" ]] && break
+            sleep 1
+          done
+          [[ "$reply" == "+PONG" ]]
+
+      - name: Keep data when the container is replaced
+        run: |
+          set -euo pipefail
+          docker compose exec -T server zcached-cli SET smoke:key kept
+          docker compose down
+          docker compose up -d --pull never
+          for _ in $(seq 1 30); do
+            docker compose exec -T server zcached-cli GET smoke:key 2>&1 | grep kept && exit 0
+            sleep 1
+          done
+          exit 1
+
+      - name: Show server logs
+        if: failure()
+        run: docker compose logs

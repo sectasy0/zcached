@@ -21,7 +21,9 @@ typedef enum zcached_result {
     ZCACHED_RESULT_TIMEOUT = 6,
     ZCACHED_RESULT_IO_ERROR = 7,
     ZCACHED_RESULT_TLS_ERROR = 8,
-    ZCACHED_RESULT_OUT_OF_MEMORY = 9
+    ZCACHED_RESULT_OUT_OF_MEMORY = 9,
+    /* The client belongs to another thread; nothing was sent. */
+    ZCACHED_RESULT_WRONG_THREAD = 10
 } zcached_result;
 
 typedef enum zcached_command {
@@ -123,8 +125,22 @@ typedef struct zcached_key_value {
 uint32_t zcached_client_abi_version(void);
 void zcached_options_init(zcached_options *options);
 
+/*
+ * Threads: a client belongs to the thread that called zcached_connect. On any
+ * other thread, functions that take the client, zcached_pipeline_add and
+ * zcached_pipeline_execute return ZCACHED_RESULT_WRONG_THREAD without touching
+ * the connection, and zcached_pipeline_create returns NULL. A lock does not
+ * change this: use one client per thread.
+ *
+ * zcached_close may be called on any thread, once no other call on the client
+ * is running or can start. Values, pipeline results and zcached_pipeline_free
+ * are not tied to a thread, but must not be used by two threads at once.
+ *
+ * The library does not install signal handlers and does not raise SIGPIPE.
+ */
 zcached_client *zcached_connect(const zcached_options *options);
 void zcached_close(zcached_client *client);
+/* Text of the client's last error; "WrongThread" on a thread that does not own it. */
 const char *zcached_last_error(const zcached_client *client);
 
 zcached_result zcached_execute(

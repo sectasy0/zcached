@@ -31,6 +31,9 @@ pub const Options = struct {
     key_path: ?[]const u8,
 };
 
+/// Largest plaintext of one TLS record.
+const max_record_bytes = 16 * 1024;
+
 pub const Context = struct {
     stream: transport.Context,
 
@@ -102,6 +105,48 @@ pub const Context = struct {
 
     pub fn read(self: *Context, socket: std.Io.net.Stream, buffer: []u8, timeout: std.Io.Timeout) !usize {
         return self.stream.read(socket, buffer, timeout);
+    }
+
+    /// Encrypts `bytes` and appends the records to `output` without socket I/O.
+    pub fn seal(self: *Context, bytes: []const u8, output: *std.array_list.Managed(u8)) !void {
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            openssl.errClear();
+            const written = openssl.sslWrite(self.stream.ssl, bytes[offset..]);
+            if (written <= 0) return error.TLSProtocolError;
+            offset += @intCast(written);
+        }
+        while (openssl.bioPending(self.stream.output) > 0) {
+            try output.ensureUnusedCapacity(openssl.bioPending(self.stream.output));
+            const count = openssl.bioRead(self.stream.output, output.unusedCapacitySlice());
+            if (count <= 0) return error.TLSBioFailure;
+            output.items.len += @intCast(count);
+        }
+    }
+
+    /// Decrypts received `records` and appends the application bytes to `output`
+    /// without socket I/O. An incomplete record is kept for the next read.
+    pub fn open(self: *Context, records: []const u8, output: *std.array_list.Managed(u8)) !void {
+        var offset: usize = 0;
+        while (offset < records.len) {
+            const written = openssl.bioWrite(self.stream.input, records[offset..]);
+            if (written <= 0) return error.TLSBioFailure;
+            offset += @intCast(written);
+        }
+        while (true) {
+            try output.ensureUnusedCapacity(max_record_bytes);
+            openssl.errClear();
+            const count = openssl.sslRead(self.stream.ssl, output.unusedCapacitySlice());
+            if (count > 0) {
+                output.items.len += @intCast(count);
+                continue;
+            }
+            switch (openssl.sslError(self.stream.ssl, count)) {
+                // The next read reports the end of the stream again.
+                openssl.SSL_ERROR_WANT_READ, openssl.SSL_ERROR_ZERO_RETURN => return,
+                else => return error.TLSProtocolError,
+            }
+        }
     }
 
     pub fn write(

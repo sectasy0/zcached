@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const fs = @import("fs");
+const Logger = @import("../../server/logger.zig");
 const Address = @import("../../server/network/address.zig").Address;
 
 const Config = @import("../../server/config.zig");
@@ -12,7 +15,7 @@ const ConfigFile = fixtures.ConfigFile;
 
 test "config default values ipv4" {
     var config_file = try ConfigFile.init(testPath(@src().line));
-    // try config_file.create(std.testing.allocator);
+    try config_file.create(std.testing.allocator, ".{}");
     defer config_file.deinit();
 
     var config = try Config.load(std.testing.allocator, config_file.path, null);
@@ -390,6 +393,15 @@ test "config load custom values whitelist" {
     try std.testing.expectEqual(config.whitelist.items.len, 4);
 }
 
+test "config of the Docker image loads and is reachable from outside" {
+    var config = try Config.load(std.testing.allocator, "docker/zcached.conf.zon", null);
+    defer config.deinit();
+
+    try std.testing.expect(config.address.eqlIp(try Address.parseIp("0.0.0.0", 0)));
+    try std.testing.expectEqual(0, config.whitelist.items.len);
+    try std.testing.expect(std.mem.startsWith(u8, config.aof.path.?, "/var/lib/zcached/"));
+}
+
 test "config rejects object whitelist" {
     // we alerady have set whitelist in ConfigFile
     var config_file = try ConfigFile.init(testPath(@src().line));
@@ -550,4 +562,81 @@ test "config loads AOF strategy path and rewrite thresholds" {
     try std.testing.expectEqualStrings("./tmp/test-appendonly.aof", config.aof.path.?);
     try std.testing.expectEqual(@as(u32, 50), config.aof.rewrite_percentage);
     try std.testing.expectEqual(@as(usize, 1024), config.aof.rewrite_min_size);
+}
+
+test "config rejects a named file that does not exist without creating its directory" {
+    const directory = "./tmp/zcached-missing-config";
+    try std.testing.expectError(
+        error.FileNotFound,
+        Config.load(std.testing.allocator, directory ++ "/zcached.conf.zon", null),
+    );
+    try std.testing.expectError(error.FileNotFound, fs.cwd().statFile(directory));
+}
+
+test "config rejects text that is not ZON" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+    for ([_][]const u8{ "garbage", "{}", ".{ .port = }", ".{ .port = 1 + 1 }", "\x00", ".{ .a = .{} } }" }) |source| {
+        try file.create(std.testing.allocator, source);
+        try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, file.path, null));
+    }
+}
+
+test "startup warnings name ignored options, defaults, and an exposed auth file" {
+    const auth_path = "./tmp/exposed-auth.zon";
+    const log_path = "./tmp/startup-warnings.log";
+    fs.cwd().deleteFile(log_path) catch {};
+    fs.cwd().deleteFile(auth_path) catch {};
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = auth_path, .data = ".{}" });
+    defer fs.cwd().deleteFile(auth_path) catch {};
+    defer fs.cwd().deleteFile(log_path) catch {};
+    var logger = try Logger.init(std.testing.allocator, log_path, false);
+    defer logger.deinit();
+
+    // Defaults, as in the example configuration, are not worth a warning.
+    var config: Config = .{ .allocator = std.testing.allocator };
+    config.logWarnings(&logger);
+    try std.testing.expectEqual(@as(u64, 0), (try logger.file.stat()).size);
+
+    config.missing_file = true;
+    config.auth = .{ .enabled = true, .path = auth_path };
+    if (builtin.os.tag != .windows) {
+        const file = try fs.cwd().openFile(auth_path, .{});
+        defer file.close();
+        try file.inner.setPermissions(std.testing.io, .fromMode(0o640));
+    }
+    config.logWarnings(&logger);
+
+    var buffer: [2048]u8 = undefined;
+    const file = try fs.cwd().openFile(log_path, .{});
+    defer file.close();
+    const text = buffer[0..try file.readAll(buffer[0..@min(buffer.len, (try file.stat()).size)])];
+    for ([_][]const u8{ "event=config_missing", "without authentication" }) |expected|
+        try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
+    if (builtin.os.tag != .windows)
+        try std.testing.expect(std.mem.indexOf(u8, text, "event=auth_file_exposed path=./tmp/exposed-auth.zon mode=640;") != null);
+}
+
+test "client_buffer must be positive and at most 16 MiB" {
+    const path = "./tmp/client-buffer.zon";
+    try fs.cwd().makePath("./tmp");
+    defer fs.cwd().deleteFile(path) catch {};
+    for ([_]struct { size: []const u8, valid: bool }{
+        .{ .size = "0", .valid = false },
+        .{ .size = "1", .valid = true },
+        .{ .size = "\"16MiB\"", .valid = true },
+        .{ .size = "16777217", .valid = false },
+    }) |case| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, ".{{ .client_buffer = {s} }}", .{case.size});
+        defer std.testing.allocator.free(source);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = source });
+        if (Config.load(std.testing.allocator, path, null)) |loaded| {
+            var config = loaded;
+            config.deinit();
+            try std.testing.expect(case.valid);
+        } else |err| {
+            try std.testing.expectEqual(error.InvalidClientBuffer, err);
+            try std.testing.expect(!case.valid);
+        }
+    }
 }

@@ -54,7 +54,7 @@ pub const Task = struct {
     /// Cleanup for the cloned callback arguments, called when the task is destroyed.
     destroy: ?*const fn (allocator: std.mem.Allocator, args: ?*const anyopaque) void,
 
-    /// Absolute runtime timestamp when this execution becomes eligible.
+    /// Monotonic time in seconds when this execution becomes eligible.
     execute_at: i64 = 0,
     /// Repeat interval in timestamp units; zero denotes a one-shot task.
     interval: i64 = 0,
@@ -182,7 +182,7 @@ pub const Queue = struct {
         if (self.enqueueInner(.{
             .run = Wrapper.run,
             .destroy = Wrapper.destroy,
-            .execute_at = if (options) |opts| runtime_io.timestamp() + opts.interval else 0,
+            .execute_at = if (options) |opts| runtime_io.awakeSeconds() + opts.interval else 0,
             .interval = if (options) |opts| opts.interval else 0,
             .args = @ptrCast(@alignCast(owned_args_ptr)),
             .cancellation = if (options) |opts| opts.cancellation else null,
@@ -212,7 +212,7 @@ pub const Queue = struct {
             if (queue_len >= cap and task.run != null) return error.QueueFull;
         }
 
-        if (task.execute_at > runtime_io.timestamp()) {
+        if (task.execute_at > runtime_io.awakeSeconds()) {
             try self.delayed.push(self.allocator, task);
         } else {
             try self.ready.writeItem(task);
@@ -230,7 +230,7 @@ pub const Queue = struct {
 
         while (true) {
             const next = self.delayed.peek();
-            const now = runtime_io.timestamp();
+            const now = runtime_io.awakeSeconds();
             if (!self.stopping) {
                 if (next) |task| {
                     if (task.execute_at <= now) {
@@ -478,7 +478,7 @@ fn drain(self: *Self) void {
 
 /// Enqueues a recurring task at a fixed-rate deadline, retrying transient failures.
 fn rescheduleCyclic(self: *Self, task: *Task, prev_sched: i64, interval: i64) !void {
-    const now = runtime_io.timestamp();
+    const now = runtime_io.awakeSeconds();
 
     // compute next based on the previous schedule -> avoids drift
     var next = prev_sched + interval;
@@ -510,7 +510,7 @@ fn rescheduleCyclic(self: *Self, task: *Task, prev_sched: i64, interval: i64) !v
             runtime_io.sleepNanoseconds(self.reschedule_retry_delay_ms * std.time.ns_per_ms);
 
             // recompute next execution to avoid burst execution
-            rescheduled.execute_at = runtime_io.timestamp() + interval;
+            rescheduled.execute_at = runtime_io.awakeSeconds() + interval;
 
             continue;
         };

@@ -25,11 +25,15 @@ CRLF means the two bytes `0x0d 0x0a`.
 - Each response is encoded as a value followed by the same ETX delimiter.
   The delimiter is not part of the encoded value and must not be interpreted as
   application data.
+- The end of a frame follows from the declared lengths and counts, not from a
+  search for ETX. A receiver decodes one complete value and then expects ETX. Bulk
+  strings may contain arbitrary bytes, including CRLF, `0x00`, `0x03`, and non-UTF-8.
 - Requests may be fragmented across reads or pipelined by concatenating frames.
   A response is produced in request order.
-- `0x03` cannot occur as raw framing-independent protocol data because the
-  current outer transport delimiter is not length-aware. Bulk strings may
-  otherwise contain arbitrary bytes, including CRLF, `0x00`, and non-UTF-8.
+- A request that violates the encoding rules ends at the next `0x03` byte, at
+  which the server replies with an error and resumes reading. Bytes of a malformed
+  request can therefore be taken for further requests; clients should close the
+  connection after an unexpected `UNPROCESSABLE`.
 - Incomplete frames remain buffered until more data arrives or a configured
   timeout closes the connection. Empty frames are invalid.
 
@@ -44,7 +48,7 @@ exceed addressable limits. Integers are signed 64-bit decimal values.
 +<non-empty text>\r\n
 ```
 
-The payload must not contain CR or LF. Simple strings are primarily status
+The payload must not contain CR or LF; it may contain `0x03`. Simple strings are primarily status
 replies such as `OK` and `PONG`.
 
 ### Bulk string
@@ -54,8 +58,8 @@ $<byte-length>\r\n<payload>\r\n
 ```
 
 `<byte-length>` is measured in bytes. The declared number of bytes is consumed
-before the final CRLF, so payloads may contain embedded CRLF or arbitrary
-binary bytes except the outer ETX delimiter. An empty payload is valid:
+before the final CRLF, so payloads may contain arbitrary binary bytes. An empty
+payload is valid:
 `$0\r\n\r\n`.
 
 ### Error
@@ -64,9 +68,9 @@ binary bytes except the outer ETX delimiter. An empty payload is valid:
 -<CODE>\r\n
 ```
 
-Error payloads sent by the server are stable uppercase code names. Clients may
-also encode an error value, but such values cannot be stored. Server-visible
-error codes are listed in [commands.md](commands.md).
+Error payloads sent by the server are stable uppercase code names, listed in
+[commands.md](commands.md). Only responses may contain errors: a request that
+contains one, at any depth, is rejected with `UNPROCESSABLE`.
 
 ### Integer
 
@@ -116,8 +120,9 @@ Elements are recursively encoded values. Empty arrays are valid.
 ```
 
 Each key must be a bulk string or simple string. Values may use any supported
-type. Duplicate keys are resolved by the last parsed value. Empty maps are
-encodable, but rejected as request values by the 1.0 parser.
+type. Duplicate keys are resolved by the last parsed value. Clients must not
+rely on the entry order. Empty maps are encodable, but rejected as request
+values by the 1.0 parser.
 
 ### Ordered set
 
@@ -134,6 +139,12 @@ Values are unique and returned in insertion order.
 ```
 
 Values are unique, with no iteration-order guarantee.
+
+### Equality of set elements
+
+Values of different types are never equal. Arrays are equal if they hold equal
+values in the same order. Maps and sets are equal if they hold equal entries,
+in any order. Zero equals negative zero, and NaN equals itself.
 
 ## Commands
 
@@ -172,16 +183,19 @@ Errors use:
 -<CODE>\r\n\x03
 ```
 
-Protocol errors do not close the connection. A client may continue sending
-additional frames after receiving one. Transport, timeout, and I/O failures
-may close the connection.
+Protocol errors in a complete frame do not close the connection. A client may
+continue sending additional frames after receiving one. The exception is input
+whose first byte is not a type marker, a line break, or the delimiter: it belongs
+to another protocol such as HTTP, so the server replies `UNPROCESSABLE` once,
+without waiting for a delimiter, and closes the connection. Exceeding the
+request-size limit, timeouts, and transport failures also close the connection.
 
 ## Limits and malformed input
 
-- The configured request-size limit applies to a complete accumulated frame
-  and returns `PAYLOAD_EXCEEDED`.
-- The configured bulk-string limit applies to every parsed bulk length and
-  returns `PAYLOAD_EXCEEDED`.
+- `.max_request_size` limits the unread request bytes of a connection, complete or
+  not. The server closes the connection without a reply when it is exceeded,
+  because the boundary of the oversized request is unknown.
+- There is no separate limit for bulk strings.
 - Missing or incorrect CRLF, invalid numeric syntax, truncated payloads,
   unsupported type markers, and malformed values return the documented stable
   error code for that parser failure.

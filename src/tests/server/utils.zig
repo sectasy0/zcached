@@ -14,39 +14,40 @@ test "enumTypeFromStr" {
     try std.testing.expectEqual(expected, actual);
 }
 
-test "createPath" {
-    const file_path = "./test/file.txt";
-    const path = fs.path.dirname(file_path).?;
+test "createPath creates missing parent directories" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const parent = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/a/b", .{&tmp.sub_path});
 
-    defer fs.cwd().deleteDir(path) catch {};
+    try expectCreatesParent(parent);
+    // An existing directory is not an error.
+    try expectCreatesParent(parent);
+}
+
+test "createPath accepts an absolute path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [128]u8 = undefined;
+    const base = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const absolute = try fs.cwd().realpathAlloc(std.testing.allocator, base);
+    defer std.testing.allocator.free(absolute);
+    const parent = try fs.path.join(std.testing.allocator, &.{ absolute, "a", "b" });
+    defer std.testing.allocator.free(parent);
+
+    try expectCreatesParent(parent);
+}
+
+/// Calls `createPath` for a file in `parent` and checks that only the directory appears.
+fn expectCreatesParent(parent: []const u8) !void {
+    const file_path = try fs.path.join(std.testing.allocator, &.{ parent, "file.txt" });
+    defer std.testing.allocator.free(file_path);
 
     utils.createPath(file_path);
 
-    fs.cwd().makeDir(path) catch |err| {
-        try std.testing.expectEqual(err, error.PathAlreadyExists);
-    };
-}
-
-test "createPath absolute" {
-    const file_path = "/home/sectasy/zcached/test/file.txt";
-    const path = fs.path.dirname(file_path).?;
-
-    defer fs.cwd().deleteDir(path) catch {};
-
-    const cwd_path = try fs.cwd().realpathAlloc(std.testing.allocator, ".");
-    defer std.testing.allocator.free(cwd_path);
-
-    const absolute_path = try fs.path.resolve(std.testing.allocator, &.{
-        cwd_path,
-    });
-
-    defer std.testing.allocator.free(absolute_path);
-
-    utils.createPath(absolute_path);
-
-    fs.cwd().makeDir(absolute_path) catch |err| {
-        try std.testing.expectEqual(err, error.PathAlreadyExists);
-    };
+    var dir = try fs.cwd().openDir(parent, .{});
+    dir.close();
+    try std.testing.expectError(error.FileNotFound, fs.cwd().openFile(file_path, .{}));
 }
 
 test "timestampf should format current time correctly" {
@@ -80,13 +81,3 @@ test "repr" {
 
     try std.testing.expectEqualStrings(expected, actual);
 }
-
-// test "parse_address" {
-//     const value = "127.0.0.1";
-//     const port: u16 = 8080;
-//     const expected = std.net.Address.initIp4(.{ 127, 0, 0, 1 }, port);
-//     const result = utils.parse_address(value, port) orelse unreachable;
-
-//     std.debug.print("{any}:{any}", .{ expected, result });
-//     try std.testing.expectEqual(expected, result);
-// }

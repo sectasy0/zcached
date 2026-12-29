@@ -22,14 +22,14 @@ include descriptive text or request-provided values.
 | `NOAUTH` | Authentication is required for this connection. |
 | `INVALID_CREDENTIALS` | The supplied authentication token is invalid. |
 | `NO_PERMISSION` | The principal cannot execute the command for the requested keys. |
-| `AUTH_RATE_LIMITED` | Failed authentication attempts temporarily blocked this connection. |
+| `AUTH_RATE_LIMITED` | Failed authentication attempts temporarily blocked this connection or its address. |
 | `AUTH_TIMEOUT` | Authentication was not completed before the configured deadline. |
 | `AUTH_RELOAD_FAILED` | The auth file could not be validated and the active configuration was retained. |
 | `MEMORY_LIMIT_EXCEEDED` | A mutation cannot be admitted because the memory limit is reached. |
 | `BUSY_KEY` | The destination key already exists. |
 | `INVALID_EXPIRY` | An expiration value is invalid. |
 | `INVALID_LENGTH` | A protocol length is invalid. |
-| `PAYLOAD_EXCEEDED` | The request payload exceeds its configured limit. |
+| `PAYLOAD_EXCEEDED` | Reserved. Requests above `.max_request_size` close the connection without a reply. |
 | `RESPONSE_TOO_LARGE` | One encoded response exceeds its configured limit. |
 | `MAX_CLIENTS_REACHED` | The connection limit has been reached. |
 | `NOT_WHITELISTED` | The client address is not allowed. |
@@ -65,8 +65,8 @@ AUTH RELOAD
 Successful authentication returns `OK`. Failed authentication returns
 `INVALID_CREDENTIALS`, an unauthenticated protected request returns `NOAUTH`,
 and ACL rejection returns `NO_PERMISSION`. The token is never included in
-network payload logs. The auth principal and rate-limit state are discarded
-when the connection closes. `AUTH RELOAD` atomically validates and replaces
+network payload logs. The auth principal is discarded when the connection
+closes; failed attempts also count against the source address. `AUTH RELOAD` atomically validates and replaces
 the auth store for principals with admin and maintenance access. Invalid
 replacement files return `AUTH_RELOAD_FAILED` without changing the active
 configuration.
@@ -110,9 +110,12 @@ COMMAND COUNT
 
 ### CLIENT
 
-**Time complexity**: O(1)
+**Time complexity**: O(C) for `LIST`, where C is the number of connected clients;
+O(1) for `ID`
 
-Returns basic connection metadata.
+`LIST` returns one line per connected client, oldest first, in the form
+`id=<id> addr=<ip:port> name=`. `ID` returns the id of the current connection.
+Ids start at 1 and are not reused while the server runs.
 
 ```sh
 CLIENT LIST
@@ -147,7 +150,8 @@ it. The remaining options set a positive relative lifetime or absolute Unix
 deadline. A past absolute deadline returns the value and deletes the key.
 Invalid expiry values return `INVALID_EXPIRY` for existing string keys.
 The read and expiry change are atomic. Both read and write ACL scopes are
-required, even without an expiry option.
+required, even without an expiry option; a past deadline also needs the delete
+scope.
 
 The response size limit is checked after command execution: a
 `RESPONSE_TOO_LARGE` reply can therefore follow a successful expiry change.
@@ -184,7 +188,8 @@ and returns the stored value, just like `GET` after the insert.
 
 `EXPIRE <key> <seconds>` updates the lifetime of an existing key. Returns `1`
 on success or `0` if the key is missing or already expired. A non-positive
-lifetime deletes the key immediately.
+lifetime deletes the key immediately and needs the delete ACL scope as well as
+read and write.
 
 ### TTL
 
@@ -274,7 +279,9 @@ copied value size
 
 Returns the values of all specified keys. For every key that does not exist,
 the special value `null` is returned. Existing values are returned regardless
-of their stored type.
+of their stored type. The reply lists keys in request order and contains a
+repeated key once. Copying stops with `-RESPONSE_TOO_LARGE` as soon as the reply
+would exceed `.network.max_response_bytes`.
 
 ```sh
 MGET <key1> <key...>
@@ -314,7 +321,8 @@ MSETNX key value [key value ...]
 Atomically increments the integer value at a key by one and returns the new
 value. Missing keys start at zero. Integer-valued bulk strings are accepted and
 remain stored as strings. Expiry is preserved, and non-integer values or
-integer overflow return `-INVALID_TYPE`.
+integer overflow return `-INVALID_TYPE`. Both read and write ACL scopes are
+required because the reply reveals the value.
 
 ```sh
 INCR key
@@ -325,7 +333,7 @@ INCR key
 **Time complexity**: O(L), where L is the stored integer's decimal length
 
 Atomically decrements an integer value by one. Its missing-key, type, overflow,
-and expiry behavior is the same as `INCR`.
+expiry, and ACL behavior is the same as `INCR`.
 
 ```sh
 DECR key
@@ -349,7 +357,8 @@ APPEND key value
 **Available since**: 0.0.1\
 **Time complexity**: O(N) where N is the total number of keys in databases
 
-Returns all keys matching in database.
+Returns all keys matching in database. The size of the reply is checked against
+`.network.max_response_bytes` before any key is copied.
 
 ```sh
 KEYS
@@ -425,6 +434,7 @@ RENAME <Old key> <New key>
 This command copies the value stored at the source key to the destination key.
 The command returns error when the destination key already exists. 
 The optional `REPLACE` param removes the destination key before copying the value to it.
+Any other third argument returns `-INVALID_COMMAND`.
 
 ```sh
 COPY <source> <destination> [REPLACE]

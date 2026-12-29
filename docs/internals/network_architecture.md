@@ -38,7 +38,8 @@ socket traffic goes through the same reactor as plaintext traffic.
 | `Processor` | Extracts complete frames, parses commands, encodes responses, and compacts unread bytes. | [requests.zig](../../src/server/processing/requests.zig) |
 | Command handler and storage | Execute commands synchronously in the connection task; storage methods provide their own locking. | [commands.zig](../../src/server/processing/commands.zig), [memory.zig](../../src/server/storage/memory.zig) |
 | Access policy | Stateless IP whitelist verification, including rejection logging. | [access.zig](../../src/server/middleware/access.zig) |
-| Background `Agent` | Serializes queued log work and recurring AOF flushes on an existing database background thread. | [agent.zig](../../src/server/background/agent.zig), [logger.zig](../../src/server/logger.zig), [aof.zig](../../src/server/storage/aof.zig) |
+| `Logger` | Formats records into a bounded queue in the calling task; its own thread writes them in batches. | [logger.zig](../../src/server/logger.zig) |
+| Background `Agent` | Serializes recurring AOF flushes and other scheduled work on an existing database background thread. | [agent.zig](../../src/server/background/agent.zig), [aof.zig](../../src/server/storage/aof.zig) |
 
 The network supervisor and former listener responsibilities live together:
 there is no separately allocated array of listener objects. `StreamServer`
@@ -59,7 +60,7 @@ flowchart TD
     Processor["Connection buffers + Processor"]
     DB["Command handler -> Memory -> Fabric -> locked shards"]
     AOF["AOF append in connection task"]
-    Queue["Agent queue: logs + recurring everysec flush"]
+    Queue["Agent queue: recurring everysec flush"]
     Backend["Evented std.Io: fibers + native reactor"]
     Main -->|"control std.Io"| Server
     Server -->|"control std.Io"| Transport
@@ -90,8 +91,11 @@ arrow for AOF represents its scheduled flush, not command dispatch.
 avoids inheriting an invalid kqueue or retaining the parent's thread identity.
 Daemon stdout/stderr are redirected to `/dev/null`, not left closed, so newly
 opened reactor descriptors cannot be accidentally used by diagnostic output.
-Daemon configurations still need absolute storage/certificate paths because
-the existing daemonization code changes its working directory to `/`.
+This happens when every worker is running; at that point the daemon also reports
+success to the launching process, which waits on a pipe. Before that, startup
+errors still reach the launcher's standard error. The daemon runs in
+`.daemon.working_directory`, or in `/`, and relative configuration paths resolve
+there.
 The network path receives `std.Io` explicitly: `main` passes the control handle
 to `Server.init`/`run`, the runtime passes a worker handle to `runWorker`, and
 accept/serve tasks receive it as an argument. Each accepted `Stream` stores
@@ -150,12 +154,15 @@ main supervisor, existing Agent drain thread, and optional AOF rewrite thread
 remain separate. Without a rewrite, the normal process has `workers + 2` OS
 threads, independent of the number of admitted connections.
 
-The adapter maintains a mutex-protected registry of live backends. A shared
-`std.Io` futex wake scans native waiters across those backends and notifies each
-affected reactor through its wake pipe; any remaining wake budget goes to OS
-waiters. Registration and wake checks use each backend's waiter mutex, so an
-unlock on one worker cannot lose a waiter parked on another worker. The registry
-also protects backend lifetime during cross-thread wakeups.
+Fibers of all backends that wait on a futex are indexed by address in one hash
+table with a mutex per bucket. A wake visits only the bucket of its address and
+notifies each affected reactor through its wake pipe; any remaining wake budget
+goes to OS waiters. A waiter checks the futex value and registers under the
+bucket mutex, so an unlock on one worker cannot lose a waiter parked on another
+worker. A wake skips fibers already resumed by a deadline or cancellation, and a
+woken fiber does not report a later cancellation, so no wake is used up without
+effect. A resumed fiber takes the bucket mutex before it continues, which keeps
+its backend alive until the waker is done with it.
 
 Commands call storage directly from connection fibers, not through the Agent.
 Within each worker, task execution is cooperative, not preemptive. TCP
@@ -216,7 +223,10 @@ await/cancel. Finished fiber stacks are returned to a bounded backend-local
 pool allocator as soon as the scheduler resumes. Native batches use the same
 fiber scheduler and drain pending operations before returning a
 timeout/cancellation, so stack-owned operation buffers cannot outlive their
-caller.
+caller. A single socket read or write with a timeout needs no batch task: the
+calling fiber runs it and parks with the deadline. On Windows, an overlapped send
+uses a private copy of at most 64 KiB, which is freed when the kernel reports its
+completion, even if the write was cancelled before.
 
 ### Backend boundaries and memory
 
@@ -226,7 +236,7 @@ caller.
 | Futures, groups, sleeps, native operation batches | Fiber scheduler and monotonic/selected-clock deadlines. |
 | Mutexes, events, semaphores on reactor fibers | `std.Io` futex callbacks park/wake fibers. |
 | Synchronization on the existing external threads | Synchronous OS futex/condition services; wake pipe notifies the reactor. |
-| Filesystem, processes, clocks, randomness, socket close/shutdown | Reused synchronous `std.Io.Threaded` platform services with `.concurrent_limit = .nothing`; its task scheduler is not used. |
+| Filesystem, processes, clocks, randomness, socket close/shutdown | Reused synchronous `std.Io.Threaded` platform services with no concurrency and no signal handlers; its task scheduler is not used. The server ignores SIGPIPE through the `std.Io.Threaded` instance of its process entry point. |
 | DNS, UDP/datagram operations, Unix sockets, socketpair, sendfile | Not used by this server; explicitly logged and rejected rather than silently routed to a blocking network backend. |
 
 Each memory shard owns a debug allocator and an independent buddy pool. The pool
@@ -270,8 +280,8 @@ group members and futures no longer own their execution stacks.
 
 `scheduler.State` owns the live-fiber list, FIFO ready queue, wake pipe,
 socket-waiter index, and deadline heap. Readiness dispatch is O(1) per key plus the number of waiters on that key, and
-deadline insertion/removal is logarithmic. Future/group completion still uses
-scans and high connection counts still need measurement. The backend currently supports macOS/Linux on aarch64
+deadline insertion/removal is logarithmic. Removing a finished fiber from the
+live-fiber list still scans it. The backend currently supports macOS/Linux on aarch64
 and x86_64 plus native Windows x86_64/aarch64 plaintext and TLS networking. Linux
 requires usable io_uring with `NODROP` and `EXT_ARG` support;
 denial by seccomp or unsupported features is an explicit startup error. There
@@ -290,7 +300,7 @@ is no fallback to Threaded network tasks or epoll.
 | Parsing and snapshot arenas | The connection's `Processor.protocol`; reset after each command once encoding/log copies are complete, destroyed with the processor. |
 | Semaphore permit | Reserved before `accept`; held through access verification, handshake, processing, and teardown. |
 | Fiber stack / copied task closure | Evented backend; finished stacks are cached up to the per-backend limit or freed, while future results remain until await/cancel. |
-| Network logger records | A single aligned allocation contains metadata and the copied raw payload; ownership transfers to the queue only on successful enqueue, and its destructor also handles unexecuted tasks. Generic formatted logs retain the existing argument-cloning path. |
+| Log records | Formatted text is copied into the logger's queue before the call returns, so arguments and payloads are never retained. The queue and the batch being written are swapped, not copied. |
 | AOF scheduled callback | Non-owning AOF pointer protected by a cancelable task handle; cancellation waits for an executing callback. |
 
 Passing `Stream`, addresses, or `Context` by value copies metadata and pointers,
@@ -345,8 +355,8 @@ TLS only when both the build option and runtime configuration enable it.
 
 ### Framing and ordering
 
-The transport is a TCP byte stream, not a message transport. The outer frame
-delimiter is `EXT_CHAR`, byte `0x03`, defined in
+The transport is a TCP byte stream, not a message transport. A frame is one
+encoded value, whose end follows from its declared lengths, and a delimiter. This is `EXT_CHAR`, byte `0x03`, defined in
 [network/consts.zig](../../src/server/network/consts.zig). For example:
 
 ```text
@@ -355,17 +365,20 @@ response: +PONG\r\n\x03
 ```
 
 1. `Connection.readPending` reads directly into spare receive-accumulator
-   capacity. The requested chunk starts at 4 KiB, doubles after full reads, and
-   is capped at 64 KiB. Near the receive limit it requests at most the remaining
+   capacity. The requested chunk starts at `client_buffer` (default 4 KiB), doubles
+   after full reads up to 64 KiB, and stays at `client_buffer` if that is larger. Near the receive limit it requests at most the remaining
    allowance plus one byte, so an oversized request can still be detected.
-2. If that read contains no delimiter, it returns `IncompleteMessage`; `serve`
-   keeps reading without discarding accumulated bytes.
-3. `Processor.deframe` scans the accumulator and processes all complete frames
+2. If no frame is complete after that read, it returns `IncompleteMessage`; `serve`
+   keeps reading without discarding accumulated bytes. The scanner in
+   [protocol/frame.zig](../../src/protocol/frame.zig) keeps its position between reads.
+3. `Processor.deframe` takes complete frames from the accumulator and processes them
    in order. Each frame is a borrowed slice, excluding `0x03`.
 4. Responses for those frames accumulate in the same transmit array.
 5. A fully consumed receive array is cleared without freeing capacity. A
    trailing partial frame stays in place behind an unread offset. It is moved
-   to the start only when the next read lacks sufficient tail capacity.
+   to the start only when the next read lacks sufficient tail capacity. Either
+   buffer is released once its spare capacity exceeds 128 KiB, or twice
+   `client_buffer` if that is more, and the client has been quiet for one second.
 6. `Connection.writePending` sends the transmit array with `Stream.writeAll`,
    then clears its length only after successful transmission.
 
@@ -427,7 +440,7 @@ In particular, this is **not** an end-to-end zero-copy design.
 | Plaintext transmission | `writeAll` passes successive slices to the backend until all bytes are accepted. | No additional full-response application staging buffer. |
 | TLS receive | Ciphertext is read into a 16 KiB local buffer, copied into an input memory BIO, then decrypted into the caller's buffer. | Additional TLS staging/BIO storage; see the TLS diagram. |
 | TLS transmission | OpenSSL encodes records into an output BIO; `BIO_read` copies them into a 16 KiB local buffer before socket writes. | Additional record staging; not direct fd-based TLS. |
-| Request/response logging | One queue-owned record copies raw payload bytes; the Agent escapes CRLF directly into its log buffer. | No intermediate escaped string or second payload clone; still a full payload copy and a queued task per event. |
+| Request/response logging | The connection task escapes at most the first 4 KiB of a payload directly into the log queue. | No allocation per record and no full payload copy; formatting runs under the logger mutex. |
 | Mutation AOF append | The shared encoder appends command elements directly to the mutex-protected AOF buffer. | No temporary descriptor array or encoded-command staging buffer; `.no` skips encoding entirely. |
 
 Protocol strings must not outlive the receive frame unless copied into a
@@ -436,15 +449,16 @@ different owner. For example, `SET` performs its database copy before
 
 ### Memory budgeting
 
-At initialization, a `Connection` requests 4 KiB initial capacity for each of
-its two dynamic arrays: approximately 8 KiB of raw buffer capacity,
+At initialization, a `Connection` requests `client_buffer` bytes of capacity for
+each of its two dynamic arrays: 8 KiB of raw buffer capacity by default, or 2 MiB
+per connection with a `client_buffer` of 1 MiB,
 **excluding** object metadata, allocator
 rounding, task/thread stacks, TLS state, and protocol arenas.
 
 Both arrays retain capacity after normal processing. Command parsing and
 snapshot arena capacity can reflect the largest command processed, but arenas
 are reset between requests rather than accumulating their histories. Neither
-receive length nor the nominal 8 KiB starting size bounds the connection's
+receive length nor this starting size bounds the connection's
 total memory, particularly large TX batches and retained capacities.
 
 The application backing allocator is `std.heap.smp_allocator` in ReleaseFast
@@ -521,12 +535,13 @@ Byte-size options accept raw integers or quoted binary-unit strings (`B`, `KiB`,
 | `max_clients` | Global active-connection permits owned by the main acceptor; default 512. Idle connections, queued sockets, and unfinished handshakes retain permits. |
 | Aggregate admitted connections | At most `max_clients` accepted sockets globally, including worker-inbox entries, pending TLS handshakes, and active connections. The main acceptor distributes round-robin. |
 | Listen backlog | Requested `StreamServer.Options.kernel_backlog` defaults to 128; the OS may apply its own limits. It is not the number of active application tasks. |
-| Read chunk | Starts at `CLIENT_BUFFER = 4096`, doubles after full reads up to 64 KiB, and is retained for later reads. `config.client_buffer` is not used to size it. |
+| Read chunk | Starts at `client_buffer` (default 4 KiB, at most 16 MiB), doubles after full reads up to 64 KiB (a larger `client_buffer` is used as is), and is retained for later reads. Both connection buffers start at the same size. |
 | `max_request_size` | Caps unread receive bytes before committing a read; default 10 MiB. Consumed prefixes do not count. Several pipelined frames can count against it together. |
 | `max_pipeline_commands` | Stops a processing batch after 256 commands by default and lets the server flush replies before continuing with the remaining pipeline. |
 | `max_pending_response_bytes` | Flushes a response batch after the 1 MiB threshold by default. A batch can exceed the threshold by at most one encoded response. |
 | `max_response_bytes` | Rejects one reply larger than 8 MiB before serializing it, using `RESPONSE_TOO_LARGE`. |
-| Timeouts | Idle reads, incomplete request framing, authentication, and TLS handshake use configured deadlines. Writes remain bounded by normal task cancellation. |
+| Unauthenticated input | At most 16 KiB of unread bytes when authentication is enabled. |
+| Timeouts | Idle reads, incomplete request framing, TLS handshake, and writes use configured deadlines. One authentication deadline covers all of them until `AUTH` succeeds. |
 | Background queue | Dynamic immediate FIFO and delayed priority queue; its test capacity hook is not production admission control. |
 
 The actual receive-size check is
@@ -554,8 +569,11 @@ not an unconditional latency guarantee.
 ### Error handling
 
 - `ConnectionAborted` during accept is retried after returning the permit.
-- Other non-cancellation accept errors are logged and clear the global running
-  flag, initiating shutdown.
+- Other accept errors, such as a shortage of descriptors, are logged at a limited
+  rate and retried after 10 ms, doubling up to 1 s. Only the loss of the listener
+  initiates shutdown.
+- A connection that arrives while a bounded accept wait is being cancelled is still
+  served.
 - Whitelist rejection is logged by the access policy and closes the connection
   without allocating a processor or negotiating TLS.
 - TLS, allocation, and non-normal read/write failures are logged and terminate
@@ -563,8 +581,8 @@ not an unconditional latency guarantee.
 - Incomplete frames remain buffered. EOF/reset closes the connection.
 - Protocol/command errors generally use the protocol error writer and permit
   processing to continue; they are distinct from transport failures.
-- Failed log enqueue is explicitly reported through `std.log`; logging is not
-  a guaranteed durable audit trail.
+- Records that do not fit in the log queue or cannot be written are counted and
+  reported in the log; logging is not a guaranteed durable audit trail.
 
 ### Shutdown order
 
@@ -590,7 +608,7 @@ signal -> running = false
        -> outstanding rewrite thread joined
        -> final buffer write attempted; AOF resources closed
   -> Agent.stop rejects new work, drains ready tasks, and joins the drain thread
-  -> Logger cancels its periodic flush and writes any buffered tail
+  -> Logger writes its bounded queue and joins its writer thread
   -> remaining shared storage/config/logger resources released
   -> Agent.deinit frees queued task arguments
   -> Evented scheduler, stacks, native reactor, wake pipe, and synchronous services destroyed
@@ -610,10 +628,10 @@ That is distinct from recognizing a peer's incoming `close_notify`.
 
 The following points are important when interpreting the architecture:
 
-1. **Framing is delimiter-based, not fully binary-safe RESP.** `deframe`
-   searches raw bytes for `0x03`; the current bulk-string parser also extracts
-   newline-delimited slices rather than consuming a declared binary byte count.
-   Do not infer arbitrary binary payload support from the RESP-like syntax.
+1. **Frames follow declared lengths.** `takeFrame` uses the scanner in
+   [protocol/frame.zig](../../src/protocol/frame.zig), which skips bulk-string
+   payloads, so values may contain any byte including the delimiter `0x03`.
+   After a malformed frame, scanning resumes behind the next `0x03`.
 2. **Network reads use owned snapshots.** `GET`/`MGET` copy values and `KEYS`
    copies keys under the storage read lock before encoding. `SIZEOF` inspects
    the value while locked. Low-level `Memory.get`/`keys` remain borrowed APIs
@@ -631,12 +649,10 @@ The following points are important when interpreting the architecture:
    retained until write and sync succeed; successful flushes call the native
    sync operation. AOF rewrite still uses its separate thread.
 5. **Logging is on the data path.** Every complete request and successful
-   encoded response is copied into an owned record. The Agent escapes and
-   formats it, caching the second-resolution timestamp, and writes roughly
-   64 KiB batches. A cancelable one-second task flushes smaller batches on the
-   same queue. Generic/error logs flush immediately. Normal shutdown drains
-   ready tasks before the logger's final flush; enqueue/write failures are
-   explicit diagnostics, not guaranteed audit delivery.
+   encoded response is escaped into the log queue if payload logging is on. The
+   logger thread writes roughly 64 KiB batches, or smaller ones after
+   `.log.flush_interval_ms`. Other records are due immediately. The queue is
+   bounded; records beyond it are dropped and counted.
 6. **Limits are local, not a complete process budget.** Per-loop permits,
    receive lengths, and database memory checks do not bound all fiber stacks,
    response arenas, log copies, or TLS allocations.
@@ -650,13 +666,14 @@ Relevant automated coverage:
 
 | Behavior | Tests |
 | --- | --- |
-| Actual native scheduling, same-thread futures, protected cancellation/recancel, external futex wakeups, bounded group stack reuse, TCP connect/accept/read/write, backpressure cancellation, batch deadlines | [Evented and reactor tests](../../src/tests/runtime/), run with `zig build test-io` |
+| Actual native scheduling, same-thread futures, protected cancellation/recancel, external futex wakeups, bounded group stack reuse, TCP connect/accept/read/write, backpressure cancellation, deadlines, futex wakes racing with deadlines and cancellation | [Evented and reactor tests](../../src/tests/runtime/), run with `zig build test-io` |
 | Native one-shot readiness, disarm/rearm, bounded waits | [runtime/reactor.zig](../../src/runtime/reactor.zig) |
 | Fragmented/pipelined requests, idle client cancellation, permit release | [tests/network/server.zig](../../src/tests/network/server.zig) |
 | Ephemeral-port binding, buffered reader behavior, transport errors | [tests/network/stream_server.zig](../../src/tests/network/stream_server.zig) |
 | Receive accumulation, pending writes, size checks | [tests/network/connection.zig](../../src/tests/network/connection.zig) |
 | Whitelist rejection and IP-only matching | [tests/server/access.zig](../../src/tests/server/access.zig) |
-| Queued log ownership and large payload formatting | [tests/server/logger.zig](../../src/tests/server/logger.zig) |
+| Authentication limits, key scopes, and log contents | [tests/server/auth.zig](../../src/tests/server/auth.zig) |
+| Log queue ownership, limits, escaping, batching, and panic records | [tests/server/logger.zig](../../src/tests/server/logger.zig) |
 | Delayed queue wakeup, cancellation synchronization, rescheduling | [tests/background/agent.zig](../../src/tests/background/agent.zig) |
 | Queued AOF flush and cancellation before AOF destruction | [tests/server/aof.zig](../../src/tests/server/aof.zig) |
 | Plaintext/TLS commands, large payloads, handshake/shutdown regressions | [tests/e2e/main.zig](../../src/tests/e2e/main.zig) |

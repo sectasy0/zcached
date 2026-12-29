@@ -12,95 +12,14 @@ const ZType = types.ZType;
 const Memory = @import("../storage/memory.zig");
 
 // Processing / application logic
+const registry = @import("../registry.zig");
+const expiry_args = @import("../expiry.zig");
 const Context = @import("../context.zig");
-
-// Tracing utilities
-const TracingAllocator = @import("../tracing.zig").TracingAllocator;
+const Client = @import("../network/clients.zig").Client;
 
 // Configuration and utilities
 const Config = @import("../config.zig");
 const Logger = @import("../logger.zig");
-const utils = @import("../utils.zig");
-
-/// Commands recognized by the dispatcher; names are matched case-insensitively.
-const CommandType = enum {
-    /// Return the server's liveness response.
-    PING,
-    /// Return a copy of the value stored at a key.
-    GET,
-    /// Return a string and optionally update its expiry.
-    GETEX,
-    /// Store a value at a key.
-    SET,
-    GSET,
-    /// Set the expiration time for a key.
-    /// Returns 1 if the timeout was set, 0 if the key does not exist.
-    EXPIRE,
-    TTL,
-    PERSIST,
-    PEXPIREAT, // Internal journal record.
-    /// Remove a key from storage.
-    DELETE,
-    /// Remove all stored entries.
-    FLUSH,
-    /// Return values for multiple keys, using null for absent keys.
-    MGET,
-    /// Store multiple key/value pairs.
-    MSET,
-    /// Store multiple key/value pairs only when all keys are absent.
-    MSETNX,
-    /// Increment an integer-compatible value.
-    INCR,
-    /// Decrement an integer-compatible value.
-    DECR,
-    /// Append bytes to a string value.
-    APPEND,
-    /// Return the number of stored keys.
-    DBSIZE,
-    /// Persist the current in-memory state.
-    SAVE,
-    /// Queue persistence of the current in-memory state.
-    ASAVE,
-    /// Return a snapshot of all keys.
-    KEYS,
-    /// Return the timestamp of the last persistence save.
-    LASTSAVE,
-    /// Return the encoded size of a stored value.
-    SIZEOF,
-    /// Move a value from one key to another.
-    RENAME,
-    /// Return the supplied string unchanged.
-    ECHO,
-    /// Copy a value to another key, optionally replacing its contents.
-    COPY,
-    /// Return server metadata in Redis-style text sections.
-    INFO,
-    /// Describe supported commands or return command counts.
-    COMMAND,
-    /// Return basic client connection metadata.
-    CLIENT,
-};
-
-fn isMutating(command: CommandType) bool {
-    return switch (command) {
-        .SET,
-        .GSET,
-        .PERSIST,
-        .EXPIRE,
-        .PEXPIREAT,
-        .DELETE,
-        .FLUSH,
-        .MSET,
-        .MSETNX,
-        .INCR,
-        .DECR,
-        .APPEND,
-        .RENAME,
-        .COPY,
-        => true,
-        else => false,
-    };
-}
 
 /// Executes commands against the shared application context.
 pub const Handler = struct {
@@ -112,7 +31,11 @@ pub const Handler = struct {
     /// Command currently being processed, borrowed only until `process` returns.
     pending_command: ?[]const ZType = null,
     prepared_pending: ?[]u8 = null,
+    /// Whether the current command appended a journal record.
+    journaled: bool = false,
     replaying: bool = false,
+    /// Connection that sends the commands; null when they do not come from the network.
+    client: ?*const Client = null,
 
     /// Either a successful protocol value or the error that prevented execution.
     pub const Result = union(enum) {
@@ -127,9 +50,26 @@ pub const Handler = struct {
         return Handler{ .allocator = allocator, .context = context };
     }
 
-    /// Validates and dispatches a command array, borrowing it temporarily for AOF mutation logging.
+    /// Executes a command and waits until its journal record is durable.
     /// The input is borrowed; returned owned results must be released with `free`.
     pub fn process(self: *Handler, command_set: *const std.array_list.Managed(ZType)) Result {
+        self.journaled = false;
+        var result = self.execute(command_set);
+        if (result != .ok or !self.journaled) return result;
+
+        // Wait after releasing the mutation lock, so that one sync serves many clients.
+        const aof = self.context.resources.aof orelse return result;
+        const commit = aof.commit orelse return result;
+        commit(aof.ptr) catch |err| {
+            self.context.running.store(false, .release);
+            self.free(command_set, &result);
+            return .{ .err = err };
+        };
+        return result;
+    }
+
+    /// Validates and dispatches a command array, borrowing it temporarily for AOF mutation logging.
+    fn execute(self: *Handler, command_set: *const std.array_list.Managed(ZType)) Result {
         self.pending_command = command_set.items;
         defer {
             self.pending_command = null;
@@ -142,17 +82,18 @@ pub const Handler = struct {
             return .{ .err = error.UnknownCommand };
         }
 
-        const command_type = utils.enumTypeFromStr(CommandType, command_set.items[0].str) orelse {
+        const command_type = registry.parse(command_set.items[0].str) orelse {
             return .{ .err = error.UnknownCommand };
         };
-        if (isMutating(command_type)) {
+        const spec = registry.spec(command_type);
+        if (!spec.public and !self.replaying) return .{ .err = error.UnknownCommand };
+        if (spec.mutates) {
             self.prepared_pending = self.prepareCommand(command_set.items) catch |err| {
                 return .{ .err = err };
             };
         }
 
-        const ordered = self.context.resources.aof != null and !self.replaying and
-            (isMutating(command_type) or command_type == .GETEX);
+        const ordered = self.context.resources.aof != null and !self.replaying and spec.ordered;
         if (ordered) {
             self.context.resources.memory.mutation_lock.lock();
         }
@@ -167,6 +108,8 @@ pub const Handler = struct {
                 if (command_set.items.len != 2) return .{ .err = error.InvalidCommand };
                 return self.get(command_set.items[1]);
             },
+            // The request processor handles AUTH because it needs the session.
+            .AUTH => return .{ .err = error.UnknownCommand },
             .GETEX => return self.getEx(command_set.items[1..]),
             .SET => {
                 return self.set(command_set.items[1..]);
@@ -176,7 +119,6 @@ pub const Handler = struct {
                 return self.getOrSet(command_set.items[1], command_set.items[2]);
             },
             .EXPIRE, .PEXPIREAT => {
-                if (command_type == .PEXPIREAT and !self.replaying) return .{ .err = error.UnknownCommand };
                 if (command_set.items.len != 3) return .{ .err = error.InvalidCommand };
                 return self.expire(command_set.items[1], command_set.items[2], command_type == .PEXPIREAT);
             },
@@ -249,7 +191,7 @@ pub const Handler = struct {
             },
             .LASTSAVE => {
                 if (command_set.items.len != 1) return .{ .err = error.InvalidCommand };
-                return .{ .ok = .{ .int = self.context.resources.memory.last_save.load(.monotonic) } };
+                return .{ .ok = .{ .int = self.context.resources.memory.lastSave() } };
             },
             .SAVE => {
                 if (command_set.items.len != 1) return .{ .err = error.InvalidCommand };
@@ -353,7 +295,7 @@ pub const Handler = struct {
     }
 
     fn getExDeadline(value: ZType, seconds: bool, relative: bool) error{InvalidExpiry}!i64 {
-        const amount = try parseExpiry(value);
+        const amount = try expiry_args.parseExpiry(value);
         if (amount <= 0) return error.InvalidExpiry;
         const milliseconds = std.math.mul(i64, amount, if (seconds) 1000 else 1) catch return error.InvalidExpiry;
         if (!relative) return milliseconds;
@@ -373,7 +315,7 @@ pub const Handler = struct {
             self.appendMutation() catch |err| return .{ .err = err };
         } else {
             if (args[2] != .str) return .{ .err = error.InvalidCommand };
-            const duration = parseExpiry(args[3]) catch |err| return .{ .err = err };
+            const duration = expiry_args.parseExpiry(args[3]) catch |err| return .{ .err = err };
             if (duration <= 0) return .{ .err = error.InvalidExpiry };
             const option = args[2].str;
             const deadline = if (self.replaying and std.ascii.eqlIgnoreCase(option, "PXAT"))
@@ -412,14 +354,6 @@ pub const Handler = struct {
         return .{ .ok = result.value };
     }
 
-    fn parseExpiry(value: ZType) error{InvalidExpiry}!i64 {
-        return switch (value) {
-            .int => value.int,
-            .str, .sstr => |text| std.fmt.parseInt(i64, text, 10) catch error.InvalidExpiry,
-            else => error.InvalidExpiry,
-        };
-    }
-
     fn relativeDeadline(duration: i64, scale: i64) error{InvalidExpiry}!i64 {
         const milliseconds = std.math.mul(i64, duration, scale) catch return error.InvalidExpiry;
         return std.math.add(i64, Memory.unixMillis(), milliseconds) catch error.InvalidExpiry;
@@ -427,7 +361,7 @@ pub const Handler = struct {
 
     fn expire(self: *Handler, key: ZType, value: ZType, absolute: bool) Result {
         if (key != .str) return .{ .err = error.KeyNotString };
-        const expiry = parseExpiry(value) catch |err| return .{ .err = err };
+        const expiry = expiry_args.parseExpiry(value) catch |err| return .{ .err = err };
         const deadline = if (expiry <= 0 or absolute)
             @max(expiry, 0)
         else
@@ -463,8 +397,6 @@ pub const Handler = struct {
 
     /// Saves non-empty in-memory data through the configured persistence handler.
     fn save(self: *Handler) Result {
-        if (self.context.resources.memory.size() == 0) return .{ .err = error.SaveFailure };
-
         const size = self.context.resources.memory.save() catch |err| {
             self.context.resources.logger.err("# failed to save data: {any}", .{err});
 
@@ -480,8 +412,8 @@ pub const Handler = struct {
 
     /// Queues a snapshot without waiting for encoding or filesystem I/O.
     fn asave(self: *Handler) Result {
-        if (self.context.resources.memory.size() == 0) return .{ .err = error.SaveFailure };
-        self.context.resources.memory.saveAsync(self.context.resources.agent) catch |err|
+        const resources = self.context.resources;
+        resources.memory.saveAsync(resources.snapshot_agent orelse resources.agent) catch |err|
             return .{ .err = err };
         return .{ .ok = .{ .sstr = "OK" } };
     }
@@ -492,26 +424,54 @@ pub const Handler = struct {
         for (keys) |key| {
             if (key != .str) return .{ .err = error.KeyNotString };
         }
-        var result = std.StringHashMap(ZType).init(self.allocator);
+        var result = ZType.Map.init(self.allocator);
+        self.collectValues(keys, &result) catch |err| {
+            self.freeMapValues(&result);
+            return .{ .err = err };
+        };
+        return .{ .ok = .{ .map = result } };
+    }
 
+    /// Copies the value of every distinct key, or null, until the response would become too large.
+    fn collectValues(self: *Handler, keys: []const ZType, result: *ZType.Map) !void {
+        var copy_state: BoundedCopy = .{ .allocator = self.allocator, .remaining = self.maxResponse() };
         for (keys) |key| {
-            var value: ZType = self.context.resources.memory.getCopy(key.str, self.allocator) catch |err| switch (err) {
-                error.NotFound => .{ .null = {} },
-                else => {
-                    self.freeMapValues(&result);
-                    return .{ .err = err };
+            const entry = try result.getOrPut(key.str);
+            if (entry.found_existing) continue;
+            entry.value_ptr.* = .null;
+            try copy_state.reserve(key);
+            self.context.resources.memory.withValue(key.str, &copy_state, BoundedCopy.copy) catch |err| switch (err) {
+                error.NotFound => {
+                    try copy_state.reserve(.null);
+                    continue;
                 },
+                else => return err,
             };
-            const entry = result.getOrPut(key.str) catch |err| {
-                types.ztype_free(&value, self.allocator);
-                self.freeMapValues(&result);
-                return .{ .err = err };
-            };
-            if (entry.found_existing) types.ztype_free(entry.value_ptr, self.allocator);
-            entry.value_ptr.* = value;
+            entry.value_ptr.* = copy_state.value;
+        }
+    }
+
+    /// Copies stored values while their encoded size stays within the response limit.
+    const BoundedCopy = struct {
+        allocator: std.mem.Allocator,
+        remaining: usize,
+        value: ZType = .null,
+
+        fn reserve(self: *BoundedCopy, value: ZType) !void {
+            const length = try Deserializer.encodedLen(value);
+            if (length > self.remaining) return error.ResponseTooLarge;
+            self.remaining -= length;
         }
 
-        return .{ .ok = .{ .map = result } };
+        fn copy(self: *BoundedCopy, value: ZType) !void {
+            try self.reserve(value);
+            self.value = try types.ztype_copy(value, self.allocator);
+        }
+    };
+
+    fn maxResponse(self: *const Handler) usize {
+        const limit = self.context.config.network.max_response_bytes;
+        return if (limit == 0) std.math.maxInt(usize) else limit;
     }
 
     /// Stores alternating key/value arguments and appends each successful pair as a SET.
@@ -534,19 +494,28 @@ pub const Handler = struct {
         while (index < entries.len) : (index += 2) {
             if (entries[index] != .str) return .{ .err = error.KeyNotString };
         }
+        // Replay cannot tell which keys had expired, so journal the effect.
+        const effect = std.mem.concat(self.allocator, ZType, &.{ &.{.{ .str = "MSET" }}, entries }) catch |err|
+            return .{ .err = err };
+        defer self.allocator.free(effect);
+        const prepared = self.prepareCommand(effect) catch |err| return .{ .err = err };
+        defer self.allocator.free(prepared);
         const inserted = self.context.resources.memory.putAllIfAbsent(entries) catch |err|
             return .{ .err = err };
         if (!inserted) return .{ .ok = .{ .int = 0 } };
-        self.appendMutation() catch |err| return .{ .err = err };
+        self.appendPrepared(prepared) catch |err| return .{ .err = err };
         return .{ .ok = .{ .int = 1 } };
     }
 
     fn increment(self: *Handler, key: ZType, delta: i64) Result {
         if (key != .str) return .{ .err = error.KeyNotString };
-        const result = self.context.resources.memory.increment(key.str, delta) catch |err|
+        const creation = self.prepareCommand(&.{ .{ .str = "SET" }, key, .{ .int = delta } }) catch |err|
             return .{ .err = err };
-        self.appendMutation() catch |err| return .{ .err = err };
-        return .{ .ok = .{ .int = result } };
+        defer self.allocator.free(creation);
+        const update = self.context.resources.memory.increment(key.str, delta) catch |err|
+            return .{ .err = err };
+        self.appendUpdate(update.created, creation) catch |err| return .{ .err = err };
+        return .{ .ok = .{ .int = update.result } };
     }
 
     fn append(self: *Handler, key: ZType, suffix: ZType) Result {
@@ -555,18 +524,43 @@ pub const Handler = struct {
             .str, .sstr => |value| value,
             else => return .{ .err = error.InvalidType },
         };
-        const length = self.context.resources.memory.append(key.str, suffix_bytes) catch |err|
+        const creation = self.prepareCommand(&.{ .{ .str = "SET" }, key, .{ .str = suffix_bytes } }) catch |err|
             return .{ .err = err };
-        self.appendMutation() catch |err| return .{ .err = err };
-        return .{ .ok = .{ .int = @intCast(length) } };
+        defer self.allocator.free(creation);
+        const update = self.context.resources.memory.append(key.str, suffix_bytes) catch |err|
+            return .{ .err = err };
+        self.appendUpdate(update.created, creation) catch |err| return .{ .err = err };
+        return .{ .ok = .{ .int = @intCast(update.result) } };
     }
 
     /// Returns an owned array containing copies of all storage keys.
+    /// Checks the response limit before copying any of them.
     fn zkeys(self: *Handler) Result {
-        const result = self.context.resources.memory.keysCopy(self.allocator) catch |err| {
-            return .{ .err = err };
-        };
+        const result = self.collectKeys() catch |err| return .{ .err = err };
         return .{ .ok = .{ .array = result } };
+    }
+
+    fn collectKeys(self: *Handler) !ZType.Array {
+        var keys = self.context.resources.memory.iterator();
+        defer keys.deinit();
+
+        var measured = keys;
+        var count: usize = 0;
+        var remaining = self.maxResponse();
+        while (measured.next()) |entry| : (count += 1) {
+            const length = try Deserializer.encodedLen(.{ .str = entry.key_ptr.* });
+            if (length > remaining) return error.ResponseTooLarge;
+            remaining -= length;
+        }
+
+        var result = try ZType.Array.initCapacity(self.allocator, count);
+        errdefer {
+            var owned: ZType = .{ .array = result };
+            types.ztype_free(&owned, self.allocator);
+        }
+        while (keys.next()) |entry|
+            result.appendAssumeCapacity(.{ .str = try self.allocator.dupe(u8, entry.key_ptr.*) });
+        return result;
     }
 
     /// Returns the encoded size of the value at a string key.
@@ -581,7 +575,9 @@ pub const Handler = struct {
 
     /// Renames a string key and records the mutation; both arguments must be strings.
     fn rename(self: *Handler, key: ZType, value: ZType) Result {
-        if (key != .str or value != .str) return .{ .err = error.KeyNotString };
+        if (key != .str or value != .str) {
+            return .{ .err = error.KeyNotString };
+        }
 
         self.context.resources.memory.rename(key.str, value.str) catch |err| {
             return .{ .err = err };
@@ -593,19 +589,13 @@ pub const Handler = struct {
 
     /// Copies a key to a destination, accepting only the optional `REPLACE` modifier.
     fn copy(self: *Handler, entries: []ZType) Result {
-        const CopyArgs = enum { REPLACE };
-
-        var replace: bool = false;
-        if (entries[0] != .str or entries[1] != .str) return .{ .err = error.KeyNotString };
-
-        if (entries.len > 2) {
-            if (entries[2] != .str) return .{ .err = error.KeyNotString };
-
-            // To check if entries[2] is "REPLACE" string.
-            // If not, return error.BadRequest.
-            _ = utils.enumTypeFromStr(CopyArgs, entries[2].str) orelse return .{ .err = error.BadRequest };
-            replace = true;
+        if (entries[0] != .str or entries[1] != .str) {
+            return .{ .err = error.KeyNotString };
         }
+
+        const replace = entries.len > 2;
+        if (replace and (entries[2] != .str or !registry.isReplace(entries[2].str))) return .{ .err = error.InvalidCommand };
+
         const prepared = self.prepareCommand(&.{ .{ .str = "COPY" }, entries[0], entries[1], .{ .str = "REPLACE" } }) catch |err|
             return .{ .err = err };
         defer self.allocator.free(prepared);
@@ -649,7 +639,7 @@ pub const Handler = struct {
                 self.context.resources.metrics.response_batches_total.load(.monotonic),
                 self.context.resources.metrics.write_errors_total.load(.monotonic),
                 if (self.context.config.aof.flush_strategy == .no) "0" else "1",
-                self.context.resources.memory.last_save.load(.monotonic),
+                self.context.resources.memory.lastSave(),
                 if (self.context.resources.memory.isSaveInProgress()) "1" else "0",
                 self.context.resources.memory.size(),
                 self.context.resources.memory.memoryUsed(),
@@ -661,13 +651,7 @@ pub const Handler = struct {
 
     /// Lists public commands or reports the command count.
     fn commandList(self: *Handler, args: []ZType) Result {
-        const names = [_][]const u8{
-            "PING",     "AUTH",    "GET",    "GETEX",  "SET",  "GSET",  "EXPIRE",
-            "TTL",      "PERSIST", "DELETE", "FLUSH",  "MGET", "MSET",  "MSETNX",
-            "INCR",     "DECR",    "APPEND", "DBSIZE", "SAVE", "ASAVE", "KEYS",
-            "LASTSAVE", "SIZEOF",  "RENAME", "ECHO",   "COPY", "INFO",  "COMMAND",
-            "CLIENT",
-        };
+        const names = registry.public_names;
         if (args.len == 1 and args[0] == .str and std.ascii.eqlIgnoreCase(args[0].str, "COUNT")) {
             return .{ .ok = .{ .int = @intCast(names.len) } };
         }
@@ -685,15 +669,18 @@ pub const Handler = struct {
         return .{ .ok = .{ .array = result } };
     }
 
-    /// Returns basic connection metadata for the supported CLIENT subcommands.
+    /// Lists the connected clients or returns the id of this connection.
     fn clientInfo(self: *Handler, args: []ZType) Result {
-        _ = self;
         if (args.len == 1 and args[0] == .str) {
             if (std.ascii.eqlIgnoreCase(args[0].str, "LIST")) {
-                return .{ .ok = .{ .str = "id=0 addr=unknown name=\r\n" } };
+                const list = (if (self.client) |client|
+                    client.registry.describe(self.allocator)
+                else
+                    self.allocator.dupe(u8, "id=0 addr=unknown name=\r\n")) catch |err| return .{ .err = err };
+                return .{ .ok = .{ .str = list } };
             }
             if (std.ascii.eqlIgnoreCase(args[0].str, "ID")) {
-                return .{ .ok = .{ .int = 0 } };
+                return .{ .ok = .{ .int = if (self.client) |client| client.id else 0 } };
             }
         }
         return .{ .err = error.InvalidCommand };
@@ -705,7 +692,14 @@ pub const Handler = struct {
         try self.appendPrepared(bytes);
     }
 
-    /// Serializes and appends a command to AOF; a disabled or absent AOF is a no-op.
+    /// Journals a command that reads the value it changes. If it created the key,
+    /// `creation` is journaled instead: an expired value that the command ignored
+    /// is still present during replay, where the command itself would use it.
+    fn appendUpdate(self: *Handler, created: bool, creation: []const u8) !void {
+        if (created) try self.appendPrepared(creation) else try self.appendMutation();
+    }
+
+    /// Serializes a command for the AOF; returns an empty slice if there is none.
     fn prepareCommand(self: *Handler, command: []const ZType) ![]u8 {
         if (self.context.resources.aof == null) return self.allocator.alloc(u8, 0);
         var output = std.array_list.Managed(u8).init(self.allocator);
@@ -722,24 +716,25 @@ pub const Handler = struct {
             self.context.running.store(false, .release);
             return err;
         };
+        self.journaled = true;
     }
 
     /// Releases allocator-owned data in a successful result according to its command kind.
     /// Does not free the borrowed command arguments; call only for successful results.
     pub fn free(self: *Handler, command_set: *const std.array_list.Managed(ZType), result: *Result) void {
-        const command_type = utils.enumTypeFromStr(CommandType, command_set.items[0].str) orelse return;
+        const command = registry.parse(command_set.items[0].str) orelse return;
 
-        switch (command_type) {
-            .GET, .GETEX, .GSET, .KEYS, .INFO, .COMMAND => types.ztype_free(&result.ok, self.allocator),
-            .MGET => self.freeMapValues(&result.ok.map),
-            else => return,
+        switch (registry.spec(command).result) {
+            .none => {},
+            .value => types.ztype_free(&result.ok, self.allocator),
+            .map_values => self.freeMapValues(&result.ok.map),
         }
     }
 
     /// Frees every owned map value and then the map's backing storage.
     fn freeMapValues(self: *Handler, map: *ZType.Map) void {
-        var iterator = map.valueIterator();
-        while (iterator.next()) |value| types.ztype_free(value, self.allocator);
+        var iterator = map.iterator();
+        while (iterator.next()) |entry| types.ztype_free(entry.value_ptr, self.allocator);
         map.deinit();
     }
 };

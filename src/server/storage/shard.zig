@@ -1,14 +1,29 @@
 //! A shard owns its map, lock, and independently managed heap.
 const std = @import("std");
 const sync = @import("sync");
+const runtime_io = @import("runtime_io");
 const types = @import("../../protocol/types.zig");
 
 const Shard = @This();
 const PoolAllocator = @import("pool_allocator.zig").PoolAllocator;
-const Heap = std.heap.DebugAllocator(.{
-    .thread_safe = false,
-    .enable_memory_limit = true,
-});
+/// Safety builds detect leaks and invalid frees per shard. Release builds use the
+/// backing allocator directly, because the debug allocator never reuses freed
+/// slots within a page and records metadata for each allocation.
+const checked_heap = switch (@import("builtin").mode) {
+    .debug, .safe => true,
+    else => false,
+};
+const Heap = if (checked_heap) std.heap.DebugAllocator(.{ .thread_safe = false }) else struct {
+    backing_allocator: std.mem.Allocator,
+
+    fn allocator(self: *const @This()) std.mem.Allocator {
+        return self.backing_allocator;
+    }
+
+    fn deinit(_: *const @This()) std.heap.Check {
+        return .ok;
+    }
+};
 
 pub const Budget = struct {
     used: std.atomic.Value(usize) = .init(0),
@@ -46,14 +61,34 @@ pub const Entry = struct {
     }
 };
 
-pub const Map = std.StringHashMap(Entry);
+/// Hashes with a random seed. The seed keeps slots independent of the shard
+/// choice, which uses a fixed seed, and keeps colliding keys unpredictable.
+pub const KeyContext = struct {
+    seed: u64,
+
+    pub fn hash(self: KeyContext, key: []const u8) u64 {
+        return std.hash.Wyhash.hash(self.seed, key);
+    }
+
+    pub fn eql(_: KeyContext, a: []const u8, b: []const u8) bool {
+        return std.mem.eql(u8, a, b);
+    }
+};
+
+pub const Map = std.HashMap([]const u8, Entry, KeyContext, std.hash_map.default_max_load_percentage);
 
 map: Map,
+/// Capacity requested at startup; the map does not shrink below it.
+initial_capacity: u32,
+/// Removals since the map was last rebuilt, an upper bound on its tombstones.
+removals: u32 = 0,
 lock: sync.RwLock = .{},
 heap: Heap,
 pool: PoolAllocator = undefined,
 budget: *Budget,
 expiring: usize = 0,
+/// No entry expires before this time. May be too early, never too late.
+next_expiry: i64 = std.math.maxInt(i64),
 
 /// Initialize in place: the map's allocator points into this shard.
 pub fn init(
@@ -70,6 +105,7 @@ pub fn init(
 ) !void {
     self.* = .{
         .map = undefined,
+        .initial_capacity = capacity,
         .heap = .{ .backing_allocator = backing_allocator },
         .budget = budget,
     };
@@ -85,7 +121,9 @@ pub fn init(
         shrink_interval,
     );
     errdefer self.pool.deinit();
-    self.map = Map.init(self.allocator());
+    var seed: u64 = undefined;
+    runtime_io.get().random(std.mem.asBytes(&seed));
+    self.map = Map.initContext(self.allocator(), .{ .seed = seed });
     errdefer self.map.deinit();
     try self.map.ensureTotalCapacity(capacity);
 }
@@ -172,52 +210,105 @@ pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
     const shard_allocator = self.allocator();
     var value = types.ztype_copy(entry.value, shard_allocator) catch |err| return classifyAllocation(self, err);
     errdefer types.ztype_free(&value, shard_allocator);
-    const owned_key = try shard_allocator.dupe(u8, key);
+    const owned_key = shard_allocator.dupe(u8, key) catch |err| return classifyAllocation(self, err);
     errdefer shard_allocator.free(owned_key);
 
-    try self.map.ensureUnusedCapacity(1);
+    self.map.ensureUnusedCapacity(1) catch |err| return classifyAllocation(self, err);
     self.map.putAssumeCapacityNoClobber(owned_key, .{ .value = value, .expired_at = entry.expired_at });
-    if (entry.expired_at != 0) self.expiring += 1;
+    self.trackExpiry(entry.expired_at);
+}
+
+fn trackExpiry(self: *Shard, deadline: i64) void {
+    if (deadline == 0) return;
+    self.expiring += 1;
+    self.next_expiry = @min(self.next_expiry, deadline);
 }
 
 pub fn setExpiry(self: *Shard, entry: *Entry, deadline: i64) void {
     if (entry.expired_at != 0) self.expiring -= 1;
     entry.expired_at = deadline;
-    if (deadline != 0) self.expiring += 1;
+    self.trackExpiry(deadline);
 }
 
 /// Installs an already-owned key/value without allocating. Caller must reserve
 /// capacity and hold the exclusive shard lock.
 pub fn installOwned(self: *Shard, key: []u8, entry: Entry) void {
-    if (self.map.fetchRemove(key)) |old_const| {
-        var old = old_const;
-        if (old.value.expired_at != 0) self.expiring -= 1;
-        self.allocator().free(old.key);
-        types.ztype_free(&old.value.value, self.allocator());
+    if (self.map.getPtr(key)) |stored| {
+        self.allocator().free(key);
+        types.ztype_free(&stored.value, self.allocator());
+        stored.value = entry.value;
+        self.setExpiry(stored, entry.expired_at);
+        return;
     }
     self.map.putAssumeCapacityNoClobber(key, entry);
-    if (entry.expired_at != 0) self.expiring += 1;
+    self.trackExpiry(entry.expired_at);
 }
 
-/// Caller holds this shard's exclusive lock.
+/// Caller holds this shard's exclusive lock. Invalidates pointers into the map.
 pub fn delete(self: *Shard, key: []const u8) bool {
     var entry = self.map.fetchRemove(key) orelse return false;
     if (entry.value.expired_at != 0) self.expiring -= 1;
     self.allocator().free(entry.key);
     types.ztype_free(&entry.value.value, self.allocator());
+    self.removals += 1;
+    self.rebuildIfSparse();
     return true;
 }
 
-pub fn purgeExpired(self: *Shard, now: i64) void {
+/// Removes entries whose deadline has passed and returns their number.
+/// Caller holds this shard's exclusive lock.
+pub fn purgeExpired(self: *Shard, now: i64) usize {
+    if (self.expiring == 0 or self.next_expiry > now) return 0;
+
+    var purged: usize = 0;
+    var remaining = self.expiring;
+    var next_expiry: i64 = std.math.maxInt(i64);
     var iter = self.map.iterator();
-    while (self.expiring != 0) {
+    while (remaining != 0) {
         const entry = iter.next() orelse break;
-        if (!entry.value_ptr.isExpired(now)) continue;
+        const deadline = entry.value_ptr.expired_at;
+        if (deadline == 0) continue;
+        remaining -= 1;
+        if (deadline > now) {
+            next_expiry = @min(next_expiry, deadline);
+            continue;
+        }
         self.allocator().free(entry.key_ptr.*);
         types.ztype_free(&entry.value_ptr.value, self.allocator());
         self.map.removeByPtr(entry.key_ptr);
-        self.expiring -= 1;
+        purged += 1;
     }
+    self.expiring -= purged;
+    self.next_expiry = next_expiry;
+    self.removals += @intCast(purged);
+    self.rebuildIfSparse();
+    return purged;
+}
+
+/// The map marks removed entries with tombstones that lookups of absent keys
+/// must step over, and never releases capacity. Rebuilding it after a fixed
+/// share of its slots were removed bounds both at constant amortized cost.
+fn rebuildIfSparse(self: *Shard) void {
+    if (self.removals < @max(self.map.capacity() / 8, 8)) return;
+    self.removals = 0;
+    if (!self.shrinkMap()) self.map.rehash();
+}
+
+/// Moves the entries to a smaller map if they occupy little of the current one.
+/// Caller holds this shard's exclusive lock.
+pub fn shrinkMap(self: *Shard) bool {
+    // Leaves room to double, so that alternating growth and removal does not resize.
+    const wanted = @max(self.map.count() *| 2, self.initial_capacity);
+    const slots = @as(u64, wanted) * 100 / std.hash_map.default_max_load_percentage + 1;
+    if (std.math.ceilPowerOfTwoAssert(u64, slots) * 2 > self.map.capacity()) return false;
+
+    var smaller = Map.initContext(self.map.allocator, self.map.ctx);
+    smaller.ensureTotalCapacity(wanted) catch return false;
+    var iter = self.map.iterator();
+    while (iter.next()) |entry| smaller.putAssumeCapacityNoClobber(entry.key_ptr.*, entry.value_ptr.*);
+    self.map.deinit();
+    self.map = smaller;
+    return true;
 }
 
 /// Caller holds this shard's exclusive lock.
@@ -231,6 +322,9 @@ pub fn flush(self: *Shard) void {
 
     self.map.clearRetainingCapacity();
     self.expiring = 0;
+    self.next_expiry = std.math.maxInt(i64);
+    self.removals = 0;
+    _ = self.shrinkMap();
 }
 
 fn classifyAllocation(self: *Shard, err: anyerror) anyerror {

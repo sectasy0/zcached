@@ -1,0 +1,43 @@
+name: zcached soak
+
+on:
+  schedule:
+    - cron: "17 2 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration-secs:
+        description: "Duration of the soak test in seconds"
+        default: "3600"
+
+permissions:
+  contents: read
+
+jobs:
+  soak:
+    name: Soak and stress (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        runner:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install zig
+        uses: ./.github/actions/install
+
+      - name: Run soak test
+        env:
+          DURATION_SECS: ${{ inputs.duration-secs || '3600' }}
+        run: zig build -Doptimize=safe test-soak -- --duration-secs "$DURATION_SECS" --aof everysec
+
+      - name: Run stress test with AOF
+        run: zig build -Doptimize=safe test-stress -- --stress-clients 256 --requests 5000 --aof everysec
+
+      - name: Run stress test with synced AOF writes
+        run: zig build -Doptimize=safe test-stress -- --stress-clients 64 --requests 1000 --aof always

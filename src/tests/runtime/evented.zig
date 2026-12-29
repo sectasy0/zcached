@@ -512,3 +512,228 @@ test "evented cancellation protection, cleanup and recancel" {
     try future.cancel(interface);
     try std.testing.expect(cleaned);
 }
+
+test "a second listener cannot share an active port" {
+    var evented: Evented = undefined;
+    try evented.init(std.testing.allocator);
+    defer evented.deinit();
+    const interface = evented.io();
+    const any: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try any.listen(interface, .{ .reuse_address = true });
+    defer listener.deinit(interface);
+    const taken = listener.socket.address;
+    try std.testing.expectError(error.AddressInUse, taken.listen(interface, .{ .reuse_address = true }));
+}
+
+/// A connected loopback pair on one backend.
+const Connection = struct {
+    listener: Io.net.Server,
+    client: Io.net.Stream,
+    peer: Io.net.Stream,
+
+    fn open(io: Io, address: Io.net.IpAddress) !Connection {
+        var listener = try address.listen(io, .{});
+        errdefer listener.deinit(io);
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        errdefer client.close(io);
+        return .{ .listener = listener, .client = client, .peer = try listener.accept(io) };
+    }
+
+    fn close(self: *Connection, io: Io) void {
+        self.peer.close(io);
+        self.client.close(io);
+        self.listener.deinit(io);
+    }
+};
+
+fn timeoutMilliseconds(milliseconds: i64) Io.Timeout {
+    return .{ .duration = .{ .raw = .fromMilliseconds(milliseconds), .clock = .awake } };
+}
+
+test "an IPv6 listener accepts connections" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var connection = Connection.open(io, .{ .ip6 = .loopback(0) }) catch |err| switch (err) {
+        error.AddressUnavailable, error.AddressFamilyUnsupported => return error.SkipZigTest,
+        else => return err,
+    };
+    connection.close(io);
+}
+
+test "timed socket operations run without extra fibers and honor their deadline" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var connection = try Connection.open(io, .{ .ip4 = .loopback(0) });
+    defer connection.close(io);
+
+    var bytes: [8]u8 = undefined;
+    var buffers = [_][]u8{&bytes};
+    const read: Io.Operation = .{ .net_read = .{ .socket_handle = connection.peer.socket.handle, .data = &buffers } };
+    const started = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, io.operateTimeout(read, timeoutMilliseconds(10)));
+    try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() >= 10);
+
+    // The buffer of a timed out write belongs to the caller again.
+    const payload = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    var sent: usize = 0;
+    while (true) {
+        const result = io.operateTimeout(.{ .net_write = .{
+            .socket_handle = connection.client.socket.handle,
+            .data = &.{payload},
+        } }, timeoutMilliseconds(20)) catch |err| {
+            try std.testing.expectEqual(error.Timeout, err);
+            break;
+        };
+        sent += try result.net_write;
+    }
+    std.testing.allocator.free(payload);
+    try std.testing.expect(sent > 0);
+    const received = try io.operateTimeout(read, timeoutMilliseconds(1000));
+    try std.testing.expectEqual(bytes.len, (try received.net_read).data_len);
+
+    // No operation needed a stack besides those of the main and scheduler contexts.
+    try std.testing.expectEqual(@as(usize, 0), backend.scheduler.stack_pool.cached_count);
+    try std.testing.expectEqual(@as(usize, 0), backend.scheduler.deadlines.items.len);
+}
+
+test "canceling a timed read leaves the socket usable" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var connection = try Connection.open(io, .{ .ip4 = .loopback(0) });
+    defer connection.close(io);
+    const Work = struct {
+        fn read(io_arg: Io, handle: Io.net.Socket.Handle) !usize {
+            var bytes: [1]u8 = undefined;
+            var buffers = [_][]u8{&bytes};
+            const result = try io_arg.operateTimeout(.{ .net_read = .{ .socket_handle = handle, .data = &buffers } }, timeoutMilliseconds(5000));
+            return (try result.net_read).data_len;
+        }
+    };
+    var pending = try io.concurrent(Work.read, .{ io, connection.peer.socket.handle });
+    try io.sleep(.fromMilliseconds(2), .awake);
+    try std.testing.expectError(error.Canceled, pending.cancel(io));
+    var writer = connection.client.writer(io, &.{});
+    try writer.interface.writeAll("x");
+    try std.testing.expectEqual(@as(usize, 1), try Work.read(io, connection.peer.socket.handle));
+}
+
+test "a futex waiter that was woken does not report a later cancellation" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    const Work = struct {
+        fn wait(io_arg: Io, word: *const u32) Io.Cancelable!void {
+            try io_arg.futexWait(u32, word, 0);
+        }
+    };
+    var word: u32 = 0;
+    var waiter = try io.concurrent(Work.wait, .{ io, &word });
+    try io.sleep(.fromMilliseconds(1), .awake);
+    io.futexWake(u32, &word, 1);
+    // An error would tell the waiter to give up although it holds the only wake.
+    try waiter.cancel(io);
+}
+
+test "futex wakes skip waiters that timed out or were canceled" {
+    const backend_count = 4;
+    const Shared = struct {
+        permits: Io.Semaphore = .{},
+        mutex: Io.Mutex = .init,
+        taken: usize = 0,
+        failure: std.atomic.Value(bool) = .init(false),
+
+        const fibers = 16;
+        const rounds = 100;
+
+        fn thread(self: *@This()) void {
+            self.runBackend() catch self.failure.store(true, .release);
+        }
+
+        fn runBackend(self: *@This()) !void {
+            var backend: Evented = undefined;
+            try backend.init(std.heap.smp_allocator);
+            defer backend.deinit();
+            const io = backend.io();
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (0..fibers) |index| try group.concurrent(io, take, .{ self, io, index });
+            for (0..fibers * rounds) |index| {
+                self.permits.post(io);
+                if (index % 8 == 0) try io.sleep(.fromMicroseconds(50), .awake);
+            }
+            try group.await(io);
+        }
+
+        /// Takes permits with impatient waits, so that wakes race with deadlines and cancellation.
+        fn take(self: *@This(), io: Io, index: usize) Io.Cancelable!void {
+            var taken: usize = 0;
+            while (taken < rounds) {
+                if (index % 4 == 0) {
+                    var waiter = io.concurrent(Io.Semaphore.wait, .{ &self.permits, io }) catch @panic("no fiber");
+                    try io.sleep(.fromMicroseconds(20), .awake);
+                    waiter.cancel(io) catch continue;
+                } else self.permits.waitTimeout(io, .{ .duration = .{
+                    .raw = .fromMicroseconds(@intCast(10 + index * 5)),
+                    .clock = .awake,
+                } }) catch continue;
+                taken += 1;
+                try self.mutex.lock(io);
+                defer self.mutex.unlock(io);
+                self.taken += 1;
+            }
+        }
+    };
+    var shared: Shared = .{};
+    var threads: [backend_count]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, Shared.thread, .{&shared});
+    for (threads) |thread| thread.join();
+    try std.testing.expect(!shared.failure.load(.acquire));
+    try std.testing.expectEqual(@as(usize, backend_count * Shared.fibers * Shared.rounds), shared.taken);
+    try std.testing.expectEqual(@as(usize, 0), shared.permits.permits);
+}
+
+test "a futex wake serves a thread that waited longer than a fiber" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    const Wait = struct {
+        word: u32 = 0,
+        thread_started: std.atomic.Value(bool) = .init(false),
+        thread_woken: std.atomic.Value(bool) = .init(false),
+        fiber_woken: bool = false,
+
+        fn thread(self: *@This(), io_arg: Io) void {
+            self.thread_started.store(true, .release);
+            io_arg.futexWaitUncancelable(u32, &self.word, 0);
+            self.thread_woken.store(true, .release);
+        }
+
+        fn fiber(self: *@This(), io_arg: Io) void {
+            io_arg.futexWaitUncancelable(u32, &self.word, 0);
+            self.fiber_woken = true;
+        }
+    };
+    var wait: Wait = .{};
+    const thread = try std.Thread.spawn(.{}, Wait.thread, .{ &wait, io });
+    while (!wait.thread_started.load(.acquire)) try io.sleep(.fromMilliseconds(1), .awake);
+    // Time for the thread to get from the flag into the wait.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    var fiber = try io.concurrent(Wait.fiber, .{ &wait, io });
+    try io.sleep(.fromMilliseconds(1), .awake);
+
+    io.futexWake(u32, &wait.word, 1);
+    thread.join();
+    try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expect(!wait.fiber_woken);
+    io.futexWake(u32, &wait.word, 1);
+    fiber.await(io);
+    try std.testing.expect(wait.fiber_woken);
+}

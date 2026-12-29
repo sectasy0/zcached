@@ -42,3 +42,19 @@ test "deserialize" {
     const expected = "*3\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n$5\r\nthird\r\n";
     try std.testing.expectEqualStrings(expected, result);
 }
+
+test "requests reject error values that clients accept" {
+    const Reader = fixed_buffer_stream.FixedBufferStream.Reader;
+    const Parser = @import("../../protocol/serializer.zig").SerializerT(Reader);
+    for ([_][]const u8{ "-x\r\n", "~1\r\n-x\r\n", "/1\r\n-x\r\n", "*1\r\n%1\r\n+k\r\n-x\r\n" }) |encoded| {
+        var handler = try ProtocolHandlerT(Reader).init(std.testing.allocator);
+        defer handler.deinit();
+        var request = fixed_buffer_stream.fixedBufferStream(encoded);
+        try std.testing.expectError(error.Unprocessable, handler.serialize(request.reader()));
+
+        var parser = try Parser.init(std.testing.allocator);
+        defer parser.deinit();
+        var response = fixed_buffer_stream.fixedBufferStream(encoded);
+        _ = try parser.process(response.reader());
+    }
+}

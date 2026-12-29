@@ -6,8 +6,9 @@ and C API bindings can share. Its public entry point is
 
 ## Public model
 
-- `Client` owns exactly one plaintext or TLS connection and is not thread-safe.
-  Applications use one client per thread or serialize access externally.
+- `Client` owns exactly one plaintext or TLS connection and is not safe for
+  concurrent calls. With `runtime_io.Evented` it also belongs to the thread
+  that owns the backend, because only that thread runs its I/O.
 - `Request` is borrowed for the duration of one call. The client encodes the
   command and arguments before returning.
 - The client copies `host` and `token` during `connect`; they need not outlive
@@ -27,7 +28,14 @@ and C API bindings can share. Its public entry point is
 token as connection identity, followed by an `Options` value for
 connect/read/write deadlines, response limits, and reconnect backoff. The
 `execute` method sends one request and returns one ordered response. `pipeline`
-sends all requests before reading responses.
+returns the responses in request order. If the encoded requests exceed 16 KiB,
+it receives replies while it is still sending, because the server stops reading
+while its replies are not received. The length of a pipeline is therefore not
+limited by socket buffers, only by memory for the requests and responses.
+Receiving uses a concurrent task that moves raw bytes; the calling task alone
+uses the TLS session and decodes. An I/O backend without concurrency sends
+everything first, and an oversized pipeline then ends in a write timeout.
+`write_timeout_ms` applies to each batch sent (64 KiB, or one larger request).
 
 The I/O backend must support concurrent network operations for configured
 deadlines. On Windows, Zig 0.17.1's `std.Io.Threaded` does not provide these
@@ -111,7 +119,7 @@ and real loopback TCP sockets to cover concurrent client handles, ordered
 pipelines, cancellation of a blocked read, and reconnect backoff.
 `zig build e2e-client` runs the Zig, C, and CLI clients against plaintext and
 TLS servers, including CA/hostname verification, reconnect, timeout, and
-partial-pipeline failures.
+partial-pipeline failures, and pipelines of 100,000 commands with 1 KiB replies.
 
 ## Library artifacts
 
@@ -143,9 +151,16 @@ Pipeline result values are borrowed from the pipeline and remain valid until
 the next execute or `zcached_pipeline_free`. `zcached_last_error` is overwritten
 by the next operation on that client.
 
-A C client owns an evented I/O runtime and is thread-affine: create, use, and
-close it on the same thread. One client handle is not safe for concurrent
-calls. Use one handle per thread or serialize calls externally.
+A C client owns an evented I/O runtime that only runs on the thread that called
+`zcached_connect`. On any other thread, calls that use the client return
+`ZCACHED_RESULT_WRONG_THREAD` at once without touching the connection, and
+`zcached_pipeline_create` returns `NULL`. An external lock does not lift this
+restriction: use one handle per thread. Only `zcached_close` may be called on
+another thread, provided no other call on the handle is running or can start.
+Values, pipeline results, and `zcached_pipeline_free` are not tied to a thread.
+
+The library does not install signal handlers. Its socket writes do not raise
+`SIGPIPE`, so the host needs no handler for it either.
 
 A failed write or pipeline remains ambiguous and is never replayed
 automatically. The next operation reconnects with capped exponential backoff.
@@ -164,6 +179,9 @@ When linking the static library directly, add the OpenSSL dependency:
 cc examples/capi.c -Izig-out/include zig-out/lib/libzcached-1.0.0.a \
   -lssl -lcrypto -o capi-example
 ```
+
+On macOS with Homebrew, add `-L"$(brew --prefix openssl)/lib"` so that the linker
+finds OpenSSL.
 
 ### Basic C usage
 

@@ -2,9 +2,23 @@ const std = @import("std");
 const c = @import("capi");
 const client = @import("client");
 const runtime_io = @import("runtime_io");
+const ops = @import("ops.zig");
 
 const Evented = runtime_io.Evented;
 const Io = std.Io;
+
+/// Ports chosen by the system at startup, so that parallel runs and leftover
+/// servers cannot interfere with the test.
+var plain_port: u16 = 0;
+var tls_port: u16 = 0;
+
+/// Returns a loopback port that was free a moment ago.
+fn freePort(io: Io) !u16 {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    return listener.socket.address.ip4.port;
+}
 
 const TestPaths = struct {
     root: []const u8,
@@ -39,7 +53,7 @@ fn createConfig(io: Io, paths: TestPaths, tls: bool) !void {
         try std.fmt.bufPrint(
             &buffer,
             \\.{{
-            \\    .address = "127.0.0.1", .port = 17557, .workers = 1,
+            \\    .address = "127.0.0.1", .port = {d}, .workers = 1,
             \\    .tls = .{{
             \\        .enabled = true,
             \\        .cert_path = "./src/tests/e2e/certificate.pem",
@@ -51,28 +65,44 @@ fn createConfig(io: Io, paths: TestPaths, tls: bool) !void {
             \\    .whitelist = .{{ "127.0.0.1" }},
             \\}}
         ,
-            .{ paths.root, paths.root },
+            .{ tls_port, paths.root, paths.root },
         )
     else
         try std.fmt.bufPrint(
             &buffer,
             \\.{{
-            \\    .address = "127.0.0.1", .port = 17556, .workers = 1,
+            \\    .address = "127.0.0.1", .port = {d}, .workers = 1,
             \\    .tls = .{{ .enabled = false }},
             \\    .snapshot = .{{ .path = "{s}/snapshots", .interval_secs = 0 }},
             \\    .aof = .{{ .flush_strategy = .no, .path = "{s}/aof.log" }},
             \\    .whitelist = .{{ "127.0.0.1" }},
             \\}}
         ,
-            .{ paths.root, paths.root },
+            .{ plain_port, paths.root, paths.root },
         );
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = paths.config, .data = config });
 }
 
-fn startServer(io: Io, binary: []const u8, paths: TestPaths) !std.process.Child {
+/// Waits until the server accepts connections.
+fn waitUntilReady(io: Io, port: u16) !void {
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(port) };
+    const deadline = runtime_io.timestampNanoseconds() + 20 * std.time.ns_per_s;
+    while (true) {
+        const stream = address.connect(io, .{ .mode = .stream }) catch |err| {
+            if (runtime_io.timestampNanoseconds() >= deadline) return err;
+            try io.sleep(.fromMilliseconds(20), .awake);
+            continue;
+        };
+        stream.close(io);
+        return;
+    }
+}
+
+fn startServer(io: Io, binary: []const u8, paths: TestPaths, port: u16) !std.process.Child {
     const argv = [_][]const u8{ binary, "--config-path", paths.config, "--log-path", paths.log };
-    const process = try std.process.spawn(io, .{ .argv = &argv });
-    try io.sleep(.fromMilliseconds(500), .awake);
+    var process = try std.process.spawn(io, .{ .argv = &argv });
+    errdefer process.kill(io);
+    try waitUntilReady(io, port);
     return process;
 }
 
@@ -93,7 +123,7 @@ fn testZigPlain(io: Io) !void {
         std.heap.page_allocator,
         io,
         "127.0.0.1",
-        17556,
+        plain_port,
         null,
         .{ .reconnect_attempts = 0 },
     );
@@ -114,6 +144,64 @@ fn testZigPlain(io: Io) !void {
     try std.testing.expect((try ttl.expectValue()).int > 0);
 }
 
+const large_pipeline_length = 100_000;
+const large_value: [1024]u8 = @splat('v');
+
+/// Neither the requests nor the replies of this pipeline fit into the socket buffers.
+fn testZigLargePipeline(io: Io, port: u16, tls: client.TLSOptions) !void {
+    const allocator = std.heap.c_allocator;
+    var zclient = try client.Client.connect(allocator, io, "127.0.0.1", port, null, .{
+        .reconnect_attempts = 0,
+        .tls = tls,
+    });
+    defer zclient.deinit();
+    var stored = try zclient.set("pipeline:key", .{ .str = &large_value });
+    defer stored.deinit();
+
+    const requests = try allocator.alloc(client.Request, large_pipeline_length);
+    defer allocator.free(requests);
+    @memset(requests, .{ .command = "GET", .arguments = &.{.{ .str = "pipeline:key" }} });
+    // One request that exceeds the socket buffers by itself.
+    const message = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(message);
+    @memset(message, 'm');
+    requests[requests.len / 2] = .{ .command = "ECHO", .arguments = &.{.{ .str = message }} };
+    const responses = try zclient.pipeline(requests);
+    defer {
+        for (responses) |*response| response.deinit();
+        allocator.free(responses);
+    }
+    for (responses, 0..) |response, index| {
+        const expected: []const u8 = if (index == requests.len / 2) message else &large_value;
+        try std.testing.expectEqualStrings(expected, (try response.expectValue()).str);
+    }
+    var ping = try zclient.ping();
+    defer ping.deinit();
+    try std.testing.expectEqualStrings("PONG", (try ping.expectValue()).sstr);
+}
+
+fn testCLargePipeline(port: u16, tls: bool) !void {
+    var options = configureC(port, tls);
+    const cclient = c.zcached_connect(&options) orelse return error.CConnectFailed;
+    defer c.zcached_close(cclient);
+    const pipeline = c.zcached_pipeline_create(cclient) orelse return error.CPipelineFailed;
+    defer c.zcached_pipeline_free(pipeline);
+    const key = c.zcached_value_new_string("pipeline:key", 12) orelse return error.CValueFailed;
+    defer c.zcached_value_free(key);
+    const arguments = [_]?*const c.zcached_value{key};
+    const request = c.zcached_request{ .command = c.ZCACHED_COMMAND_GET, .arguments = &arguments, .argument_count = 1 };
+    for (0..large_pipeline_length) |_|
+        try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_pipeline_add(pipeline, &request));
+    try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_pipeline_execute(pipeline));
+    try std.testing.expectEqual(@as(usize, large_pipeline_length), c.zcached_pipeline_result_count(pipeline));
+    for (0..large_pipeline_length) |index| {
+        var output: ?*const c.zcached_value = null;
+        try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_pipeline_result(pipeline, index, &output));
+        try std.testing.expectEqual(large_value.len, c.zcached_value_length(output));
+    }
+    try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ping(cclient));
+}
+
 fn testZigTls(io: Io) !void {
     try std.testing.expectError(
         error.TLSProtocolError,
@@ -121,7 +209,7 @@ fn testZigTls(io: Io) !void {
             std.heap.page_allocator,
             io,
             "127.0.0.1",
-            17557,
+            tls_port,
             null,
             .{
                 .reconnect_attempts = 0,
@@ -139,7 +227,7 @@ fn testZigTls(io: Io) !void {
             std.heap.page_allocator,
             io,
             "127.0.0.1",
-            17557,
+            tls_port,
             null,
             .{
                 .reconnect_attempts = 0,
@@ -182,7 +270,7 @@ fn expectCResult(expected: c_int, actual: c_uint) !void {
 }
 
 fn testCPlain() !void {
-    var options = configureC(17556, false);
+    var options = configureC(plain_port, false);
     const cclient = c.zcached_connect(&options) orelse return error.CConnectFailed;
     defer c.zcached_close(cclient);
     try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ping(cclient));
@@ -219,12 +307,14 @@ fn testCPlain() !void {
 }
 
 fn testCli(io: Io) !void {
+    var port_buffer: [5]u8 = undefined;
+    const port = try std.fmt.bufPrint(&port_buffer, "{d}", .{plain_port});
     const argv = [_][]const u8{
         if (@import("builtin").os.tag == .windows) "./zig-out/bin/zcached-cli.exe" else "./zig-out/bin/zcached-cli",
         "--host",
         "127.0.0.1",
         "--port",
-        "17556",
+        port,
         "PING",
     };
     var process = try std.process.spawn(io, .{ .argv = &argv });
@@ -246,19 +336,21 @@ fn testCliAuthReload(io: Io, binary: []const u8, paths: TestPaths) !void {
     });
     const config = try std.fmt.allocPrint(std.heap.page_allocator,
         \\.{{
-        \\    .address = "127.0.0.1", .port = 17556, .workers = 1,
+        \\    .address = "127.0.0.1", .port = {d}, .workers = 1,
         \\    .tls = .{{ .enabled = false }},
         \\    .auth = .{{ .enabled = true, .path = "{s}" }},
         \\    .snapshot = .{{ .path = "{s}/snapshots", .interval_secs = 0 }},
         \\    .aof = .{{ .flush_strategy = .no, .path = "{s}/aof.log" }},
         \\    .whitelist = .{{ "127.0.0.1" }},
         \\}}
-    , .{ auth_path, paths.root, paths.root });
+    , .{ plain_port, auth_path, paths.root, paths.root });
     defer std.heap.page_allocator.free(config);
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = paths.config, .data = config });
 
-    var server_process = try startServer(io, binary, paths);
+    var server_process = try startServer(io, binary, paths, plain_port);
     defer if (server_process.id != null) server_process.kill(io);
+    var port_buffer: [5]u8 = undefined;
+    const port = try std.fmt.bufPrint(&port_buffer, "{d}", .{plain_port});
     const argv = [_][]const u8{
         if (@import("builtin").os.tag == .windows) "./zig-out/bin/zcached-cli.exe" else "./zig-out/bin/zcached-cli",
         "auth",
@@ -266,7 +358,7 @@ fn testCliAuthReload(io: Io, binary: []const u8, paths: TestPaths) !void {
         "--host",
         "127.0.0.1",
         "--port",
-        "17556",
+        port,
         "--token",
         "secret",
     };
@@ -277,7 +369,7 @@ fn testCliAuthReload(io: Io, binary: []const u8, paths: TestPaths) !void {
 }
 
 fn testCTls(io: Io, binary: []const u8, paths: TestPaths, process: *std.process.Child) !void {
-    var options = configureC(17557, true);
+    var options = configureC(tls_port, true);
     options.tls_server_name = "wrong.example";
     try std.testing.expect(c.zcached_connect(&options) == null);
 
@@ -292,7 +384,7 @@ fn testCTls(io: Io, binary: []const u8, paths: TestPaths, process: *std.process.
     try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ping(cclient));
     try stopServer(io, process);
     try expectCResult(c.ZCACHED_RESULT_TLS_ERROR, c.zcached_ping(cclient));
-    process.* = try startServer(io, binary, paths);
+    process.* = try startServer(io, binary, paths, tls_port);
     try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ping(cclient));
     try stopServer(io, process);
 }
@@ -378,14 +470,15 @@ fn testCFailures() !void {
 }
 
 fn testCReconnect(io: Io, binary: []const u8, paths: TestPaths) !void {
-    var process = try startServer(io, binary, paths);
-    var options = configureC(17556, false);
+    var process = try startServer(io, binary, paths, plain_port);
+    defer if (process.id != null) process.kill(io);
+    var options = configureC(plain_port, false);
     const cclient = c.zcached_connect(&options) orelse return error.CConnectFailed;
     defer c.zcached_close(cclient);
     try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ping(cclient));
     try stopServer(io, &process);
     try expectCResult(c.ZCACHED_RESULT_CONNECTION_CLOSED, c.zcached_ping(cclient));
-    process = try startServer(io, binary, paths);
+    process = try startServer(io, binary, paths, plain_port);
     try expectCResult(c.ZCACHED_RESULT_OK, c.zcached_ping(cclient));
     try stopServer(io, &process);
 }
@@ -398,29 +491,42 @@ pub fn main(init: std.process.Init) !void {
     defer threaded.deinit();
     runtime_io.runtime = threaded.io();
     const io = runtime_io.get();
+    plain_port = try freePort(io);
+    tls_port = try freePort(io);
     const paths = try createPaths(io);
     defer deinitPaths(io, paths);
 
     try createConfig(io, paths, false);
-    var process = try startServer(io, arguments[1], paths);
+    var process = try startServer(io, arguments[1], paths, plain_port);
     defer if (process.id != null) process.kill(io);
     var evented: Evented = undefined;
     try evented.init(std.heap.page_allocator);
     try testZigPlain(evented.io());
+    try testZigLargePipeline(evented.io(), plain_port, .{});
     evented.deinit();
     try testCPlain();
+    try testCLargePipeline(plain_port, false);
     try testCli(io);
+    try ops.testOnline(io, plain_port, false);
     try stopServer(io, &process);
     try testCReconnect(io, arguments[1], paths);
     try testCliAuthReload(io, arguments[1], paths);
+    try ops.testOffline(io, arguments[1], paths.root);
+    try ops.testDaemon(io, arguments[1], paths.root, plain_port);
 
     try createConfig(io, paths, true);
-    process = try startServer(io, arguments[2], paths);
+    process = try startServer(io, arguments[2], paths, tls_port);
     try evented.init(std.heap.page_allocator);
     try testZigTls(evented.io());
+    try testZigLargePipeline(evented.io(), tls_port, .{
+        .enabled = true,
+        .ca_path = "./src/tests/e2e/certificate.pem",
+    });
+    try ops.testOnline(io, tls_port, true);
     evented.deinit();
+    try testCLargePipeline(tls_port, true);
     try testCTls(io, arguments[2], paths, &process);
 
     try testCFailures();
-    std.debug.print("client integration: plaintext, TLS, reconnect, timeout, and partial pipeline passed\n", .{});
+    std.debug.print("client integration: plaintext, TLS, reconnect, timeout, partial and large pipelines passed\n", .{});
 }

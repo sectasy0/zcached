@@ -9,6 +9,8 @@
         "include",
         "examples",
         "docs",
+        "docker",
+        "tools",
         "build.zig",
         "build.zig.zon",
         "zcached.conf.zon",

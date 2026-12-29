@@ -18,3 +18,5 @@ zcached.conf
 auth.zon
 .DS_Store
 aof.log
+aof.log.lock
+*.aof

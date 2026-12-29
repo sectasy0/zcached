@@ -25,10 +25,13 @@ pub fn ProtocolHandlerT(comptime GenericReader: type) type {
         /// Allocator borrowed by both codec components for their internal storage.
         allocator: std.mem.Allocator,
 
-        /// Creates the codecs using `allocator`; initialization can fail on allocation.
+        /// Creates the server-side codecs, which reject error values in requests.
+        /// Initialization can fail on allocation.
         pub fn init(allocator: std.mem.Allocator) !Self {
+            var serializer = try Serializer.init(allocator);
+            serializer.accept_errors = false;
             return Self{
-                .serializer = try Serializer.init(allocator),
+                .serializer = serializer,
                 .deserializer = Deserializer.init(allocator),
                 .allocator = allocator,
             };
@@ -44,7 +47,7 @@ pub fn ProtocolHandlerT(comptime GenericReader: type) type {
             return self.deserializer.process(value);
         }
 
-        /// Releases accumulated parse and output data while keeping capacity reusable.
+        /// Releases accumulated parse and output data while keeping a bounded capacity.
         pub fn reset(self: *Self) void {
             self.serializer.reset();
             self.deserializer.reset();

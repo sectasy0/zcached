@@ -150,8 +150,7 @@ fn runServer(tls: bool, config_path: ?[]const u8, log_path: ?[]const u8) !std.pr
 
     // std.debug.print("Server started with PID: {}, TLS: {}\n", .{ child.id, tls });
 
-    runtime_io.sleepNanoseconds(1_000_000_000);
-
+    // The first connection retries until the server accepts it.
     return child;
 }
 
@@ -203,6 +202,15 @@ pub fn connectSecure() !SecureStream {
 
     socket.ctx = try server.secure.upgradeClient(socket.io, socket.socket);
     return socket;
+}
+
+/// Returns a loopback port that was free a moment ago.
+fn freePort() !u16 {
+    const io = runtime_io.get();
+    const address = try std.Io.net.IpAddress.parse(consts.HOST, 0);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    return listener.socket.address.ip4.port;
 }
 
 pub fn connectUnsecure(T: type) !T {
@@ -336,6 +344,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (result != .exited or result.exited != 0) return error.ChildEnvironmentCheckFailed;
     }
 
+    consts.PORT = try freePort();
     const cwd = std.Io.Dir.cwd();
     var path_buf: [80]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, ".zcached-e2e-main-{d}", .{runtime_io.timestampNanoseconds()});
@@ -395,9 +404,16 @@ pub fn main(init: std.process.Init) !u8 {
 
     try testExpiryRecovery(.snapshot);
     try testExpiryRecovery(.aof);
+    try testShutdownTimeout(.snapshot);
+    try testShutdownTimeout(.aof);
     try testCrashRecovery(.snapshot);
     try testCrashRecovery(.aof);
     try testAuthentication();
+    try testHandshakeDeadline();
+    if (@import("builtin").os.tag != .windows) {
+        try testFailedHandshakeCleanup();
+        try testSessionResumption();
+    }
 
     if (failed > 0) {
         std.debug.print("\n[SUMMARY] Test suite completed: {d} passed, {d} failed.\n", .{ passed, failed });
@@ -478,6 +494,160 @@ fn testAuthentication() !void {
     if (term != .exited or term.exited != 0) return error.ServerExitedUncleanly;
 }
 
+fn check(label: []const u8, ok: bool) void {
+    if (ok) {
+        passed += 1;
+        std.debug.print("{s}.{s}", .{ green, reset });
+    } else {
+        failed += 1;
+        std.debug.print("{s}x{s}\n[FAIL] {s}\n", .{ red, reset, label });
+    }
+}
+
+/// A client that never starts its handshake must be gone at the authentication deadline.
+fn testHandshakeDeadline() !void {
+    const io = runtime_io.get();
+    const cwd = std.Io.Dir.cwd();
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zcached-e2e-tls-{d}", .{runtime_io.timestampNanoseconds()});
+    try cwd.createDir(io, path, .default_dir);
+    defer cwd.deleteTree(io, path) catch {};
+
+    var auth_buf: [128]u8 = undefined;
+    var config_path_buf: [128]u8 = undefined;
+    var log_buf: [128]u8 = undefined;
+    const auth_path = try std.fmt.bufPrint(&auth_buf, "{s}/auth.zon", .{path});
+    const config_path = try std.fmt.bufPrint(&config_path_buf, "{s}/config.zon", .{path});
+    const log_path = try std.fmt.bufPrint(&log_buf, "{s}/server.log", .{path});
+    try cwd.writeFile(io, .{
+        .sub_path = auth_path,
+        .data = ".{ .principals = .{ .{ .id = \"e2e\", .name = \"e2e\", " ++
+            ".token_sha256 = \"2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b\", " ++
+            ".permissions = .{ .groups = .{ .basic } } } } }",
+    });
+    var config_buf: [1024]u8 = undefined;
+    try cwd.writeFile(io, .{ .sub_path = config_path, .data = try std.fmt.bufPrint(&config_buf,
+        \\.{{
+        \\    .address = "{s}", .port = {d}, .workers = 1,
+        \\    .tls = .{{
+        \\        .enabled = true,
+        \\        .cert_path = "./src/tests/e2e/certificate.pem",
+        \\        .key_path = "./src/tests/e2e/private_key.pem",
+        \\    }},
+        \\    .auth = .{{ .enabled = true, .path = "{s}", .timeout_ms = 500 }},
+        \\    .network = .{{ .idle_timeout_ms = 0 }},
+        \\    .snapshot = .{{ .path = "{s}/snapshots" }},
+        \\    .aof = .{{ .path = "{s}/appendonly.aof" }},
+        \\}}
+    , .{ consts.HOST, consts.PORT, auth_path, path, path }) });
+
+    std.debug.print("\n[TLS] ", .{});
+    var child = try runServer(true, config_path, log_path);
+    defer if (child.id != null) {
+        _ = stopServer(&child) catch {};
+    };
+    var socket = try connectUnsecure(Stream);
+    defer socket.close();
+    var byte: [1]u8 = undefined;
+    const timeout: std.Io.Timeout = .{ .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{
+        .raw = .fromMilliseconds(5000),
+        .clock = .awake,
+    }) };
+    const closed = if (socket.readTimed(&byte, timeout)) |count| count == 0 else |err| err == error.ConnectionResetByPeer;
+    check("a TLS handshake ends at the authentication deadline", closed);
+    if (!cleanStop(try stopServer(&child))) return error.ServerExitedUncleanly;
+}
+
+const openssl = @import("tls_openssl");
+const tls_stream = @import("tls_stream");
+const ExFree = fn (?*anyopaque, ?*anyopaque, ?*anyopaque, c_int, c_long, ?*anyopaque) callconv(.c) void;
+
+extern fn CRYPTO_get_ex_new_index(c_int, c_long, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*const ExFree) c_int;
+extern fn SSL_get1_session(*openssl.SSL) ?*anyopaque;
+extern fn SSL_set_session(*openssl.SSL, *anyopaque) c_int;
+extern fn SSL_session_reused(*openssl.SSL) c_int;
+extern fn SSL_set_shutdown(*openssl.SSL, c_int) void;
+extern fn SSL_SESSION_free(*anyopaque) void;
+
+var freed_sessions: std.atomic.Value(usize) = .init(0);
+
+fn countFreedSession(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque, _: c_int, _: c_long, _: ?*anyopaque) callconv(.c) void {
+    _ = freed_sessions.fetchAdd(1, .monotonic);
+}
+
+const SocketPair = struct {
+    client: std.Io.net.Stream,
+    server: std.Io.net.Stream,
+
+    fn init(io: std.Io) !SocketPair {
+        const address = try std.Io.net.IpAddress.parse(consts.HOST, 0);
+        var listener = try address.listen(io, .{});
+        defer listener.deinit(io);
+        const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+        errdefer client.close(io);
+        return .{ .client = client, .server = try listener.accept(io) };
+    }
+
+    fn close(self: SocketPair, io: std.Io) void {
+        self.client.close(io);
+        self.server.close(io);
+    }
+};
+
+fn testFailedHandshakeCleanup() !void {
+    const io = runtime_io.get();
+    var context = try server.secure.Context.init("./src/tests/e2e/private_key.pem", "./src/tests/e2e/certificate.pem", null, .none);
+    defer context.deinit();
+    // Index class 0 is the SSL object; the callback runs whenever one is freed.
+    if (CRYPTO_get_ex_new_index(0, 0, null, null, null, &countFreedSession) < 0) return error.ExDataFailure;
+
+    const pair = try SocketPair.init(io);
+    defer pair.close(io);
+    var writer = pair.client.writer(io, &.{});
+    try writer.interface.writeAll("GET / HTTP/1.1\r\n\r\n");
+    const before = freed_sessions.load(.monotonic);
+    if (context.upgrade(io, pair.server, .none)) |_| return error.HandshakeSucceeded else |_| {}
+    check("a failed TLS handshake frees its state", freed_sessions.load(.monotonic) == before + 1);
+}
+
+fn acceptOneByte(context: *const server.secure.Context, io: std.Io, socket: std.Io.net.Stream) anyerror!void {
+    var stream = try context.upgrade(io, socket, .none);
+    defer stream.deinit();
+    _ = try stream.write(socket, "x");
+}
+
+/// Resumption with client verification fails unless the server names its session context.
+fn testSessionResumption() !void {
+    const io = runtime_io.get();
+    const certificate = "./src/tests/e2e/certificate.pem";
+    var context = try server.secure.Context.init("./src/tests/e2e/private_key.pem", certificate, certificate, .peer);
+    defer context.deinit();
+    const client_context = openssl.ctxNew(openssl.tlsClientMethod()) orelse return error.SSLContextFailure;
+    defer openssl.ctxFree(client_context);
+
+    var session: ?*anyopaque = null;
+    defer if (session) |value| SSL_SESSION_free(value);
+    var reused = false;
+    for (0..2) |_| {
+        const pair = try SocketPair.init(io);
+        defer pair.close(io);
+        var accepting = try io.concurrent(acceptOneByte, .{ &context, io, pair.server });
+        defer accepting.cancel(io) catch {};
+        var client = try tls_stream.Context.initClient(io, client_context);
+        defer client.deinit();
+        if (session) |value| if (SSL_set_session(client.ssl, value) != 1) return error.SessionRejected;
+        client.handshake(pair.client, .none) catch break;
+        // Session tickets arrive together with the first application data.
+        var byte: [1]u8 = undefined;
+        _ = client.read(pair.client, &byte, .none) catch break;
+        reused = SSL_session_reused(client.ssl) == 1;
+        if (session == null) session = SSL_get1_session(client.ssl);
+        // OpenSSL discards the session of a connection that was not shut down in both directions.
+        SSL_set_shutdown(client.ssl, 3);
+    }
+    check("TLS sessions resume when client certificates are verified", reused);
+}
+
 fn runTests(socket: anytype) !void {
     // send ping command
     try sendAndExpect(
@@ -489,7 +659,7 @@ fn runTests(socket: anytype) !void {
     );
 
     try expectCommand(socket, &.{ "COMMAND", "COUNT" }, "COMMAND COUNT", ":29\r\n");
-    try expectCommand(socket, &.{ "CLIENT", "ID" }, "CLIENT ID", ":0\r\n");
+    try sendAndExpect(socket, comptime encodeCommand(&.{ "CLIENT", "ID" }), "CLIENT ID", ":0\r\n", true);
 
     try sendAndExpect(
         socket,
@@ -677,6 +847,58 @@ fn testExpiryRecovery(mode: enum { snapshot, aof }) !void {
         if (term != .exited or term.exited != 0) return error.ServerExitedUncleanly;
         if (boot == 0) runtime_io.sleepNanoseconds(3 * std.time.ns_per_s);
     }
+}
+
+/// The timeout cuts the final snapshot short only if the AOF holds the same data.
+fn testShutdownTimeout(mode: enum { snapshot, aof }) !void {
+    const io = runtime_io.get();
+    const cwd = std.Io.Dir.cwd();
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".zcached-e2e-timeout-{s}-{d}", .{ @tagName(mode), runtime_io.timestampNanoseconds() });
+    try cwd.createDir(io, path, .default_dir);
+    defer cwd.deleteTree(io, path) catch |err| {
+        std.debug.print("\nFailed to clean up {s}: {s}\n", .{ path, @errorName(err) });
+    };
+    var config_path_buf: [128]u8 = undefined;
+    var log_path_buf: [128]u8 = undefined;
+    var snapshot_path_buf: [128]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_path_buf, "{s}/config.zon", .{path});
+    const log_path = try std.fmt.bufPrint(&log_path_buf, "{s}/server.log", .{path});
+    const snapshot_path = try std.fmt.bufPrint(&snapshot_path_buf, "{s}/snapshots", .{path});
+    var config_buf: [1024]u8 = undefined;
+    // Stopping the workers alone takes longer than 1 ms.
+    const config = try std.fmt.bufPrint(&config_buf,
+        \\.{{
+        \\    .address = "{s}", .port = {d}, .workers = 2,
+        \\    .snapshot = .{{ .path = "{s}" }},
+        \\    .aof = .{{ .flush_strategy = .{s}, .path = "{s}/appendonly.aof" }},
+        \\    .maintenance = .{{ .shutdown_timeout_ms = 1 }},
+        \\}}
+    , .{ consts.HOST, consts.PORT, snapshot_path, if (mode == .aof) "everysec" else "no", path });
+    try cwd.writeFile(io, .{ .sub_path = config_path, .data = config });
+
+    std.debug.print("\n[{s} shutdown timeout] ", .{@tagName(mode)});
+    for (0..2) |boot| {
+        var child = try runServer(false, config_path, log_path);
+        errdefer if (child.id != null) child.kill(io);
+        {
+            var socket = try connectUnsecure(Stream);
+            defer socket.close();
+            if (boot == 0) try expectCommand(&socket, &.{ "SET", "last", "yes" }, "write before shutdown", "+OK\r\n");
+            try expectCommand(&socket, &.{ "GET", "last" }, "write survives the timeout", "$3\r\nyes\r\n");
+        }
+        const term = try stopServer(&child);
+        if (term != .exited or term.exited != 0) return error.ServerExitedUncleanly;
+    }
+
+    var snapshots: usize = 0;
+    var dir = try cwd.openDir(io, snapshot_path, .{ .iterate = true });
+    defer dir.close(io);
+    var iterator = dir.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (std.mem.endsWith(u8, entry.name, ".zcpf")) snapshots += 1;
+    }
+    try std.testing.expectEqual(mode == .snapshot, snapshots != 0);
 }
 
 fn testCrashRecovery(mode: enum { snapshot, aof }) !void {

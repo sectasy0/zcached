@@ -1,4 +1,4 @@
-//! Provides small helpers for enum conversion, paths, timestamps, formatting, and AST literals.
+//! Provides small helpers for enum conversion, paths, timestamps, and formatting.
 
 const std = @import("std");
 const fs = @import("fs");
@@ -17,12 +17,6 @@ pub inline fn enumTypeFromStr(comptime T: type, str: []const u8) ?T {
         if (std.ascii.eqlIgnoreCase(str, name)) return @fromBackingInt(@intCast(value));
     }
     return null;
-}
-
-/// Casts an aligned opaque pointer to a pointer of the requested type.
-pub fn ptrCast(comptime T: type, ptr: *anyopaque) *T {
-    if (@alignOf(T) == 0) @compileError(@typeName(T));
-    return @ptrCast(@alignCast(ptr));
 }
 
 /// Creates the parent directory of a file path; logs and suppresses other creation errors.
@@ -60,19 +54,4 @@ pub fn repr(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
     const output = try allocator.alloc(u8, size);
     _ = std.mem.replace(u8, value, "\r\n", "\\r\\n", output);
     return output;
-}
-
-/// Decodes the string literal at an AST node into allocator-owned bytes.
-/// Parsing and allocation errors are propagated; the caller owns the result.
-pub fn parseString(alloc: std.mem.Allocator, ast: std.zig.Ast, idx: u32) ![]const u8 {
-    return std.zig.string_literal.parseAlloc(alloc, ast.tokenSlice(
-        ast.nodes.items(.main_token)[idx],
-    ));
-}
-
-/// Parses the numeric token at an AST node, returning the Zig literal parser's result.
-pub fn parseNumber(ast: std.zig.Ast, idx: u32) std.zig.number_literal.Result {
-    return std.zig.number_literal.parseNumberLiteral(ast.tokenSlice(
-        ast.nodes.items(.main_token)[idx],
-    ));
 }

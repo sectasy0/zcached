@@ -6,9 +6,22 @@ const std = @import("std");
 pub const Mutex = struct {
     /// Standard-library lock state; keep it paired with this wrapper.
     inner: std.Io.Mutex = .init,
+    /// Callers waiting in `lockUrgent`.
+    urgent: std.atomic.Value(u32) = .init(0),
 
     /// Acquires the lock without observing task cancellation.
     pub fn lock(self: *Mutex) void {
+        while (self.urgent.load(.monotonic) != 0) Io.sleepNanoseconds(20 * std.time.ns_per_us);
+        self.inner.lockUncancelable(Io.get());
+    }
+
+    /// Acquires the lock ahead of callers of `lock` that arrive later. The lock is
+    /// not fair, so busy fibers could otherwise keep a background thread waiting
+    /// for seconds. Only for locks acquired before any other: a caller of `lock`
+    /// that held something needed here would never give way.
+    pub fn lockUrgent(self: *Mutex) void {
+        _ = self.urgent.fetchAdd(1, .monotonic);
+        defer _ = self.urgent.fetchSub(1, .monotonic);
         self.inner.lockUncancelable(Io.get());
     }
 

@@ -75,6 +75,15 @@ pub fn ctxSetVerify(ctx: *SSL_CTX, mode: c_int) void {
     } else native.SSL_CTX_set_verify(ctx, mode, null);
 }
 
+/// Names the application that issued a session. OpenSSL refuses to resume
+/// sessions without it once client certificates are verified.
+pub fn ctxSetSessionIdContext(ctx: *SSL_CTX, id: []const u8) c_int {
+    return if (builtin.os.tag == .windows)
+        WindowsApi.instance.ctxSetSessionIdContext(ctx, id.ptr, @intCast(id.len))
+    else
+        native.SSL_CTX_set_session_id_context(ctx, id.ptr, @intCast(id.len));
+}
+
 pub fn ctxLoadVerifyLocations(ctx: *SSL_CTX, ca: [*:0]const u8) c_int {
     return if (builtin.os.tag == .windows)
         WindowsApi.instance.ctxLoadVerifyLocations(ctx, ca, null)
@@ -246,6 +255,7 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
         ctxFree: *const fn (*SSL_CTX) callconv(.c) void,
         ctxCtrl: *const fn (*SSL_CTX, c_int, c_long, ?*anyopaque) callconv(.c) c_long,
         ctxSetVerify: *const fn (*SSL_CTX, c_int, ?*const anyopaque) callconv(.c) void,
+        ctxSetSessionIdContext: *const fn (*SSL_CTX, [*]const u8, c_uint) callconv(.c) c_int,
         ctxLoadVerifyLocations: *const fn (*SSL_CTX, [*:0]const u8, ?[*:0]const u8) callconv(.c) c_int,
         ctxUseCertificate: *const fn (*SSL_CTX, [*:0]const u8) callconv(.c) c_int,
         ctxUsePrivateKey: *const fn (*SSL_CTX, [*:0]const u8, c_int) callconv(.c) c_int,
@@ -300,6 +310,7 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
             .ctxFree = try lookup(ssl_handle, @TypeOf(instance.ctxFree), "SSL_CTX_free"),
             .ctxCtrl = try lookup(ssl_handle, @TypeOf(instance.ctxCtrl), "SSL_CTX_ctrl"),
             .ctxSetVerify = try lookup(ssl_handle, @TypeOf(instance.ctxSetVerify), "SSL_CTX_set_verify"),
+            .ctxSetSessionIdContext = try lookup(ssl_handle, @TypeOf(instance.ctxSetSessionIdContext), "SSL_CTX_set_session_id_context"),
             .ctxLoadVerifyLocations = try lookup(ssl_handle, @TypeOf(instance.ctxLoadVerifyLocations), "SSL_CTX_load_verify_locations"),
             .ctxUseCertificate = try lookup(ssl_handle, @TypeOf(instance.ctxUseCertificate), "SSL_CTX_use_certificate_chain_file"),
             .ctxUsePrivateKey = try lookup(ssl_handle, @TypeOf(instance.ctxUsePrivateKey), "SSL_CTX_use_PrivateKey_file"),

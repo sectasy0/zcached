@@ -3,6 +3,8 @@
 const std = @import("std");
 const context = @import("context.zig");
 
+pub const randomizeHashKey = context.randomizeHashKey;
+
 /// A contiguous, growable list of unique items in memory. Order is not preserved
 /// This is a wrapper around an std.AutoHashMap of T keys with void value. Initialize with `init`.
 ///
@@ -23,6 +25,8 @@ pub fn SetUnordered(comptime T: type) type {
 
         /// Map storage for the unique values.
         hash_map: SetHashMap,
+        /// Sum of the element hashes, so hashing a nested set does not visit its elements.
+        content_hash: u64 = 0,
 
         const Self = @This();
 
@@ -46,7 +50,9 @@ pub fn SetUnordered(comptime T: type) type {
         /// Allocation failures are propagated to the caller.
         pub fn insert(self: *Self, value: T) !void {
             const gop = try self.hash_map.getOrPut(value);
-            if (!gop.found_existing) gop.key_ptr.* = value;
+            if (gop.found_existing) return;
+            gop.key_ptr.* = value;
+            self.content_hash +%= context.ztypeHash(value);
         }
 
         /// Check if the set contains an item matching the passed value.
@@ -57,7 +63,9 @@ pub fn SetUnordered(comptime T: type) type {
         /// Remove an item from the set.
         /// Returns the removed map entry, or null if no equal key exists.
         pub fn remove(self: *Self, value: T) ?KV {
-            return self.hash_map.fetchRemove(value);
+            const removed = self.hash_map.fetchRemove(value) orelse return null;
+            self.content_hash -%= context.ztypeHash(removed.key);
+            return removed;
         }
 
         /// Returns the number of items stored in the set.
@@ -123,6 +131,8 @@ pub fn Set(comptime T: type) type {
         allocator_: std.mem.Allocator,
         /// Map storage whose entries remain in insertion order.
         hash_map: SetHashMap,
+        /// Sum of the element hashes, so hashing a nested set does not visit its elements.
+        content_hash: u64 = 0,
 
         const Self = @This();
 
@@ -146,7 +156,9 @@ pub fn Set(comptime T: type) type {
         /// Allocation failures are propagated to the caller.
         pub fn insert(self: *Self, value: T) !void {
             const gop = try self.hash_map.getOrPut(self.allocator_, value);
-            if (!gop.found_existing) gop.key_ptr.* = value;
+            if (gop.found_existing) return;
+            gop.key_ptr.* = value;
+            self.content_hash +%= context.ztypeHash(value);
         }
 
         /// Check if the set contains an item matching the passed value.
@@ -157,7 +169,9 @@ pub fn Set(comptime T: type) type {
         /// Remove an item from the set.
         /// Returns the removed map entry, or null if no equal key exists.
         pub fn remove(self: *Self, value: T) ?KV {
-            return self.hash_map.fetchOrderedRemove(value);
+            const removed = self.hash_map.fetchOrderedRemove(value) orelse return null;
+            self.content_hash -%= context.ztypeHash(removed.key);
+            return removed;
         }
 
         /// Returns the number of items stored in the set.
@@ -181,6 +195,7 @@ pub fn Set(comptime T: type) type {
             return .{
                 .allocator_ = self.allocator_,
                 .hash_map = try self.hash_map.clone(self.allocator_),
+                .content_hash = self.content_hash,
             };
         }
 
@@ -190,6 +205,7 @@ pub fn Set(comptime T: type) type {
             return .{
                 .allocator_ = new_allocator,
                 .hash_map = try self.hash_map.clone(new_allocator),
+                .content_hash = self.content_hash,
             };
         }
     };

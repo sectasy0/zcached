@@ -1,6 +1,5 @@
 //! Storage facade over the sharded in-memory fabric and snapshot persistence.
 const std = @import("std");
-const runtime_io = @import("runtime_io");
 const sync = @import("sync");
 const types = @import("../../protocol/types.zig");
 const snapshot = @import("snapshot.zig");
@@ -15,7 +14,6 @@ mutation_lock: sync.Mutex = .{},
 allocator: std.mem.Allocator,
 persister: *snapshot.Handler,
 config: Config,
-last_save: std.atomic.Value(i64),
 
 pub fn init(allocator: std.mem.Allocator, config: Config, persister: *snapshot.Handler) !Memory {
     var settings = config.memory;
@@ -25,7 +23,6 @@ pub fn init(allocator: std.mem.Allocator, config: Config, persister: *snapshot.H
         .allocator = allocator,
         .config = config,
         .persister = persister,
-        .last_save = .init(runtime_io.timestamp()),
     };
 }
 
@@ -79,11 +76,11 @@ pub fn getEx(self: *Memory, key: []const u8, action: Fabric.GetExAction, allocat
     return self.fabric.getEx(key, action, allocator);
 }
 
-pub fn increment(self: *Memory, key: []const u8, delta: i64) !i64 {
+pub fn increment(self: *Memory, key: []const u8, delta: i64) !Fabric.Update(i64) {
     return self.fabric.increment(key, delta);
 }
 
-pub fn append(self: *Memory, key: []const u8, suffix: []const u8) !usize {
+pub fn append(self: *Memory, key: []const u8, suffix: []const u8) !Fabric.Update(usize) {
     return self.fabric.append(key, suffix);
 }
 
@@ -117,11 +114,16 @@ pub fn memoryUsed(self: *Memory) usize {
 }
 
 pub fn save(self: *Memory) !usize {
-    return self.persister.save(self);
+    return self.persister.save(&self.fabric);
 }
 
 pub fn saveAsync(self: *Memory, agent: *Agent) !void {
-    return self.persister.saveAsync(agent, self);
+    return self.persister.saveAsync(agent, &self.fabric);
+}
+
+/// Unix time of the state in the newest saved or loaded snapshot.
+pub fn lastSave(self: *const Memory) i64 {
+    return self.persister.last_save.load(.monotonic);
 }
 
 pub fn isSaveInProgress(self: *Memory) bool {
@@ -150,6 +152,13 @@ pub fn copy(self: *Memory, source: []const u8, destination: []const u8, replace:
 /// Holds all shard shared locks until the returned iterator is deinitialized.
 pub fn iterator(self: *Memory) Fabric.Iterator {
     return self.fabric.iterator();
+}
+
+/// Like `iterator`, but includes entries whose deadline has already passed.
+pub fn historicalIterator(self: *Memory) Fabric.Iterator {
+    var result = self.fabric.iterator();
+    result.now = 0;
+    return result;
 }
 
 pub fn deinit(self: *Memory) void {

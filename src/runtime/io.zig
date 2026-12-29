@@ -93,12 +93,36 @@ pub fn timestamp() i64 {
     return std.Io.Clock.real.now(get()).toSeconds();
 }
 
+/// Returns monotonic seconds, unaffected by changes to the system clock.
+pub fn awakeSeconds() i64 {
+    return std.Io.Clock.awake.now(get()).toSeconds();
+}
+
+/// Returns monotonic milliseconds, unaffected by changes to the system clock.
+pub fn awakeMilliseconds() i64 {
+    return std.Io.Clock.awake.now(get()).toMilliseconds();
+}
+
 /// Returns awake-clock time in nanoseconds using the selected backend.
 pub fn timestampNanoseconds() i96 {
     return std.Io.Clock.awake.now(get()).nanoseconds;
 }
 
-/// Sleeps on the awake clock; an unexpected sleep error is treated as fatal.
+/// Keeps cancellation of the current task pending until `restoreCancellation`.
+/// Use it around work on state shared with other tasks, such as writing a file
+/// on their behalf, which must not fail because this one task is being stopped.
+pub fn blockCancellation() std.Io.CancelProtection {
+    return get().swapCancelProtection(.blocked);
+}
+
+/// Ends the matching `blockCancellation`, which returned `previous`.
+pub fn restoreCancellation(previous: std.Io.CancelProtection) void {
+    _ = get().swapCancelProtection(previous);
+}
+
+/// Sleeps on the awake clock without observing cancellation.
 pub fn sleepNanoseconds(nanoseconds: u64) void {
+    const protection = blockCancellation();
+    defer restoreCancellation(protection);
     get().sleep(.fromNanoseconds(nanoseconds), .awake) catch unreachable;
 }

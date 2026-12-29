@@ -40,7 +40,38 @@ test "Connection grows full reads from 4 KiB to 64 KiB and reuses the larger chu
         try connection.readPending(std.math.maxInt(usize));
         try std.testing.expectEqual(size, probe.requested);
         try std.testing.expectEqualSlices(u8, payload[0..size], connection.accumulator.items);
-        connection.accumulator.clearRetainingCapacity();
+        try std.testing.expectEqualSlices(u8, payload[0 .. size - 1], connection.takeFrame().?);
+        connection.releaseConsumed();
+        payload[size - 1] = 'x';
+    }
+}
+
+test "client_buffer sets the initial buffers and the first read" {
+    const base = (try fixtures.ConnectionFixture.init(std.testing.allocator)).connection;
+    var unused = base;
+    unused.deinit();
+    // Small sizes grow; a size above the adaptive maximum is kept.
+    for ([_]struct { configured: usize, second: usize }{
+        .{ .configured = 1, .second = 2 },
+        .{ .configured = 1024, .second = 2048 },
+        .{ .configured = 256 * 1024, .second = 256 * 1024 },
+    }) |case| {
+        var connection = try Connection.init(std.testing.allocator, .{ .stream = base.stream, .address = base.address }, case.configured);
+        defer connection.deinit();
+        try std.testing.expect(connection.accumulator.capacity >= case.configured);
+        try std.testing.expect(connection.tx_accumulator.capacity >= case.configured);
+        var probe: ReadProbe = .{};
+        var vtable = std.testing.io.vtable.*;
+        vtable.operate = ReadProbe.operate;
+        connection.stream.io = .{ .userdata = &probe, .vtable = &vtable };
+        const payload = try std.testing.allocator.alloc(u8, case.configured);
+        defer std.testing.allocator.free(payload);
+        @memset(payload, 'x');
+        for ([_]usize{ case.configured, case.second }) |expected| {
+            probe.input = payload;
+            try std.testing.expectError(error.IncompleteMessage, connection.readPending(std.math.maxInt(usize)));
+            try std.testing.expectEqual(expected, probe.requested);
+        }
     }
 }
 
@@ -59,7 +90,8 @@ test "Connection retains consumed bytes until compaction is needed and limits on
     try std.testing.expectEqualStrings("usedabc\x03", connection.accumulator.items);
     try std.testing.expectEqual(@as(usize, 4), connection.receive_start);
 
-    connection.accumulator.clearRetainingCapacity();
+    try std.testing.expectEqualStrings("abc", connection.takeFrame().?);
+    connection.releaseConsumed();
     try connection.accumulator.appendNTimes('x', connection.accumulator.capacity - 3);
     connection.receive_start = connection.accumulator.items.len;
     try connection.accumulator.appendSlice("abc");
@@ -82,7 +114,7 @@ test "Connection enforces the request size before accumulating bytes" {
     defer client.close(io);
     var incoming = try server.accept(io);
     defer incoming.stream.close();
-    var connection = try Connection.init(std.testing.allocator, incoming);
+    var connection = try Connection.init(std.testing.allocator, incoming, 4096);
     defer connection.deinit();
 
     var writer = client.writer(io, &.{});
@@ -104,7 +136,7 @@ test "Connection accumulates fragmented requests directly into its buffer" {
     defer client.close(io);
     var incoming = try server.accept(io);
     defer incoming.stream.close();
-    var connection = try Connection.init(std.testing.allocator, incoming);
+    var connection = try Connection.init(std.testing.allocator, incoming, 4096);
     defer connection.deinit();
 
     var writer = client.writer(io, &.{});
@@ -139,7 +171,7 @@ test "Connection flushes responses larger than the old write chunk" {
     defer client.close(io);
     var incoming = try server.accept(io);
     defer incoming.stream.close();
-    var connection = try Connection.init(std.testing.allocator, incoming);
+    var connection = try Connection.init(std.testing.allocator, incoming, 4096);
     defer connection.deinit();
 
     const response: [16384]u8 = @splat('x');
@@ -150,4 +182,61 @@ test "Connection flushes responses larger than the old write chunk" {
     try reader.interface.readSliceAll(&received);
     try std.testing.expectEqualSlices(u8, &response, &received);
     try std.testing.expectEqual(@as(usize, 0), connection.tx_accumulator.items.len);
+}
+
+test "Connection releases large buffers when the client goes quiet" {
+    const io = runtime_io.get();
+    var listener = try StreamServer.init(io, .{});
+    defer listener.deinit();
+    try listener.listen(Address.initIp4(.{ 127, 0, 0, 1 }, 0));
+    const client = try listener.listen_address.ip.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var incoming = try listener.accept(io);
+    defer incoming.stream.close();
+    var connection = try Connection.init(std.testing.allocator, incoming, 4096);
+    defer connection.deinit();
+
+    // An unfinished request follows a large one that was already processed.
+    try connection.accumulator.appendNTimes('x', 1024 * 1024);
+    try connection.accumulator.appendSlice("begin");
+    connection.receive_start = 1024 * 1024;
+    try connection.tx_accumulator.ensureTotalCapacity(1024 * 1024);
+
+    const Delayed = struct {
+        fn send(task_io: std.Io, stream: std.Io.net.Stream) anyerror!void {
+            try task_io.sleep(.fromMilliseconds(1300), .awake);
+            var writer = stream.writer(task_io, &.{});
+            try writer.interface.writeAll("end\x03");
+        }
+    };
+    var sending = try io.concurrent(Delayed.send, .{ io, client });
+    defer sending.cancel(io) catch {};
+    try connection.readPendingQuiet(std.math.maxInt(usize), .none);
+
+    try std.testing.expectEqualStrings("beginend", connection.takeFrame().?);
+    try std.testing.expect(connection.accumulator.capacity <= 128 * 1024);
+    try std.testing.expect(connection.tx_accumulator.capacity <= 128 * 1024);
+}
+
+test "a large client_buffer is not released and reserved again while the client is quiet" {
+    const io = runtime_io.get();
+    var listener = try StreamServer.init(io, .{});
+    defer listener.deinit();
+    try listener.listen(Address.initIp4(.{ 127, 0, 0, 1 }, 0));
+    const client = try listener.listen_address.ip.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var incoming = try listener.accept(io);
+    defer incoming.stream.close();
+    var connection = try Connection.init(std.testing.allocator, incoming, 1024 * 1024);
+    defer connection.deinit();
+
+    var writer = client.writer(io, &.{});
+    try writer.interface.writeAll("a");
+    try std.testing.expectError(error.IncompleteMessage, connection.readPending(std.math.maxInt(usize)));
+    try writer.interface.writeAll("b");
+    try std.testing.expectError(error.IncompleteMessage, connection.readPending(std.math.maxInt(usize)));
+    const capacity = connection.accumulator.capacity;
+    const quiet = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(1100), .clock = .awake });
+    try std.testing.expectError(error.Timeout, connection.readPendingQuiet(std.math.maxInt(usize), .{ .deadline = quiet }));
+    try std.testing.expectEqual(capacity, connection.accumulator.capacity);
 }

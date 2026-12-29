@@ -62,10 +62,8 @@ pub fn listen(self: anytype, address: *const Io.net.IpAddress, options: Io.net.I
     const socket = winsock.makeSocket(storage.any.family, @intCast(mode), @intCast(protocol)) catch |err| return listenError(err);
     errdefer winsock.close(socket);
 
-    if (options.reuse_address) {
-        winsock.setReuseAddress(socket) catch |err| return listenError(err);
-    }
-
+    // `reuse_address` needs no option: Windows already allows rebinding a port in
+    // TIME_WAIT, and its SO_REUSEADDR would let another process take the port over.
     winsock.bindSocket(socket, &storage.any, length) catch |err| return listenError(err);
     winsock.listenSocket(socket, options.kernel_backlog) catch |err| return listenError(err);
 
@@ -128,7 +126,7 @@ pub fn accept(self: anytype, listener: Io.net.Socket.Handle, options: Io.net.Ser
     }
 }
 
-pub fn readSocket(self: anytype, operation: Io.Operation.NetRead) (Io.Cancelable || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
+pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
     if (operation.control.len != 0) return error.Unexpected;
     for (operation.data) |buffer| {
         if (buffer.len == 0) continue;
@@ -137,8 +135,9 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead) (Io.Cancelable
             const count = winsock.receive(winsock.fromHandle(operation.socket_handle), buffer) catch |err| switch (err) {
                 error.Interrupted => continue,
                 error.WouldBlock => {
+                    if (Scheduler.expired(self, deadline)) return error.Timeout;
                     const key: Reactor.Key = .{ .fd = operation.socket_handle, .interest = .read };
-                    Scheduler.parkSocket(self, key, .none) catch |park_err| {
+                    Scheduler.parkSocket(self, key, deadline) catch |park_err| {
                         if (park_err == error.Canceled) return error.Canceled;
 
                         const mapped = netError(park_err);
@@ -156,25 +155,26 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead) (Io.Cancelable
     return .{ .data_len = 0 };
 }
 
-pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite) (Io.Cancelable || Io.Operation.NetWrite.Error)!usize {
+pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetWrite.Error)!usize {
     if (operation.control.len != 0) return error.Unexpected;
-    if (operation.header.len != 0) return writeBuffer(self, operation.socket_handle, operation.header);
+    if (operation.header.len != 0) return writeBuffer(self, operation.socket_handle, operation.header, deadline);
     for (operation.data) |buffer| {
         if (buffer.len == 0) continue;
-        return writeBuffer(self, operation.socket_handle, buffer);
+        return writeBuffer(self, operation.socket_handle, buffer, deadline);
     }
     return 0;
 }
 
-fn writeBuffer(self: anytype, handle: Io.net.Socket.Handle, buffer: []const u8) !usize {
+fn writeBuffer(self: anytype, handle: Io.net.Socket.Handle, buffer: []const u8, deadline: Io.Timeout) !usize {
     while (true) {
         try Scheduler.checkCancel(self);
         const count = winsock.sendBytes(winsock.fromHandle(handle), buffer) catch |err| switch (err) {
             error.Interrupted => continue,
             error.WouldBlock => {
+                if (Scheduler.expired(self, deadline)) return error.Timeout;
                 const key: Reactor.Key = .{ .fd = handle, .interest = .write };
                 self.reactor.prepareWrite(handle, buffer) catch return error.SystemResources;
-                Scheduler.parkSocket(self, key, .none) catch |park_err| {
+                Scheduler.parkSocket(self, key, deadline) catch |park_err| {
                     if (park_err == error.Canceled) return error.Canceled;
 
                     const mapped = writeError(park_err);
@@ -182,7 +182,8 @@ fn writeBuffer(self: anytype, handle: Io.net.Socket.Handle, buffer: []const u8) 
                     return mapped;
                 };
                 if (self.reactor.completionError(key)) |completion_err| return writeError(completion_err);
-                return self.reactor.takeWrite(handle) orelse error.Unexpected;
+                if (self.reactor.takeWrite(handle)) |count| return count;
+                return if (Scheduler.expired(self, deadline)) error.Timeout else error.Unexpected;
             },
             else => |e| return writeError(e),
         };

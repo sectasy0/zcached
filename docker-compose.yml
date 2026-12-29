@@ -1,9 +1,28 @@
 services:
   server:
     image: sectasy/zcached:latest
+    restart: unless-stopped
+    command: ["--config-path", "/etc/zcached/zcached.conf.zon"]
     ports:
-      - "7556:7556"
+      # Reachable from this host only. Enable authentication and TLS in the
+      # configuration before publishing the port on another interface.
+      - "127.0.0.1:7556:7556"
     volumes:
-      - ./zcached.conf:/home/zcached/build/zcached.conf
-    # uncoment this line below if you want to see logs in stdout
-    # entrypoint: ["./zcached", '--sout']
+      - type: bind
+        source: ./docker/zcached.conf.zon
+        target: /etc/zcached/zcached.conf.zon
+        read_only: true
+        bind:
+          create_host_path: false
+      - zcached-data:/var/lib/zcached
+    security_opt:
+      # Docker's default profile with the io_uring system calls added.
+      - seccomp:./docker/seccomp.json
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # Leaves time to save a snapshot and flush the append-only file.
+    stop_grace_period: 60s
+
+volumes:
+  zcached-data:

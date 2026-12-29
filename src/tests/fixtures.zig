@@ -98,7 +98,7 @@ pub const ContextFixture = struct {
 
         return ContextFixture{
             .allocator = allocator,
-            .logger = try Logger.init(allocator, null, null, false),
+            .logger = try Logger.init(allocator, null, false),
             .config = config,
             .snapshot = null,
             .memory = null,
@@ -250,7 +250,7 @@ pub const ConnectionFixture = struct {
 
         return .{
             .allocator = allocator,
-            .connection = try .init(allocator, incoming),
+            .connection = try .init(allocator, incoming, 4096),
         };
     }
 };

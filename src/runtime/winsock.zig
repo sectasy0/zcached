@@ -99,7 +99,6 @@ pub const WSAEISCONN = 10056;
 pub const WSAEALREADY = 10037;
 pub const SOL_SOCKET: c_int = 0xffff;
 pub const SO_ERROR: c_int = 0x1007;
-pub const SO_REUSEADDR: c_int = 0x0004;
 const FIONBIO: c_ulong = 0x8004667e;
 const SIO_GET_EXTENSION_FUNCTION_POINTER: u32 = 0xc8000006;
 
@@ -143,19 +142,6 @@ pub fn close(value: SOCKET) void {
 pub fn setNonblocking(value: SOCKET) !void {
     var enabled: c_ulong = 1;
     if (ioctlsocket(value, FIONBIO, &enabled) != 0) {
-        return windowsError();
-    }
-}
-
-pub fn setReuseAddress(value: SOCKET) !void {
-    const enabled: c_int = 1;
-    if (setsockopt(
-        value,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        &enabled,
-        @sizeOf(c_int),
-    ) != 0) {
         return windowsError();
     }
 }
@@ -384,8 +370,8 @@ pub fn isListener(value: SOCKET) bool {
 }
 
 pub fn socketFamily(value: SOCKET) !c_int {
-    var storage: IoThreadedAddress = undefined;
-    var length: c_int = @sizeOf(IoThreadedAddress);
+    var storage: AddressStorage = undefined;
+    var length: c_int = @sizeOf(AddressStorage);
 
     try localAddress(value, &storage, &length);
 
@@ -445,6 +431,12 @@ pub fn wakePair() ![2]SOCKET {
 
     return .{ server, client };
 }
+
+/// Large enough for every address family; `getsockname` fails if the address does not fit.
+const AddressStorage = extern struct {
+    family: u16 align(8),
+    data: [126]u8,
+};
 
 const IoThreadedAddress = extern struct {
     family: u16,
