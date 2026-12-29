@@ -38,6 +38,10 @@ on_stopping: ?struct { context: *anyopaque, call: *const fn (*anyopaque) void } 
 /// Pause after a failed accept; it doubles with every failure up to the maximum.
 const min_backoff_ms = 10;
 const max_backoff_ms = 1000;
+/// Time allowed for a server that has just been killed to give up the port. Linux
+/// releases its sockets asynchronously, some time after the process is gone.
+const port_release_ms = 2000;
+const port_retry_ms = 10;
 /// Time allowed for the last reply before a connection is closed.
 const final_reply_ms = 1000;
 
@@ -110,7 +114,9 @@ pub fn run(self: *Server, io: std.Io) !void {
         self.context.config.address,
         self.context.config.workers,
     });
-    self.transport.listen(self.context.config.getAddress()) catch |err| {
+    self.listen(io) catch |err| {
+        // Shutdown was requested before the port became free.
+        if (err == error.Canceled) return;
         self.context.resources.logger.err(
             "# startup failed: listener on tcp://{f}: {any}",
             .{ self.context.config.address, err },
@@ -192,6 +198,27 @@ pub fn run(self: *Server, io: std.Io) !void {
 
     self.context.resources.logger.info("# zcached shutting down; stopping network workers", .{});
     if (self.failed.load(.acquire)) return error.WorkerFailed;
+}
+
+/// Binds the configured address, waiting briefly while another socket still holds it.
+fn listen(self: *Server, io: std.Io) !void {
+    const address = self.context.config.getAddress();
+    const give_up = std.Io.Clock.awake.now(io).nanoseconds + port_release_ms * std.time.ns_per_ms;
+    var waiting = false;
+    while (true) {
+        self.transport.listen(address) catch |err| {
+            if (err != error.AddressInUse or std.Io.Clock.awake.now(io).nanoseconds >= give_up) return err;
+            if (!waiting) self.context.resources.logger.warn(
+                "# tcp://{f} is in use; waiting up to {d} ms for it",
+                .{ address, port_release_ms },
+            );
+            waiting = true;
+            try io.sleep(.fromMilliseconds(port_retry_ms), .awake);
+            if (!self.context.running.load(.seq_cst)) return error.Canceled;
+            continue;
+        };
+        return;
+    }
 }
 
 /// Runs the per-worker accept task and supervises it until shutdown.

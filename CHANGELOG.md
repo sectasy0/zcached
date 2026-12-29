@@ -37,7 +37,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 - Freeing memory, bulk deletes, and `FLUSH` no longer slow down with the number
   of stored keys, and lookups stay fast when keys are constantly replaced.
 - A server refuses to start if its snapshots cannot be restored, or if another
-  process uses the same port, AOF, or snapshot directory.
+  process uses the same port, AOF, or snapshot directory. It waits up to two seconds
+  for the port, because Linux frees the port of a killed server with a delay.
 - Persistence failures are reported through the exit status. The final snapshot and
   AOF flush also happen when the network layer fails.
 - `.maintenance.shutdown_timeout_ms` limits the shutdown snapshot when the AOF holds

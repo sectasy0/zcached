@@ -232,6 +232,41 @@ pub fn connectUnsecure(T: type) !T {
     }
 }
 
+/// Connects to a server started right after another one was killed. Linux closes the
+/// sockets of a killed process late, so its listener may accept a connection and reset it.
+fn connectAfterCrash() !Stream {
+    const deadline = runtime_io.timestampNanoseconds() + 10 * std.time.ns_per_s;
+    while (true) {
+        var socket = try connectUnsecure(Stream);
+        if (send(&socket, encodeCommand(&.{"PING"}))) |response| {
+            defer std.heap.page_allocator.free(response);
+            if (std.mem.eql(u8, response, "+PONG\r\n")) return socket;
+            socket.close();
+            return error.ResponseMismatch;
+        } else |err| {
+            socket.close();
+            if (runtime_io.timestampNanoseconds() >= deadline) return err;
+            runtime_io.sleepNanoseconds(std.time.ns_per_ms);
+        }
+    }
+}
+
+fn waitForClosedPort() !void {
+    const address = try std.Io.net.IpAddress.parse(consts.HOST, consts.PORT);
+    const io = runtime_io.get();
+    const deadline = runtime_io.timestampNanoseconds() + 10 * std.time.ns_per_s;
+    while (runtime_io.timestampNanoseconds() < deadline) {
+        const connected = address.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+            error.ConnectionRefused => return,
+            error.ConnectionResetByPeer => continue,
+            else => return err,
+        };
+        connected.close(io);
+        runtime_io.sleepNanoseconds(std.time.ns_per_ms);
+    }
+    return error.PortStillOpen;
+}
+
 fn stopServer(child: *std.process.Child) !std.process.Child.Term {
     const pid = child.id orelse return error.ChildAlreadyWaited;
     if (@import("builtin").os.tag == .windows) {
@@ -866,7 +901,6 @@ fn testShutdownTimeout(mode: enum { snapshot, aof }) !void {
     const log_path = try std.fmt.bufPrint(&log_path_buf, "{s}/server.log", .{path});
     const snapshot_path = try std.fmt.bufPrint(&snapshot_path_buf, "{s}/snapshots", .{path});
     var config_buf: [1024]u8 = undefined;
-    // Stopping the workers alone takes longer than 1 ms.
     const config = try std.fmt.bufPrint(&config_buf,
         \\.{{
         \\    .address = "{s}", .port = {d}, .workers = 2,
@@ -884,7 +918,16 @@ fn testShutdownTimeout(mode: enum { snapshot, aof }) !void {
         {
             var socket = try connectUnsecure(Stream);
             defer socket.close();
-            if (boot == 0) try expectCommand(&socket, &.{ "SET", "last", "yes" }, "write before shutdown", "+OK\r\n");
+            if (boot == 0) {
+                // Saving this much data takes longer than the timeout of 1 ms.
+                const filler = try std.heap.page_allocator.alloc(u8, 8 * 1024 * 1024);
+                defer std.heap.page_allocator.free(filler);
+                @memset(filler, 'x');
+                try socket.writeAll(std.fmt.comptimePrint("*3\r\n$3\r\nSET\r\n$6\r\nfiller\r\n${d}\r\n", .{8 * 1024 * 1024}));
+                try socket.writeAll(filler);
+                try sendAndExpect(&socket, "\r\n\x03", "write a large value", "+OK\r\n", false);
+                try expectCommand(&socket, &.{ "SET", "last", "yes" }, "write before shutdown", "+OK\r\n");
+            }
             try expectCommand(&socket, &.{ "GET", "last" }, "write survives the timeout", "$3\r\nyes\r\n");
         }
         const term = try stopServer(&child);
@@ -941,7 +984,7 @@ fn testCrashRecovery(mode: enum { snapshot, aof }) !void {
             }
         };
         {
-            var socket = try connectUnsecure(Stream);
+            var socket = if (boot == 0) try connectUnsecure(Stream) else try connectAfterCrash();
             defer socket.close();
             if (boot == 0) {
                 try expectCommand(&socket, &.{ "SET", "durable", "first" }, "write before crash", "+OK\r\n");
@@ -966,6 +1009,8 @@ fn testCrashRecovery(mode: enum { snapshot, aof }) !void {
             try std.posix.kill(pid, .KILL);
             const term = try child.wait(io);
             if (term != .signal or term.signal != .KILL) return error.ServerNotKilled;
+            // The last server has no successor here, so its listener must be gone before the next test.
+            if (boot == 2) try waitForClosedPort();
         }
 
         if (boot == 0) {

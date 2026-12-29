@@ -1,5 +1,6 @@
 //! TCP listener lifecycle, accepted connections, and optional TLS upgrades.
 const std = @import("std");
+const builtin = @import("builtin");
 const Address = @import("address.zig").Address;
 const Config = @import("../config.zig");
 const build_options = @import("build_options");
@@ -71,6 +72,9 @@ pub fn listen(self: *StreamServer, address: Address) !void {
 /// Stops accepting connections and clears the bound-address state.
 pub fn close(self: *StreamServer) void {
     if (self.listener) |*listener| {
+        // A readiness wait in io_uring keeps the socket open after `close`, so the
+        // port would still accept connections that nobody serves.
+        if (builtin.os.tag == .linux) _ = std.os.linux.shutdown(listener.socket.handle, std.os.linux.SHUT.RDWR);
         listener.deinit(self.io);
         self.listener = null;
         self.listen_address = undefined;

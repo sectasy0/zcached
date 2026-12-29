@@ -274,6 +274,73 @@ const RunningServer = struct {
     }
 };
 
+test "Server waits for a port that is about to be released" {
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    var holder = try running.fixture.config.address.ip.listen(io, .{});
+    var held = true;
+    defer if (held) holder.deinit(io);
+    running.fixture.config.address = Address.fromIp(holder.socket.address);
+
+    running.server = try .init(running.fixture.allocator, io, running.fixture.context());
+    running.task = try io.concurrent(Server.run, .{ &running.server, io });
+    defer running.deinit(io);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    try std.testing.expect(running.server.transport.listener == null);
+    holder.deinit(io);
+    held = false;
+
+    for (0..3000) |_| {
+        if (running.server.transport.listener != null) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.ServerDidNotListen;
+    const client = try running.connect(io);
+    defer client.close(io);
+    var writer = client.writer(io, &.{});
+    try writer.interface.writeAll(ping);
+    try expectResponseTimeout(io, client, pong, 3000);
+}
+
+test "Server refuses connections as soon as its listener is closed" {
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    var active: std.atomic.Value(bool) = .init(true);
+    var context = running.fixture.context();
+    context.running = &active;
+    running.server = try .init(running.fixture.allocator, io, context);
+    running.task = try io.concurrent(Server.run, .{ &running.server, io });
+    defer running.deinit(io);
+    while (running.server.transport.listener == null) try io.sleep(.fromMilliseconds(1), .awake);
+    const address = running.server.transport.listen_address;
+    // Let the acceptor wait for a connection.
+    try io.sleep(.fromMilliseconds(20), .awake);
+
+    active.store(false, .seq_cst);
+    try running.task.await(io);
+    running.server.transport.close();
+    // The other backend connects without giving the server's reactor a chance to run.
+    if (address.ip.connect(std.testing.io, .{ .mode = .stream })) |client| {
+        client.close(std.testing.io);
+        return error.ConnectionAccepted;
+    } else |err| try std.testing.expectEqual(error.ConnectionRefused, err);
+}
+
+test "Server reports a port that stays in use" {
+    var running: RunningServer = undefined;
+    try running.init();
+    const io = running.backend.io();
+    var holder = try running.fixture.config.address.ip.listen(io, .{});
+    defer holder.deinit(io);
+    running.fixture.config.address = Address.fromIp(holder.socket.address);
+
+    running.server = try .init(running.fixture.allocator, io, running.fixture.context());
+    running.task = try io.concurrent(Server.run, .{ &running.server, io });
+    defer running.deinit(io);
+    try std.testing.expectError(error.AddressInUse, running.task.await(io));
+}
+
 test "Server answers another protocol once and closes the connection" {
     var running: RunningServer = undefined;
     try running.init();
