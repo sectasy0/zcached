@@ -929,13 +929,15 @@ fn blockThread(self: *Evented, ptr: *const u32, expected: u32, timeout: Io.Timeo
     const services = self.blocking.io();
     const bucket = futexes.bucket(ptr);
     var waiter: FutexTable.Waiter = .{ .sleeper = .{ .thread = 0 }, .address = ptr };
+    // Selecting the union field reads the union without synchronization, which is
+    // only safe while no waker can reach `waiter`.
+    const word = &waiter.sleeper.thread;
 
     bucket.mutex.lockUncancelable(services);
     if (@atomicLoad(u32, ptr, .acquire) != expected) return bucket.mutex.unlock(services);
     bucket.append(&waiter);
     bucket.mutex.unlock(services);
 
-    const word = &waiter.sleeper.thread;
     const outcome = if (cancelable)
         services.vtable.futexWait(services.userdata, word, 0, timeout)
     else
