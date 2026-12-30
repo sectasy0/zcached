@@ -16,6 +16,7 @@ const ZType = @import("../../protocol/types.zig").ZType;
 const Context = @import("../context.zig");
 const commands = @import("commands.zig");
 const errors = @import("errors.zig");
+const Fabric = @import("../storage/fabric.zig");
 
 const consts = @import("../network/consts.zig");
 const Deserializer = @import("../../protocol/deserializer.zig").Deserializer;
@@ -64,7 +65,7 @@ fn deframeUncommitted(self: *Processor, connection: *Connection) void {
     const plain_gets = !self.context.config.auth.enabled and !self.context.config.log_network_payloads;
     var processed: usize = 0;
 
-    while ((watermark == 0 or connection.tx_accumulator.items.len < watermark) and
+    while ((watermark == 0 or connection.pendingOutput() < watermark) and
         (max_commands == 0 or processed < max_commands))
     {
         if (plain_gets) if (connection.takePlainGet()) |key| {
@@ -98,7 +99,7 @@ pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
 fn commit(self: *Processor, connection: *Connection, start: usize) void {
     defer self.cmd_handler.reportMetrics();
     self.cmd_handler.commit() catch |err| {
-        connection.tx_accumulator.shrinkRetainingCapacity(start);
+        connection.truncateOutput(start);
         self.sendError(connection, err);
         connection.closing = true;
     };
@@ -251,22 +252,22 @@ fn sendSimple(self: *Processor, connection: *Connection, text: []const u8) void 
 /// Rolls back partial output before reporting lookup, serialization, or terminator errors.
 fn processGet(self: *Processor, connection: *Connection, key: []const u8) void {
     const output_start = connection.tx_accumulator.items.len;
-    var limited_output: LimitedOutput = .{
-        .output = &connection.tx_accumulator,
+    const fabric = &self.context.resources.memory.fabric;
+    const output: ValueOutput = .{
+        .connection = connection,
+        .fabric = fabric,
         .max_response = self.context.config.network.max_response_bytes,
+        // The log takes the reply from the output buffer.
+        .share = !self.context.config.log_network_payloads and connection.canInsert(),
     };
-    self.context.resources.memory.withValue(
-        key,
-        &limited_output,
-        appendSerializedValue,
-    ) catch |err| {
-        connection.tx_accumulator.shrinkRetainingCapacity(output_start);
+    fabric.withNode(key, &output, appendNode) catch |err| {
+        connection.truncateOutput(output_start);
         self.failCommand(connection, err);
         return;
     };
 
     connection.tx_accumulator.append(consts.EXT_CHAR) catch |err| {
-        connection.tx_accumulator.shrinkRetainingCapacity(output_start);
+        connection.truncateOutput(output_start);
         self.sendError(connection, err);
         return;
     };
@@ -301,17 +302,33 @@ fn isGetCommand(command_set: *const std.array_list.Managed(ZType)) bool {
         std.ascii.eqlIgnoreCase(command_set.items[0].str, "GET");
 }
 
-/// Serializes a value into the managed connection output buffer.
-const LimitedOutput = struct {
-    output: *std.array_list.Managed(u8),
+/// Where `appendNode` writes a reply.
+const ValueOutput = struct {
+    connection: *Connection,
+    fabric: *Fabric,
     max_response: usize,
+    /// Whether large strings are sent from the storage. Otherwise they are copied.
+    share: bool,
 };
 
-fn appendSerializedValue(output: *const LimitedOutput, value: ZType) !void {
+fn appendNode(output: *const ValueOutput, node: *Fabric.Shard.Node) !void {
+    const value = node.value();
     const encoded_len = try Deserializer.encodedLen(value);
     if (output.max_response != 0 and encoded_len > output.max_response -| 1)
         return error.ResponseTooLarge;
-    try Deserializer.write(output.output, value);
+
+    const connection = output.connection;
+    if (output.share) {
+        if (output.fabric.share(node)) |shared| {
+            errdefer shared.cancel();
+            try connection.tx_accumulator.print("${d}\r\n", .{shared.text.len});
+            try connection.tx_accumulator.ensureUnusedCapacity(2);
+            try connection.insert(shared);
+            connection.tx_accumulator.appendSliceAssumeCapacity("\r\n");
+            return;
+        }
+    }
+    try Deserializer.write(&connection.tx_accumulator, value);
 }
 
 /// Writes an error response; failures to write are logged because this path cannot return them.

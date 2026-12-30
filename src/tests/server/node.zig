@@ -9,7 +9,7 @@ test "nodes return the key, value, and expiry they were created with" {
     defer allocator.free(text);
     for (text, 0..) |*byte, index| byte.* = @truncate(index *% 31);
 
-    const lengths = [_]usize{ 0, 1, 7, 8, 20, 47, 48, 49, 100, 1000, 1024, 32 * 1024, 32 * 1024 + 1, 70 * 1024 };
+    const lengths = [_]usize{ 0, 1, 7, 8, 20, 47, 48, 49, 100, 1000, 1024, Node.min_shared - 1, Node.min_shared, 32 * 1024 + 1, 70 * 1024 };
     for (lengths) |key_len| for (lengths) |value_len| {
         const key = text[text.len - key_len ..];
         const value = text[0..value_len];
@@ -59,6 +59,37 @@ test "nodes are overwritten in place only by values of the same shape" {
     try std.testing.expect(node.overwrite(node.value()));
     try std.testing.expectEqualSlices(u8, &other, node.value().str);
     try std.testing.expectEqualStrings("key", node.key());
+}
+
+test "a shared value stays unchanged until its last reader is done" {
+    const allocator = std.testing.allocator;
+    const text: [Node.min_shared]u8 = @splat('x');
+    const other: [Node.min_shared]u8 = @splat('y');
+
+    const node = try Node.create(allocator, "key", .{ .str = &text }, 0);
+    const first = node.share().?;
+    const second = node.share().?;
+    try std.testing.expect(!node.overwrite(.{ .str = &other }));
+
+    // Leaves the map while two replies are sending it.
+    node.destroy(allocator);
+    try std.testing.expect(!node.unshare());
+    try std.testing.expectEqualSlices(u8, &text, first);
+    try std.testing.expectEqualSlices(u8, &text, second);
+    try std.testing.expect(node.unshare());
+    node.free(allocator);
+
+    const reused = try Node.create(allocator, "key", .{ .str = &text }, 0);
+    defer reused.destroy(allocator);
+    _ = reused.share().?;
+    try std.testing.expect(!reused.unshare());
+    try std.testing.expect(reused.overwrite(.{ .str = &other }));
+
+    for ([_]ZType{ .{ .str = text[1..] }, .{ .sstr = &text }, .{ .int = 1 }, .null }) |value| {
+        const copied = try Node.create(allocator, "key", value, 0);
+        defer copied.destroy(allocator);
+        try std.testing.expectEqual(null, copied.share());
+    }
 }
 
 test "creating a node releases everything if an allocation fails" {

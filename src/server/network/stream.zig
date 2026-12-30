@@ -66,10 +66,31 @@ pub fn StreamT(comptime tls_enabled: bool) type {
             return socket_io.writeTimed(self.io, self.socket, bytes, timeout);
         }
 
+        /// Whether a TLS session encrypts what is written.
+        pub fn isEncrypted(self: *const Self) bool {
+            return self.ctx != null;
+        }
+
+        /// Like `writeTimed` for bytes in several places, at least one of which is not
+        /// empty. The stream must not be encrypted.
+        pub fn writeSlicesTimed(self: *Self, slices: []const []const u8, timeout: std.Io.Timeout) WriteError!usize {
+            std.debug.assert(!self.isEncrypted());
+            if (self.closed) return error.StreamClosed;
+
+            return socket_io.writeSlicesTimed(
+                self.io,
+                self.socket,
+                slices,
+                timeout,
+            );
+        }
+
         /// Repeats writes until all bytes are sent or an error interrupts progress.
         pub fn writeAll(self: *Self, bytes: []const u8) WriteError!void {
             var written: usize = 0;
-            while (written < bytes.len) written += try self.write(bytes[written..]);
+            while (written < bytes.len) {
+                written += try self.write(bytes[written..]);
+            }
         }
 
         /// Reader adapter that retains the most recent stream error for inspection.

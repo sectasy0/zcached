@@ -192,7 +192,8 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.T
 }
 
 pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetWrite.Error)!usize {
-    var buffers: [8]posix.iovec_const = undefined;
+    // A pipeline of large values takes two buffers for each of them.
+    var buffers: [64]posix.iovec_const = undefined;
     var count: usize = 0;
     if (operation.header.len > 0) {
         buffers[count] = .{

@@ -22,7 +22,7 @@ const Kind = enum(u3) {
     /// Strings stored behind the key. They have no payload.
     str,
     sstr,
-    /// Strings with an allocation of their own. The payload is a `[]u8`.
+    /// Strings with an allocation of their own. The payload is a `Long`.
     long_str,
     long_sstr,
     /// The payload is an `i64`.
@@ -31,9 +31,22 @@ const Kind = enum(u3) {
     other,
 };
 
+/// Replies send strings of at least this length from the node. Copying shorter ones
+/// costs less than sharing them.
+pub const min_shared = 16 * 1024;
+
+const Long = struct {
+    text: []u8,
+    /// One reference for the map and one for each reply that is sending the text.
+    /// They are taken with the shard lock held, so the text may change under the
+    /// exclusive lock while the map has the only one.
+    references: std.atomic.Value(u32) = .init(1),
+};
+
 const alignment: std.mem.Alignment = .@"8";
-/// Longer strings get their own allocation, so that only whole pages are rounded up.
-const max_short = 32 * 1024;
+/// Longer strings get their own allocation, so that only whole pages are rounded up
+/// and replies can share them.
+const max_short = min_shared - 1;
 
 comptime {
     std.debug.assert(@sizeOf(Node) == 16);
@@ -65,7 +78,7 @@ pub fn create(allocator: std.mem.Allocator, stored_key: []const u8, stored_value
     self.* = .{ .expired_at = expired_at, .key_len = key_len, .info = .{ .kind = kind, .value_len = value_len } };
     switch (kind) {
         .str, .sstr => @memcpy(self.shortText(), text),
-        .long_str, .long_sstr => self.payload([]u8).* = try allocator.dupe(u8, text),
+        .long_str, .long_sstr => self.payload(Long).* = .{ .text = try allocator.dupe(u8, text) },
         .int => self.payload(i64).* = stored_value.int,
         .other => self.payload(types.ZType).* = try types.ztype_copy(stored_value, allocator),
     }
@@ -73,9 +86,34 @@ pub fn create(allocator: std.mem.Allocator, stored_key: []const u8, stored_value
     return self;
 }
 
+/// Gives up the map's reference. Frees the node unless a reply is still sending its value.
 pub fn destroy(self: *Node, allocator: std.mem.Allocator) void {
+    if (self.unshare()) self.free(allocator);
+}
+
+/// Keeps the node and its value until `unshare`, even if it leaves the map. The caller
+/// holds the shard lock. Returns null if the value should be copied instead.
+pub fn share(self: *Node) ?[]const u8 {
+    if (self.info.kind != .long_str) return null;
+    const long = self.payload(Long);
+    if (long.text.len < min_shared) return null;
+    _ = long.references.fetchAdd(1, .monotonic);
+    return long.text;
+}
+
+/// Gives up a reference. If it was the last one, returns true, and the caller must
+/// `free` the node.
+pub fn unshare(self: *Node) bool {
+    return switch (self.info.kind) {
+        .long_str, .long_sstr => self.payload(Long).references.fetchSub(1, .acq_rel) == 1,
+        .str, .sstr, .int, .other => true,
+    };
+}
+
+/// Frees a node without references.
+pub fn free(self: *Node, allocator: std.mem.Allocator) void {
     switch (self.info.kind) {
-        .long_str, .long_sstr => allocator.free(self.payload([]u8).*),
+        .long_str, .long_sstr => allocator.free(self.payload(Long).text),
         .other => types.ztype_free(self.payload(types.ZType), allocator),
         .str, .sstr, .int => {},
     }
@@ -93,15 +131,15 @@ pub fn value(self: *const Node) types.ZType {
     return switch (self.info.kind) {
         .str => .{ .str = self.shortText() },
         .sstr => .{ .sstr = self.shortText() },
-        .long_str => .{ .str = self.payload([]u8).* },
-        .long_sstr => .{ .sstr = self.payload([]u8).* },
+        .long_str => .{ .str = self.payload(Long).text },
+        .long_sstr => .{ .sstr = self.payload(Long).text },
         .int => .{ .int = self.payload(i64).* },
         .other => self.payload(types.ZType).*,
     };
 }
 
 /// Changes the value without allocating, which works for integers and for strings of
-/// the same type and length. Returns whether the value was changed.
+/// the same type and length that no reply is sending. Returns whether the value was changed.
 pub fn overwrite(self: *Node, new: types.ZType) bool {
     const incoming = switch (new) {
         .int => |number| {
@@ -116,7 +154,11 @@ pub fn overwrite(self: *Node, new: types.ZType) bool {
     const simple = new == .sstr;
     const stored = switch (self.info.kind) {
         .str, .sstr => |kind| if ((kind == .sstr) == simple) self.shortText() else return false,
-        .long_str, .long_sstr => |kind| if ((kind == .long_sstr) == simple) self.payload([]u8).* else return false,
+        .long_str, .long_sstr => |kind| text: {
+            const long = self.payload(Long);
+            if ((kind == .long_sstr) != simple or long.references.load(.acquire) != 1) return false;
+            break :text long.text;
+        },
         .int, .other => return false,
     };
     if (stored.len != incoming.len) return false;
@@ -145,7 +187,7 @@ fn blockSize(size: usize) usize {
 fn payloadSize(kind: Kind) usize {
     return switch (kind) {
         .str, .sstr => 0,
-        .long_str, .long_sstr => @sizeOf([]u8),
+        .long_str, .long_sstr => @sizeOf(Long),
         .int => @sizeOf(i64),
         .other => @sizeOf(types.ZType),
     };

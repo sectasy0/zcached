@@ -449,7 +449,7 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
             processor.deframe(&connection);
             if (connection.auth.isAuthenticated()) auth_deadline = .none;
             if (connection.tx_accumulator.items.len == 0) break;
-            const batch_bytes = connection.tx_accumulator.items.len;
+            const batch_bytes = connection.pendingOutput();
             const write_deadline = deadline(io, network.write_timeout_ms);
             connection.writePendingTimed(earlier(write_deadline, auth_deadline)) catch |err| {
                 if (err == error.Canceled) return error.Canceled;

@@ -537,14 +537,19 @@ pub fn getExJournaled(
     return .{ .value = value, .changed = changed };
 }
 
-fn liveEntry(self: *const Fabric, shard: *const Shard, key: []const u8) ?Shard.Entry {
-    const entry = shard.map.get(key) orelse return null;
+fn liveNode(self: *const Fabric, shard: *const Shard, key: []const u8) ?*Shard.Node {
+    const node = shard.map.find(key) orelse return null;
 
-    if (entry.expired_at != 0 and entry.isExpired(self.expiryTime())) {
+    if (node.expired_at != 0 and node.isExpired(self.expiryTime())) {
         return null;
     }
 
-    return entry;
+    return node;
+}
+
+fn liveEntry(self: *const Fabric, shard: *const Shard, key: []const u8) ?Shard.Entry {
+    const node = self.liveNode(shard, key) orelse return null;
+    return .{ .value = node.value(), .expired_at = node.expired_at };
 }
 
 pub fn expireAt(self: *Fabric, key: []const u8, deadline: i64) bool {
@@ -764,6 +769,44 @@ fn tryAppend(self: *Fabric, key: []const u8, suffix: []const u8, record: Record)
     );
     try record.write(entry == null);
     return .{ .result = length, .created = entry == null };
+}
+
+/// A stored string that a reply sends without copying it. It stays unchanged until
+/// `release`, even if its key is overwritten or removed, and counts as used memory.
+pub const Shared = struct {
+    fabric: *Fabric,
+    node: *Shard.Node,
+    text: []const u8,
+
+    /// The caller holds no shard lock.
+    pub fn release(self: Shared) void {
+        const shard = self.fabric.shardFor(self.node.key());
+        if (!self.node.unshare()) return;
+
+        shard.lock.lock();
+        defer shard.lock.unlock();
+        self.node.free(shard.allocator());
+    }
+
+    /// Like `release`, inside the `withNode` call that shared the string. The map still
+    /// refers to the node there, so this never frees it.
+    pub fn cancel(self: Shared) void {
+        const last = self.node.unshare();
+        std.debug.assert(!last);
+    }
+};
+
+/// Shares the value of a node inside `withNode`, or returns null if it should be copied.
+pub fn share(self: *Fabric, node: *Shard.Node) ?Shared {
+    return .{ .fabric = self, .node = node, .text = node.share() orelse return null };
+}
+
+/// Calls `callback` with the node of `key` while its shard is locked for reading.
+pub fn withNode(self: *Fabric, key: []const u8, context: anytype, callback: anytype) !void {
+    const shard = self.shardFor(key);
+    shard.lock.lockShared();
+    defer shard.lock.unlockShared();
+    try callback(context, self.liveNode(shard, key) orelse return error.NotFound);
 }
 
 pub fn withValue(self: *Fabric, key: []const u8, context: anytype, callback: anytype) !void {

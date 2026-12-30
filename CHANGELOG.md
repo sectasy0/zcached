@@ -37,6 +37,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `.auto` flushes in the background instead of delaying the client that reached the threshold.
 - Single and pipelined commands are faster, most of all short ones and writes with the
   AOF enabled.
+- `GET` sends values of 16 KiB and more without copying them into a reply buffer, which
+  is faster with pipelining and takes less memory. TLS and Windows still copy them.
 - Keys take less memory: about 80 bytes instead of 250 to 320 for a 10-byte key with a
   20-byte value. On Linux, connections no longer take up to 2 MiB each when transparent
   huge pages are enabled for all programs.

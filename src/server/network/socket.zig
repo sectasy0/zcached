@@ -51,11 +51,16 @@ pub fn write(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8) Error!usi
 
 pub fn writeTimed(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!usize {
     if (bytes.len == 0) return 0;
+
+    return writeSlicesTimed(io, socket, &.{bytes}, timeout);
+}
+
+/// Like `writeTimed` for bytes in several places, at least one of which is not empty.
+pub fn writeSlicesTimed(io: std.Io, socket: std.Io.net.Stream, slices: []const []const u8, timeout: std.Io.Timeout) Error!usize {
     if (expired(io, timeout)) return error.Timeout;
-    const vectors = [_][]const u8{bytes};
     const count = try (try io.operateTimeout(.{ .net_write = .{
         .socket_handle = socket.socket.handle,
-        .data = &vectors,
+        .data = slices,
         .splat = 1,
     } }, timeout)).net_write;
     if (count == 0) return error.WriteZero;

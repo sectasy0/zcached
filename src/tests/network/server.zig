@@ -108,6 +108,75 @@ test "Server handles fragmented and pipelined requests alongside an idle client"
     task.cancel(io) catch {};
 }
 
+test "Server sends large values while they are replaced and clients disconnect" {
+    var backend: runtime_io.Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    defer fixture.agent.deinit();
+    try fixture.create_memory();
+    fixture.config.address = Address.initIp4(.{ 127, 0, 0, 1 }, 0);
+    const memory = &fixture.memory.?;
+
+    // Larger than the socket buffers, so that every reply takes several writes.
+    const text = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024 - 64);
+    defer std.testing.allocator.free(text);
+    @memset(text, 'a');
+    try memory.put("key", .{ .str = text });
+    const used = memory.fabric.memoryUsed();
+
+    var running: std.atomic.Value(bool) = .init(true);
+    var context = fixture.context();
+    context.running = &running;
+    var server = try Server.init(fixture.allocator, io, context);
+    defer server.deinit();
+    var task = try io.concurrent(Server.run, .{ &server, io });
+    try io.sleep(.fromMilliseconds(5), .awake);
+    defer task.cancel(io) catch {};
+
+    const get = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03";
+    const reader = try server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
+    defer reader.close(io);
+    const leaver = try server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
+    for ([_]std.Io.net.Stream{ reader, leaver }) |client| {
+        var writer = client.writer(io, &.{});
+        try writer.interface.writeAll(get ++ get);
+    }
+
+    // Neither client reads yet, so the first reply to each waits for the socket.
+    var header: [10]u8 = undefined;
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = reader.reader(io, &.{});
+    try input.interface.readSliceAll(&header);
+    try std.testing.expectEqualStrings("$8388544\r\n", &header);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    @memset(text, 'b');
+    try memory.put("key", .{ .str = text });
+    leaver.close(io);
+
+    for ("ab", 0..) |expected, index| {
+        if (index != 0) try input.interface.readSliceAll(&header);
+        var remaining = text.len;
+        while (remaining != 0) {
+            const chunk = buffer[0..@min(remaining, buffer.len)];
+            try input.interface.readSliceAll(chunk);
+            try std.testing.expect(std.mem.allEqual(u8, chunk, expected));
+            remaining -= chunk.len;
+        }
+        try input.interface.readSliceAll(buffer[0..3]);
+        try std.testing.expectEqualStrings("\r\n\x03", buffer[0..3]);
+    }
+
+    // The replaced value is freed after its last reply was sent or given up.
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (memory.fabric.memoryUsed() != used and std.Io.Clock.awake.now(io).nanoseconds < deadline) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(used, memory.fabric.memoryUsed());
+}
+
 test "Server expires idle clients and enforces a deadline across request fragments" {
     const Check = struct {
         result: anyerror!void = undefined,

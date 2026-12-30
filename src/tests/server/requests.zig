@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const fs = @import("fs");
 const runtime_io = @import("runtime_io");
 
@@ -687,6 +688,70 @@ test "GET serializes stored values directly into the connection output" {
     try fixture.memory.?.putExpiring("key", .{ .str = "value" }, 1);
     processor.process(&connection, @constCast("*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n"));
     try std.testing.expectEqualStrings("-NOT_FOUND\r\n\x03", connection.tx_accumulator.items);
+}
+
+test "GET sends large values from the storage" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const length = 16 * 1024;
+    const text: [length]u8 = @splat('x');
+    const other: [length]u8 = @splat('y');
+    const get = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03";
+
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const memory = &fixture.memory.?;
+    const empty = memory.fabric.memoryUsed();
+    try memory.put("key", .{ .str = &text });
+    const used = memory.fabric.memoryUsed();
+
+    var probe: JournalProbe = .{};
+    var context = fixture.context();
+    context.resources.aof = .{ .ptr = &probe, .append_bytes = JournalProbe.append, .commit = JournalProbe.commit };
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, context);
+    defer processor.deinit();
+
+    // Both the short path and parsed requests send the value from the storage.
+    try connection.accumulator.appendSlice(get ++ "*2\r\n+GET\r\n$3\r\nkey\r\n\x03" ++ get);
+    processor.deframe(&connection);
+    const framing = "$16384\r\n\r\n\x03";
+    try std.testing.expect(std.mem.startsWith(u8, connection.tx_accumulator.items, framing));
+    try std.testing.expect(connection.insertions.items.len >= 2);
+    try std.testing.expectEqual(framing.len - 3, connection.insertions.items[0].position);
+
+    // Replacing or removing the value does not change replies that wait to be sent.
+    try memory.put("key", .{ .str = &other });
+    try std.testing.expect(memory.delete("key"));
+    for (connection.insertions.items) |insertion| {
+        try std.testing.expectEqualSlices(u8, &text, insertion.shared.text);
+    }
+    try std.testing.expect(memory.fabric.memoryUsed() >= empty + length);
+    connection.truncateOutput(0);
+    try std.testing.expectEqual(@as(usize, 0), connection.pendingOutput());
+    try std.testing.expectEqual(empty, memory.fabric.memoryUsed());
+
+    // A failed commit drops these replies like all others.
+    try memory.put("key", .{ .str = &text });
+    try std.testing.expectEqual(used, memory.fabric.memoryUsed());
+    probe.fail = true;
+    try connection.accumulator.appendSlice(get ++ "*3\r\n$3\r\nSET\r\n$5\r\nother\r\n:2\r\n\x03" ++ get);
+    processor.deframe(&connection);
+    try std.testing.expect(connection.closing);
+    try std.testing.expectEqual(connection.tx_accumulator.items.len, connection.pendingOutput());
+    try std.testing.expectStringStartsWith(connection.tx_accumulator.items, "-");
+}
+
+test "large values are copied into the reply when it is logged" {
+    const text: [16 * 1024]u8 = @splat('x');
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    fixture.config.log_network_payloads = true;
+    try fixture.memory.?.put("key", .{ .str = &text });
+    try expectExchange(&fixture, "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03", "$16384\r\n" ++ text ++ "\r\n\x03");
 }
 
 fn expectExchange(fixture: *ContextFixture, request: []const u8, expected: []const u8) !void {

@@ -1,5 +1,6 @@
 //! Buffered request and response I/O for one accepted client connection.
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Address = @import("address.zig").Address;
 
@@ -10,6 +11,7 @@ const socket = @import("socket.zig");
 const Stream = @import("stream.zig").Stream;
 const Auth = @import("../auth.zig");
 const frame = @import("../../protocol/frame.zig");
+const Fabric = @import("../storage/fabric.zig");
 
 /// Current connection type, used by methods returning or mutating this value.
 const Self = @This();
@@ -20,6 +22,16 @@ const max_read_chunk: usize = 64 * 1024;
 const max_quiet_capacity: usize = 128 * 1024;
 /// How long a client must be quiet. Busy clients keep their large buffers.
 const quiet_ms = 1000;
+
+/// How much of the shared strings to load into the CPU caches before a write, because the
+/// kernel copies uncached memory slowly. A larger amount made values of 1 MiB slower.
+const max_prefetch: usize = 256 * 1024;
+
+/// A stored string to send before the byte at `position` of `tx_accumulator`.
+const Insertion = struct {
+    position: usize,
+    shared: Fabric.Shared,
+};
 
 /// Stream abstraction over the socket handle.
 stream: Stream,
@@ -40,6 +52,12 @@ read_chunk: usize,
 last_read_bytes: usize = 0,
 /// Accumulator containing response bytes awaiting transmission.
 tx_accumulator: std.array_list.Managed(u8),
+/// Stored strings that belong between those bytes, ordered by position.
+insertions: std.array_list.Managed(Insertion),
+/// Total length of the strings in `insertions`.
+inserted_bytes: usize = 0,
+/// The parts of the output in order, filled while writing. Has room for all insertions.
+slices: std.array_list.Managed([]const u8),
 auth: Auth.Session = .{},
 /// Set when the connection must be closed after its pending responses are sent.
 closing: bool = false,
@@ -64,6 +82,8 @@ pub fn init(
         .initial_buffer = client_buffer,
         .read_chunk = client_buffer,
         .tx_accumulator = try .initCapacity(allocator, client_buffer),
+        .insertions = .init(allocator),
+        .slices = .init(allocator),
         .auth = .{ .source = incoming.address },
     };
 }
@@ -71,6 +91,9 @@ pub fn init(
 /// Releases the request and response buffers; does not close the transport.
 pub fn deinit(self: *Self) void {
     self.accumulator.deinit();
+    self.releaseInsertions();
+    self.insertions.deinit();
+    self.slices.deinit();
     self.tx_accumulator.deinit();
 }
 
@@ -251,19 +274,105 @@ pub fn hasUnread(self: *const Self) bool {
     return self.receive_start < self.accumulator.items.len;
 }
 
+/// Whether stored strings can be sent without copying them. TLS has to encrypt them into
+/// another buffer, and on Windows every part of the output needs a call of its own.
+pub fn canInsert(self: *const Self) bool {
+    return builtin.os.tag != .windows and !self.stream.isEncrypted();
+}
+
+/// Appends a stored string to the output and takes over its release, unless this fails.
+pub fn insert(self: *Self, shared: Fabric.Shared) !void {
+    try self.insertions.ensureUnusedCapacity(1);
+    // Writing must not fail for lack of memory.
+    try self.slices.ensureTotalCapacity(2 * (self.insertions.items.len + 1) + 1);
+    self.insertions.appendAssumeCapacity(.{
+        .position = self.tx_accumulator.items.len,
+        .shared = shared,
+    });
+    self.inserted_bytes += shared.text.len;
+}
+
+/// Number of response bytes awaiting transmission.
+pub fn pendingOutput(self: *const Self) usize {
+    return self.tx_accumulator.items.len + self.inserted_bytes;
+}
+
+/// Drops the output after the first `length` bytes of `tx_accumulator`, which must end
+/// with a complete reply.
+pub fn truncateOutput(self: *Self, length: usize) void {
+    while (self.insertions.items.len != 0) {
+        const last = self.insertions.items[self.insertions.items.len - 1];
+        if (last.position <= length) break;
+
+        self.insertions.items.len -= 1;
+        self.inserted_bytes -= last.shared.text.len;
+        last.shared.release();
+    }
+    self.tx_accumulator.shrinkRetainingCapacity(length);
+}
+
+fn releaseInsertions(self: *Self) void {
+    for (self.insertions.items) |insertion| {
+        insertion.shared.release();
+    }
+    self.insertions.clearRetainingCapacity();
+    self.inserted_bytes = 0;
+}
+
 /// Sends the full buffered response and retains buffer capacity for later writes.
 pub fn writePending(self: *Self) !void {
-    try self.stream.writeAll(self.tx_accumulator.items);
-    self.tx_accumulator.clearRetainingCapacity();
+    return self.writePendingTimed(.none);
 }
 
 pub fn writePendingTimed(self: *Self, timeout: std.Io.Timeout) !void {
-    var written: usize = 0;
-    while (written < self.tx_accumulator.items.len) {
-        written += try self.stream.writeTimed(
-            self.tx_accumulator.items[written..],
-            timeout,
-        );
+    if (self.insertions.items.len != 0) {
+        try self.writeSlices(timeout);
+        self.releaseInsertions();
+    } else {
+        var written: usize = 0;
+        while (written < self.tx_accumulator.items.len) {
+            written += try self.stream.writeTimed(
+                self.tx_accumulator.items[written..],
+                timeout,
+            );
+        }
     }
     self.tx_accumulator.clearRetainingCapacity();
+}
+
+fn writeSlices(self: *Self, timeout: std.Io.Timeout) !void {
+    self.slices.clearRetainingCapacity();
+    var start: usize = 0;
+    for (self.insertions.items) |insertion| {
+        self.slices.appendAssumeCapacity(self.tx_accumulator.items[start..insertion.position]);
+        self.slices.appendAssumeCapacity(insertion.shared.text);
+        start = insertion.position;
+    }
+    self.slices.appendAssumeCapacity(self.tx_accumulator.items[start..]);
+
+    var rest = self.slices.items;
+    while (true) {
+        prefetch(rest);
+        var written = try self.stream.writeSlicesTimed(rest, timeout);
+        while (written >= rest[0].len) {
+            written -= rest[0].len;
+            rest = rest[1..];
+            if (rest.len == 0) return;
+        }
+        rest[0] = rest[0][written..];
+    }
+}
+
+fn prefetch(slices: []const []const u8) void {
+    var remaining = max_prefetch;
+    for (slices) |slice| {
+        const length = @min(slice.len, remaining);
+        var offset: usize = 0;
+        while (offset < length) : (offset += std.atomic.cache_line) {
+            @prefetch(slice.ptr + offset, .{});
+        }
+
+        remaining -= length;
+        if (remaining == 0) return;
+    }
 }

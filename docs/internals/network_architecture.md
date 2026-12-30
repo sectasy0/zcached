@@ -246,9 +246,18 @@ completion, even if the write was cancelled before.
 
 A shard's map holds one pointer per slot. It points to a
 [node](../../src/server/storage/node.zig): one allocation with the expiry, the key,
-and a short string value or an integer. Longer strings have an allocation of their
-own if that takes less memory after rounding to powers of two, and so do the
-contents of collections.
+and a short string value or an integer. Strings of 16 KiB or more have an allocation
+of their own, and so do shorter ones if that takes less memory after rounding to
+powers of two, and the contents of collections.
+
+Strings with their own allocation have a reference count, because a `GET` reply sends
+a value of 16 KiB or more directly from the node. The map holds one reference and each
+pending reply another, taken under the shard lock. While a reply holds one, a write to
+the key creates a new node instead of changing the text in place. The last holder frees
+the node, under the exclusive shard lock. Until then it counts as used memory, so near
+the memory limit a write can fail although it would fit after the reply was sent. What
+one connection can hold is limited like its other output by
+`.network.max_pending_response_bytes`.
 
 Each memory shard owns a debug allocator and an independent buddy pool. The pool
 uses `.memory.allocator_pool_size` bytes (default 512 KiB) for allocations from
@@ -417,9 +426,16 @@ kernel TCP receive buffer
 
 OUT
 command result
-  -> GET/MGET/KEYS owned copies under shard locks      [read-value copy]
+  -> MGET/KEYS owned copies under shard locks          [read-value copy]
   -> Deserializer.write(tx_accumulator) + append(0x03) [direct encode]
-  -> Stream.writeAll -> std.Io net_write
+  -> Stream.writeTimed -> std.Io net_write
+  -> kernel TCP send buffer                            [kernel boundary]
+
+GET
+stored value
+  -> below 16 KiB: Deserializer.write under shard lock [direct encode]
+  -> otherwise: reference to the node                  [no copy]
+  -> Stream.writeSlicesTimed(framing, values)          [one sendmsg for up to 64 parts]
   -> kernel TCP send buffer                            [kernel boundary]
 ```
 
@@ -444,13 +460,14 @@ In particular, this is **not** an end-to-end zero-copy design.
 | Fiber task arguments/results | Task argument bytes are copied into owned storage; a future result is copied out on await/cancel. | Pointer/slice arguments are shallow copies, not automatically duplicated payloads. |
 | Receive accumulation | The receive array length advances after a successful, size-checked read; growth may relocate existing bytes. | Connection-owned heap array; no extra copy of newly received bytes. |
 | Frame extraction | `items[start..request_end]` borrows the frame. | No frame-sized allocation or copy. |
-| Incomplete-tail compaction | `copyForwards` moves the unread suffix to offset zero. | Conditional in-place copy, only when tail capacity is insufficient for the next read. |
+| Incomplete-tail compaction | `@memmove` moves the unread suffix to offset zero. | Conditional in-place copy, only when tail capacity is insufficient for the next read. |
 | Protocol parsing | String/line slices borrow input; arrays/maps/sets allocate container storage in an arena. | Not a deep copy of every request value. |
 | Database `SET` | `Memory.put` routes through Fabric and copies the value; a new key is duplicated. | Each shard's allocator owns data independently of network buffers; compatible string overwrites reuse their storage. |
-| Database `GET` / `MGET` / `KEYS` | Values or keys are copied while holding the relevant shard read locks. | Command-owned snapshots; no storage-borrowed payload survives into network response encoding. |
+| Database `GET` | The value is encoded into the transmit array while holding the shard read lock. A string of 16 KiB or more is referenced instead, except with TLS, with payload logging, and on Windows. | No intermediate copy; a referenced value stays allocated until its reply was sent or given up. |
+| Database `MGET` / `KEYS` | Values or keys are copied while holding the relevant shard read locks. | Command-owned snapshots; no storage-borrowed payload survives into network response encoding. |
 | Response encoding | The shared encoder appends scalars, strings, and compound elements directly to the TX array. | One-pass encoding; no repeated concatenation of growing prefixes or separate response-sized staging allocation. |
 | Transmit accumulation | Encoded bytes and delimiters are already in the transmit array. | Connection-owned heap array; growth may relocate its allocation. |
-| Plaintext transmission | `writeAll` passes successive slices to the backend until all bytes are accepted. | No additional full-response application staging buffer. |
+| Plaintext transmission | Successive slices are passed to the backend until all bytes are accepted. Referenced values are first prefetched, because the kernel copies uncached memory slowly. | No additional full-response application staging buffer. |
 | TLS receive | Ciphertext is read into a 16 KiB local buffer, copied into an input memory BIO, then decrypted into the caller's buffer. | Additional TLS staging/BIO storage; see the TLS diagram. |
 | TLS transmission | OpenSSL encodes records into an output BIO; `BIO_read` copies them into a 16 KiB local buffer before socket writes. | Additional record staging; not direct fd-based TLS. |
 | Request/response logging | The connection task escapes at most the first 4 KiB of a payload directly into the log queue. | No allocation per record and no full payload copy; formatting runs under the logger mutex. |
@@ -645,8 +662,9 @@ The following points are important when interpreting the architecture:
    [protocol/frame.zig](../../src/protocol/frame.zig), which skips bulk-string
    payloads, so values may contain any byte including the delimiter `0x03`.
    After a malformed frame, scanning resumes behind the next `0x03`.
-2. **Network reads use owned snapshots.** `GET`/`MGET` copy values and `KEYS`
-   copies keys under the storage read lock before encoding. `SIZEOF` inspects
+2. **Network reads use snapshots.** `GET` encodes the value under the storage read
+   lock or takes a reference that keeps it unchanged. `MGET` copies values and `KEYS`
+   copies keys under that lock before encoding. `SIZEOF` inspects
    the value while locked. Low-level `Memory.get`/`keys` remain borrowed APIs
    for callers that control storage lifetime; they are not used for network
    response payloads. Multi-key reads are not transactional snapshots.
