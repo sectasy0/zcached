@@ -624,6 +624,33 @@ test "timed socket operations run without extra fibers and honor their deadline"
     try std.testing.expectEqual(@as(usize, 0), backend.scheduler.deadlines.items.len);
 }
 
+test "reads after a short read see later bytes, deadlines, and the end of the stream" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
+    var connection = try Connection.open(io, .{ .ip4 = .loopback(0) });
+    defer connection.close(io);
+
+    var bytes: [8]u8 = undefined;
+    var buffers = [_][]u8{&bytes};
+    const read: Io.Operation = .{ .net_read = .{ .socket_handle = connection.peer.socket.handle, .data = &buffers } };
+    var writer = connection.client.writer(io, &.{});
+    for (0..3) |_| {
+        // The second message may arrive before or after the first one was read.
+        try writer.interface.writeAll("abc");
+        try std.testing.expectEqual(3, (try (try io.operateTimeout(read, timeoutMilliseconds(1000))).net_read).data_len);
+        try writer.interface.writeAll("de");
+        try std.testing.expectEqual(2, (try (try io.operateTimeout(read, timeoutMilliseconds(1000))).net_read).data_len);
+        try std.testing.expectError(error.Timeout, io.operateTimeout(read, timeoutMilliseconds(5)));
+        try std.testing.expectError(error.Timeout, io.operateTimeout(read, timeoutMilliseconds(0)));
+    }
+    try writer.interface.writeAll("f");
+    try std.testing.expectEqual(1, (try (try io.operateTimeout(read, timeoutMilliseconds(1000))).net_read).data_len);
+    try connection.client.shutdown(io, .send);
+    try std.testing.expectEqual(0, (try (try io.operateTimeout(read, timeoutMilliseconds(1000))).net_read).data_len);
+}
+
 test "canceling a timed read leaves the socket usable" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);

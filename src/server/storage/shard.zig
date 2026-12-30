@@ -3,6 +3,7 @@ const std = @import("std");
 const sync = @import("sync");
 const runtime_io = @import("runtime_io");
 const types = @import("../../protocol/types.zig");
+pub const Node = @import("node.zig");
 
 const Shard = @This();
 const PoolAllocator = @import("pool_allocator.zig").PoolAllocator;
@@ -75,7 +76,99 @@ pub const KeyContext = struct {
     }
 };
 
-pub const Map = std.HashMap([]const u8, Entry, KeyContext, std.hash_map.default_max_load_percentage);
+/// Nodes by key. A slot takes only a pointer, because up to 60% of the slots are empty.
+pub const Map = struct {
+    allocator: std.mem.Allocator,
+    ctx: KeyContext,
+    nodes: Nodes = .empty,
+
+    const Nodes = std.HashMapUnmanaged(*Node, void, NodeContext, std.hash_map.default_max_load_percentage);
+
+    const NodeContext = struct {
+        keys: KeyContext,
+
+        pub fn hash(self: NodeContext, node: *Node) u64 {
+            return self.keys.hash(node.key());
+        }
+
+        pub fn eql(self: NodeContext, a: *Node, b: *Node) bool {
+            return self.keys.eql(a.key(), b.key());
+        }
+    };
+
+    /// Finds nodes by the bytes of their key.
+    const Lookup = struct {
+        keys: KeyContext,
+
+        pub fn hash(self: Lookup, key: []const u8) u64 {
+            return self.keys.hash(key);
+        }
+
+        pub fn eql(self: Lookup, key: []const u8, node: *Node) bool {
+            return self.keys.eql(key, node.key());
+        }
+    };
+
+    pub const Iterator = struct {
+        inner: Nodes.KeyIterator,
+
+        pub fn next(self: *Iterator) ?*Node {
+            return (self.inner.next() orelse return null).*;
+        }
+    };
+
+    fn nodeContext(self: *const Map) NodeContext {
+        return .{ .keys = self.ctx };
+    }
+
+    pub fn deinit(self: *Map) void {
+        self.nodes.deinit(self.allocator);
+    }
+
+    pub fn count(self: *const Map) u32 {
+        return self.nodes.count();
+    }
+
+    pub fn capacity(self: *const Map) u32 {
+        return self.nodes.capacity();
+    }
+
+    pub fn iterator(self: *const Map) Iterator {
+        return .{ .inner = self.nodes.keyIterator() };
+    }
+
+    /// The node stays valid until the key is removed or gets another value.
+    pub fn find(self: *const Map, key: []const u8) ?*Node {
+        return self.nodes.getKeyAdapted(key, Lookup{ .keys = self.ctx });
+    }
+
+    pub fn get(self: *const Map, key: []const u8) ?Entry {
+        const node = self.find(key) orelse return null;
+        return .{ .value = node.value(), .expired_at = node.expired_at };
+    }
+
+    pub fn contains(self: *const Map, key: []const u8) bool {
+        return self.find(key) != null;
+    }
+
+    pub fn ensureUnusedCapacity(self: *Map, additional: u32) !void {
+        try self.nodes.ensureUnusedCapacityContext(self.allocator, additional, self.nodeContext());
+    }
+
+    /// Returns the slot that points to the node of `key`.
+    fn slot(self: *const Map, key: []const u8) ?**Node {
+        return self.nodes.getKeyPtrAdapted(key, Lookup{ .keys = self.ctx });
+    }
+
+    /// Adds a node whose key is absent, in reserved capacity.
+    fn insertAssumeCapacity(self: *Map, node: *Node) void {
+        self.nodes.putAssumeCapacityNoClobberContext(node, {}, self.nodeContext());
+    }
+
+    fn rehash(self: *Map) void {
+        self.nodes.rehash(self.nodeContext());
+    }
+};
 
 map: Map,
 /// Capacity requested at startup; the map does not shrink below it.
@@ -123,9 +216,9 @@ pub fn init(
     errdefer self.pool.deinit();
     var seed: u64 = undefined;
     runtime_io.get().random(std.mem.asBytes(&seed));
-    self.map = Map.initContext(self.allocator(), .{ .seed = seed });
+    self.map = .{ .allocator = self.allocator(), .ctx = .{ .seed = seed } };
     errdefer self.map.deinit();
-    try self.map.ensureTotalCapacity(capacity);
+    try self.map.ensureUnusedCapacity(capacity);
 }
 
 /// Caller holds this shard's exclusive lock.
@@ -182,40 +275,31 @@ fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_add
 
 pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
     if (entry.value == .err) return error.InvalidValue;
-    if (self.map.getPtr(key)) |stored| {
-        const old: ?[]const u8 = switch (stored.value) {
-            .str, .sstr => |bytes| bytes,
-            else => null,
-        };
-        const incoming: ?[]const u8 = switch (entry.value) {
-            .str, .sstr => |bytes| bytes,
-            else => null,
-        };
-        if (old != null and incoming != null and
-            std.meta.activeTag(stored.value) == std.meta.activeTag(entry.value) and
-            old.?.len == incoming.?.len)
-        {
-            @memmove(@constCast(old.?), incoming.?);
-            self.setExpiry(stored, entry.expired_at);
-            return;
-        }
-        var value = types.ztype_copy(entry.value, self.allocator()) catch |err| return classifyAllocation(self, err);
-        errdefer types.ztype_free(&value, self.allocator());
-        types.ztype_free(&stored.value, self.allocator());
-        stored.value = value;
-        self.setExpiry(stored, entry.expired_at);
+    const slot = self.map.slot(key);
+    if (slot) |stored| if (stored.*.overwrite(entry.value)) {
+        self.setExpiry(stored.*, entry.expired_at);
+        return;
+    };
+
+    const node = Node.create(self.allocator(), key, entry.value, entry.expired_at) catch |err|
+        return classifyAllocation(self, err);
+    if (slot) |stored| {
+        self.replace(stored, node);
         return;
     }
 
-    const shard_allocator = self.allocator();
-    var value = types.ztype_copy(entry.value, shard_allocator) catch |err| return classifyAllocation(self, err);
-    errdefer types.ztype_free(&value, shard_allocator);
-    const owned_key = shard_allocator.dupe(u8, key) catch |err| return classifyAllocation(self, err);
-    errdefer shard_allocator.free(owned_key);
-
+    errdefer node.destroy(self.allocator());
     self.map.ensureUnusedCapacity(1) catch |err| return classifyAllocation(self, err);
-    self.map.putAssumeCapacityNoClobber(owned_key, .{ .value = value, .expired_at = entry.expired_at });
+    self.map.insertAssumeCapacity(node);
     self.trackExpiry(entry.expired_at);
+}
+
+fn replace(self: *Shard, slot: **Node, node: *Node) void {
+    const old = slot.*;
+    slot.* = node;
+    if (old.expired_at != 0) self.expiring -= 1;
+    self.trackExpiry(node.expired_at);
+    old.destroy(self.allocator());
 }
 
 fn trackExpiry(self: *Shard, deadline: i64) void {
@@ -224,32 +308,30 @@ fn trackExpiry(self: *Shard, deadline: i64) void {
     self.next_expiry = @min(self.next_expiry, deadline);
 }
 
-pub fn setExpiry(self: *Shard, entry: *Entry, deadline: i64) void {
-    if (entry.expired_at != 0) self.expiring -= 1;
-    entry.expired_at = deadline;
+pub fn setExpiry(self: *Shard, node: *Node, deadline: i64) void {
+    if (node.expired_at != 0) self.expiring -= 1;
+    node.expired_at = deadline;
     self.trackExpiry(deadline);
 }
 
-/// Installs an already-owned key/value without allocating. Caller must reserve
-/// capacity and hold the exclusive shard lock.
-pub fn installOwned(self: *Shard, key: []u8, entry: Entry) void {
-    if (self.map.getPtr(key)) |stored| {
-        self.allocator().free(key);
-        types.ztype_free(&stored.value, self.allocator());
-        stored.value = entry.value;
-        self.setExpiry(stored, entry.expired_at);
+/// Installs a node created with this shard's allocator. Does not allocate: the caller
+/// must reserve capacity for a new key, and hold the exclusive shard lock.
+pub fn install(self: *Shard, node: *Node) void {
+    if (self.map.slot(node.key())) |slot| {
+        self.replace(slot, node);
         return;
     }
-    self.map.putAssumeCapacityNoClobber(key, entry);
-    self.trackExpiry(entry.expired_at);
+    self.map.insertAssumeCapacity(node);
+    self.trackExpiry(node.expired_at);
 }
 
-/// Caller holds this shard's exclusive lock. Invalidates pointers into the map.
+/// Caller holds this shard's exclusive lock. Invalidates the node of `key`.
 pub fn delete(self: *Shard, key: []const u8) bool {
-    var entry = self.map.fetchRemove(key) orelse return false;
-    if (entry.value.expired_at != 0) self.expiring -= 1;
-    self.allocator().free(entry.key);
-    types.ztype_free(&entry.value.value, self.allocator());
+    const slot = self.map.slot(key) orelse return false;
+    const node = slot.*;
+    self.map.nodes.removeByPtr(slot);
+    if (node.expired_at != 0) self.expiring -= 1;
+    node.destroy(self.allocator());
     self.removals += 1;
     self.rebuildIfSparse();
     return true;
@@ -263,19 +345,18 @@ pub fn purgeExpired(self: *Shard, now: i64) usize {
     var purged: usize = 0;
     var remaining = self.expiring;
     var next_expiry: i64 = std.math.maxInt(i64);
-    var iter = self.map.iterator();
+    var slots = self.map.nodes.keyIterator();
     while (remaining != 0) {
-        const entry = iter.next() orelse break;
-        const deadline = entry.value_ptr.expired_at;
-        if (deadline == 0) continue;
+        const slot = slots.next() orelse break;
+        const node = slot.*;
+        if (node.expired_at == 0) continue;
         remaining -= 1;
-        if (deadline > now) {
-            next_expiry = @min(next_expiry, deadline);
+        if (node.expired_at > now) {
+            next_expiry = @min(next_expiry, node.expired_at);
             continue;
         }
-        self.allocator().free(entry.key_ptr.*);
-        types.ztype_free(&entry.value_ptr.value, self.allocator());
-        self.map.removeByPtr(entry.key_ptr);
+        self.map.nodes.removeByPtr(slot);
+        node.destroy(self.allocator());
         purged += 1;
     }
     self.expiring -= purged;
@@ -302,10 +383,10 @@ pub fn shrinkMap(self: *Shard) bool {
     const slots = @as(u64, wanted) * 100 / std.hash_map.default_max_load_percentage + 1;
     if (std.math.ceilPowerOfTwoAssert(u64, slots) * 2 > self.map.capacity()) return false;
 
-    var smaller = Map.initContext(self.map.allocator, self.map.ctx);
-    smaller.ensureTotalCapacity(wanted) catch return false;
+    var smaller: Map = .{ .allocator = self.map.allocator, .ctx = self.map.ctx };
+    smaller.ensureUnusedCapacity(wanted) catch return false;
     var iter = self.map.iterator();
-    while (iter.next()) |entry| smaller.putAssumeCapacityNoClobber(entry.key_ptr.*, entry.value_ptr.*);
+    while (iter.next()) |node| smaller.insertAssumeCapacity(node);
     self.map.deinit();
     self.map = smaller;
     return true;
@@ -315,12 +396,9 @@ pub fn shrinkMap(self: *Shard) bool {
 pub fn flush(self: *Shard) void {
     const shard_allocator = self.allocator();
     var iter = self.map.iterator();
-    while (iter.next()) |entry| {
-        shard_allocator.free(entry.key_ptr.*);
-        types.ztype_free(&entry.value_ptr.value, shard_allocator);
-    }
+    while (iter.next()) |node| node.destroy(shard_allocator);
 
-    self.map.clearRetainingCapacity();
+    self.map.nodes.clearRetainingCapacity();
     self.expiring = 0;
     self.next_expiry = std.math.maxInt(i64);
     self.removals = 0;

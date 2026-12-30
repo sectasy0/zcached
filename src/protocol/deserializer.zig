@@ -112,9 +112,14 @@ pub const Deserializer = struct {
     pub fn write(output: *std.array_list.Managed(u8), input: types.ZType) anyerror!void {
         switch (input) {
             .str => |text| {
-                try output.print("${d}\r\n", .{text.len});
-                try output.appendSlice(text);
-                try output.appendSlice("\r\n");
+                var digits: [20]u8 = undefined;
+                const length = digits[0..std.fmt.printInt(&digits, text.len, 10, .lower, .{})];
+                try output.ensureUnusedCapacity(5 + length.len + text.len);
+                output.appendAssumeCapacity('$');
+                output.appendSliceAssumeCapacity(length);
+                output.appendSliceAssumeCapacity("\r\n");
+                output.appendSliceAssumeCapacity(text);
+                output.appendSliceAssumeCapacity("\r\n");
             },
             .sstr => |text| {
                 if (!fitsSimpleString(text)) return write(output, .{ .str = text });

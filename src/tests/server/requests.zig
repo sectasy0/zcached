@@ -195,6 +195,33 @@ test "metrics include every command of a pipeline, also for an INFO inside it" {
     try std.testing.expectEqual(@as(usize, 2), fixture.metrics.command_errors_total.load(.monotonic));
 }
 
+test "GET gives the same reply in every encoding and split" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    try fixture.memory.?.put("key", .{ .str = "value" });
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, fixture.context());
+    defer processor.deinit();
+
+    const plain = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03";
+    const other = "*2\r\n$3\r\nget\r\n$03\r\nkey\r\n\x03";
+    const reply = "$5\r\nvalue\r\n\x03";
+    const input = plain ++ other ++ plain;
+    for (0..input.len) |split| {
+        try connection.accumulator.appendSlice(input[0..split]);
+        _ = connection.hasPendingFrame();
+        processor.deframe(&connection);
+        try connection.accumulator.appendSlice(input[split..]);
+        processor.deframe(&connection);
+        try std.testing.expectEqualStrings(reply ++ reply ++ reply, connection.tx_accumulator.items);
+        try std.testing.expect(!connection.hasUnread());
+        connection.tx_accumulator.clearRetainingCapacity();
+    }
+}
+
 test "requests are journaled as received and replayed to the same state" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
@@ -744,4 +771,18 @@ test "a large request does not pin parser memory" {
     for (0..count) |_| try request.appendSlice(":1\r\n");
     processor.process(&connection, request.items);
     try std.testing.expect(processor.protocol.serializer.arena.queryCapacity() <= 64 * 1024);
+}
+
+test "metrics add up the counts of all threads" {
+    const Metrics = @import("../../server/metrics.zig");
+    const Adder = struct {
+        fn run(counter: *Metrics.Counter) void {
+            for (0..1000) |_| counter.add(3);
+        }
+    };
+    var counter: Metrics.Counter = .{};
+    var threads: [40]std.Thread = undefined;
+    for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Adder.run, .{&counter});
+    for (threads) |thread| thread.join();
+    try std.testing.expectEqual(@as(usize, 40 * 3000), counter.load(.monotonic));
 }

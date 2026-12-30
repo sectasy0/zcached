@@ -85,7 +85,7 @@ test "rapid cancellation generations never deliver an old watch" {
     try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
 }
 
-test "deferred rearm is submitted by wait and can be canceled first" {
+test "a registration can be canceled before wait submits it" {
     var reactor = try init(std.testing.allocator);
     defer reactor.deinit();
     const fds = try testPipe();
@@ -100,7 +100,7 @@ test "deferred rearm is submitted by wait and can be canceled first" {
     var byte: [1]u8 = undefined;
     try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
 
-    try reactor.rearm(key);
+    try reactor.arm(key);
     try reactor.disarm(key);
     try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
 

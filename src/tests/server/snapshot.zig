@@ -51,9 +51,9 @@ test "snapshots restore live deadlines and skip expired records" {
     var iter = memory.iterator();
     defer iter.deinit();
     while (iter.next()) |entry| {
-        if (!std.mem.eql(u8, entry.key_ptr.*, "live")) continue;
+        if (!std.mem.eql(u8, entry.key, "live")) continue;
         try std.testing.expectEqual(deadline, entry.expired_at);
-        try std.testing.expectEqual(@as(i64, 42), entry.value_ptr.int);
+        try std.testing.expectEqual(@as(i64, 42), entry.value.int);
         return;
     }
     return error.MissingKey;

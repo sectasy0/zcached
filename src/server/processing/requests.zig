@@ -59,11 +59,20 @@ pub fn deframe(self: *Processor, connection: *Connection) void {
 fn deframeUncommitted(self: *Processor, connection: *Connection) void {
     const watermark = self.context.config.network.max_pending_response_bytes;
     const max_commands = self.context.config.network.max_pipeline_commands;
+    // GET is the most frequent command. It needs no parsed values unless the request
+    // must be authorized or logged.
+    const plain_gets = !self.context.config.auth.enabled and !self.context.config.log_network_payloads;
     var processed: usize = 0;
 
     while ((watermark == 0 or connection.tx_accumulator.items.len < watermark) and
         (max_commands == 0 or processed < max_commands))
     {
+        if (plain_gets) if (connection.takePlainGet()) |key| {
+            self.cmd_handler.unreported.commands += 1;
+            self.processGet(connection, key);
+            processed += 1;
+            continue;
+        };
         if (connection.hasForeignInput()) {
             self.sendError(connection, error.Unprocessable);
             connection.discardInput();
@@ -139,7 +148,12 @@ fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) 
     }
 
     if (isGetCommand(command_set)) {
-        self.processGet(connection, command_set, max_response);
+        const args = command_set.items[1..];
+        if (args.len != 1) {
+            self.failCommand(connection, error.InvalidCommand);
+        } else if (args[0] != .str) {
+            self.failCommand(connection, error.KeyNotString);
+        } else self.processGet(connection, args[0].str);
         return;
     }
 
@@ -235,28 +249,14 @@ fn sendSimple(self: *Processor, connection: *Connection, text: []const u8) void 
 
 /// Handles GET through storage's read-locked value callback to serialize directly to output.
 /// Rolls back partial output before reporting lookup, serialization, or terminator errors.
-fn processGet(
-    self: *Processor,
-    connection: *Connection,
-    command_set: *const std.array_list.Managed(ZType),
-    max_response: usize,
-) void {
+fn processGet(self: *Processor, connection: *Connection, key: []const u8) void {
     const output_start = connection.tx_accumulator.items.len;
-    if (command_set.items.len != 2) {
-        self.failCommand(connection, error.InvalidCommand);
-        return;
-    }
-    if (command_set.items[1] != .str) {
-        self.failCommand(connection, error.KeyNotString);
-        return;
-    }
-
     var limited_output: LimitedOutput = .{
         .output = &connection.tx_accumulator,
-        .max_response = max_response,
+        .max_response = self.context.config.network.max_response_bytes,
     };
     self.context.resources.memory.withValue(
-        command_set.items[1].str,
+        key,
         &limited_output,
         appendSerializedValue,
     ) catch |err| {

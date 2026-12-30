@@ -160,9 +160,20 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.T
         .controllen = @intCast(operation.control.len),
         .flags = 0,
     };
+    const fiber = self.scheduler.current;
+    if (fiber.drained == operation.socket_handle) {
+        fiber.drained = null;
+        try parkSocket(self, .{ .fd = operation.socket_handle, .interest = .read }, deadline);
+    }
+    var wanted: usize = 0;
+    for (buffers[0..count]) |buffer| wanted += buffer.len;
     while (true) {
         try Scheduler.checkCancel(self);
-        const result = posix.system.recvmsg(operation.socket_handle, &message, 0);
+        const result = if (count == 1 and operation.control.len == 0)
+            posix.system.recvfrom(operation.socket_handle, buffers[0].base, buffers[0].len, 0, null, null)
+        else
+            posix.system.recvmsg(operation.socket_handle, &message, 0);
+        if (result > 0 and @as(usize, @intCast(result)) < wanted) fiber.drained = operation.socket_handle;
         switch (posix.errno(result)) {
             .SUCCESS => return .{ .data_len = @intCast(result), .control_len = @intCast(message.controllen), .control_truncated = message.flags & posix.MSG.CTRUNC != 0 },
             .INTR => continue,
@@ -215,7 +226,10 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io
     };
     while (true) {
         try Scheduler.checkCancel(self);
-        const result = posix.system.sendmsg(operation.socket_handle, &message, posix.MSG.NOSIGNAL);
+        const result = if (count == 1 and operation.control.len == 0)
+            posix.system.sendto(operation.socket_handle, buffers[0].base, buffers[0].len, posix.MSG.NOSIGNAL, null, 0)
+        else
+            posix.system.sendmsg(operation.socket_handle, &message, posix.MSG.NOSIGNAL);
         switch (posix.errno(result)) {
             .SUCCESS => return @intCast(result),
             .INTR => continue,

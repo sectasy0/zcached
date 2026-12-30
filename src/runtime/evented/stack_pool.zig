@@ -91,6 +91,10 @@ pub fn allocateStack(stack_size: usize) ![]align(16) u8 {
     if (std.posix.errno(std.posix.system.mprotect(@ptrCast(@alignCast(memory)), guard, .{})) != .SUCCESS) {
         return error.StackGuardFailed;
     }
+    // A fiber uses a few KiB of its stack. A huge page would commit 2 MiB for that.
+    if (builtin.os.tag == .linux) {
+        _ = std.os.linux.madvise(memory, stack_size + guard, std.os.linux.MADV.NOHUGEPAGE);
+    }
     return @alignCast(memory[guard .. guard + stack_size]);
 }
 

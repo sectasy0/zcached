@@ -334,114 +334,13 @@ long workloads can continue after profiling stops. The benchmark runs GET,
 SET, then mixed: select the corresponding active time interval in Instruments
 rather than treating the entire trace as a GET-only profile. In Call Tree,
 enable **Separate by Thread** and **Invert Call Tree**; initially leave system
-libraries visible to see `recvmsg`, `sendmsg`, and `kevent`. Profiler overhead
+libraries visible to see `recvfrom`, `sendto`, and `kevent`. Profiler overhead
 can affect throughput, so compare clean benchmark runs separately.
 
 ### Benchmark results
 
-Measured on 2026-12-30 with a 1.0.0 development build on a MacBook Air (Apple M2,
-8 cores, 24 GiB, no fan), macOS 27.0.1, Zig 0.17.1, ReleaseFast client and server.
-Unless stated otherwise: localhost TCP, 8 server workers, 32 clients, 20-byte
-values, TLS off, payload logging off, `.memory = .{ .limit = 0 }`, AOF `.no`.
-
-Throughput and latency are medians of five runs in random order, 426 million
-operations in total. Each run used a new server and an excluded warmup, and started
-once at least 78% of the CPU was idle. The load generator uses the same CPU, so the
-numbers describe client and server together. The fastest and slowest run differ by at
-most 20% of the median in 43 of the 57 measured cases, and by up to 54% in the others.
-
-**Throughput in operations per second**
-
-| Workload | Value | Pipeline 1 | Pipeline 16 | Pipeline 64 |
-| --- | ---: | ---: | ---: | ---: |
-| GET | 20 B | 199 k | 2.45 M | 7.40 M |
-| SET | 20 B | 199 k | 2.52 M | 7.90 M |
-| Mixed | 20 B | 195 k | 2.41 M | 8.10 M |
-| GET | 1 KiB | 201 k | 2.32 M | 5.95 M |
-| SET | 1 KiB | 201 k | 2.21 M | 4.08 M |
-| Mixed | 1 KiB | 200 k | 2.32 M | 6.01 M |
-| GET | 16 KiB | 169 k | 628 k | 727 k |
-| SET | 16 KiB | 170 k | 518 k | 509 k |
-| Mixed | 16 KiB | 168 k | 622 k | 657 k |
-
-For 20-byte values the server spends 18.5, 1.3, and 0.5 µs of CPU time per
-operation at these depths. Deeper pipelines help small values most: with 16 KiB
-values, copying the data dominates.
-
-**Latency of a whole batch in milliseconds, P50 / P99**
-
-| Workload | Value | Pipeline 1 | Pipeline 16 | Pipeline 64 |
-| --- | ---: | ---: | ---: | ---: |
-| GET | 20 B | 0.10 / 1.05 | 0.09 / 1.40 | 0.15 / 1.52 |
-| SET | 20 B | 0.10 / 1.08 | 0.09 / 1.74 | 0.17 / 1.50 |
-| Mixed | 20 B | 0.10 / 1.15 | 0.09 / 1.67 | 0.15 / 1.58 |
-| GET | 1 KiB | 0.10 / 1.03 | 0.11 / 1.75 | 0.20 / 2.61 |
-| SET | 1 KiB | 0.10 / 0.98 | 0.10 / 1.91 | 0.31 / 3.05 |
-| Mixed | 1 KiB | 0.10 / 1.06 | 0.10 / 1.62 | 0.19 / 2.58 |
-| GET | 16 KiB | 0.13 / 1.17 | 0.34 / 7.82 | 0.93 / 42.5 |
-| SET | 16 KiB | 0.13 / 1.00 | 0.86 / 4.20 | 2.67 / 30.7 |
-| Mixed | 16 KiB | 0.14 / 1.09 | 0.59 / 4.07 | 1.32 / 34.0 |
-
-A batch at depth 64 with 16 KiB values carries 1 MiB. Depth 16 reaches at
-least 86% of that throughput with a P99 that is 5 to 8 times lower.
-
-**Clients and workers: operations per second at pipeline 16**
-
-| Setup | GET | SET | Mixed |
-| --- | ---: | ---: | ---: |
-| 8 workers, 1 client | 572 k | 559 k | 558 k |
-| 8 workers, 8 clients | 1.77 M | 1.89 M | 1.87 M |
-| 8 workers, 32 clients | 2.45 M | 2.52 M | 2.41 M |
-| 8 workers, 128 clients | 2.37 M | 2.36 M | 2.42 M |
-| 4 workers, 32 clients | 2.15 M | 2.18 M | 2.29 M |
-| 2 workers, 32 clients | 2.09 M | 1.91 M | 1.97 M |
-| 1 worker, 32 clients | 1.53 M | 1.58 M | 1.67 M |
-
-**AOF strategies: SET operations per second and batch P99**
-
-| Strategy | Pipeline 1 | Pipeline 16 | Pipeline 64 | P99 ms, 1 | P99 ms, 16 | P99 ms, 64 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `.no` | 201 k | 2.33 M | 7.86 M | 1.04 | 1.41 | 1.26 |
-| `.everysec` | 197 k | 1.74 M | 2.60 M | 1.04 | 1.57 | 3.76 |
-| `.auto` | 200 k | 1.62 M | 2.57 M | 1.02 | 1.85 | 3.31 |
-| `.always` | 5.5 k | 86.5 k | 352 k | 8.17 | 7.99 | 7.59 |
-
-`.always` waits for the drive, which takes about 6 ms per sync here, and shares each
-sync between clients: about 16, 256, and 1000 commands per sync at these depths.
-
-**System calls per operation, server process**
-
-| Workload | Pipeline 1 | Pipeline 16 | Pipeline 64 |
-| --- | ---: | ---: | ---: |
-| GET, SET, and mixed; AOF `.no` | 4.40 | 0.28 | 0.069 |
-| SET, AOF `.everysec` | 4.42 | 0.33 | 0.29 |
-| SET, AOF `.auto` | 4.42 | 0.40 | 0.30 |
-| SET, AOF `.always` | 7.56 | 0.51 | 0.20 |
-
-These are medians of three runs of the kernel's own counter for the process. Without
-pipelining, an operation takes about 1.95 `recvmsg` (half of them find no data yet),
-1.00 `sendmsg`, and 1.53 `kevent` calls.
-
-**Memory, physical footprint of the server process**
-
-| State | Memory |
-| --- | ---: |
-| Idle, 8 workers | 4.4 MiB |
-| Each connection, before its first request | 19 KiB |
-| Each connection, after its first request | 27 KiB |
-| Each key with a 20-byte value | 246 to 316 B |
-| Each key with a 1 KiB value | 1217 to 1256 B |
-| Each key with a 16 KiB value | 16.4 KiB |
-| 1,000,000 keys with 20-byte values | 306 MiB |
-| The same server after `FLUSH` | 128 MiB |
-| Peak, 32 clients, 20-byte values, pipeline 16 | 5.7 MiB |
-| Peak, 32 clients, 16 KiB values, pipeline 64 | 41 MiB |
-
-These are medians of three new servers, with 10-byte keys. The cost of a small key
-depends on how full the hash tables are, because they grow by doubling. Memory freed
-by `FLUSH` is partly kept for new keys. With `.everysec`, records wait in memory for
-up to a second: loading 100,000 values of 1 KiB at full speed peaked at 235 MiB
-instead of 120 MiB.
+Measured results, and a comparison with memcached, Redis, and Valkey, are in
+[benchmarking.md](docs/benchmarking.md#benchmark-results).
 
 ## Project Layout
 - `src/runtime/`: shared I/O, filesystem, and synchronization adapters.
@@ -510,7 +409,7 @@ trusted source before trusting the individual archive hashes.
 - For supported operating systems and build requirements, see
   [platforms.md](docs/platforms.md).
 - For pre-1.0 to 1.0 migration, see [migration.md](docs/migration.md).
-- For benchmark methodology and regression limits, see
+- For benchmark results, methodology, and regression limits, see
   [benchmarking.md](docs/benchmarking.md).
 - For the 1.0.0 development roadmap, see the [roadmap](docs/roadmap.md).
 - For compatibility guarantees, see the

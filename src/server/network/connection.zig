@@ -118,7 +118,11 @@ pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
         self.read_chunk;
 
     if (self.receive_start > 0 and self.accumulator.capacity - self.accumulator.items.len < read_capacity) {
-        std.mem.copyForwards(u8, self.accumulator.items, self.accumulator.items[self.receive_start..]);
+        std.mem.copyForwards(
+            u8,
+            self.accumulator.items,
+            self.accumulator.items[self.receive_start..],
+        );
         self.accumulator.shrinkRetainingCapacity(pending_len);
         self.receive_start = 0;
     }
@@ -131,9 +135,13 @@ pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
     if (read_size == 0) return error.ConnectionClosed;
 
     if (read_size > remaining) return error.MessageTooLarge;
+
     self.accumulator.items.len += read_size;
     if (read_size == self.read_chunk) {
-        self.read_chunk = @min(self.read_chunk * 2, @max(max_read_chunk, self.initial_buffer));
+        self.read_chunk = @min(
+            self.read_chunk * 2,
+            @max(max_read_chunk, self.initial_buffer),
+        );
     }
 
     // The processor consumes complete frames before the next read.
@@ -143,7 +151,10 @@ pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
 /// Like `readPendingTimed`, but releases oversized buffers while the client is quiet.
 pub fn readPendingQuiet(self: *Self, max_size: usize, timeout: std.Io.Timeout) !void {
     if (self.hasExcessCapacity()) {
-        const quiet = socket.earlier(timeout, socket.deadline(self.stream.io, quiet_ms));
+        const quiet = socket.earlier(
+            timeout,
+            socket.deadline(self.stream.io, quiet_ms),
+        );
         if (self.readPendingTimed(max_size, quiet)) |_| return else |err| {
             if (err != error.Timeout) return err;
             self.releaseExcessCapacity();
@@ -167,12 +178,18 @@ fn hasExcessCapacity(self: *const Self) bool {
 fn releaseExcessCapacity(self: *Self) void {
     const unread = self.accumulator.items.len - self.receive_start;
     if (self.accumulator.capacity - unread > self.quietCapacity()) {
-        std.mem.copyForwards(u8, self.accumulator.items, self.accumulator.items[self.receive_start..]);
+        std.mem.copyForwards(
+            u8,
+            self.accumulator.items,
+            self.accumulator.items[self.receive_start..],
+        );
         self.receive_start = 0;
         self.accumulator.shrinkAndFree(unread);
     }
-    if (self.tx_accumulator.capacity - self.tx_accumulator.items.len > self.quietCapacity())
+
+    if (self.tx_accumulator.capacity - self.tx_accumulator.items.len > self.quietCapacity()) {
         self.tx_accumulator.shrinkAndFree(self.tx_accumulator.items.len);
+    }
 }
 
 /// Reports whether the next frame cannot be a request because no value starts
@@ -195,6 +212,10 @@ pub fn discardInput(self: *Self) void {
 
 /// Reports whether at least one complete request frame remains unread.
 pub fn hasPendingFrame(self: *Self) bool {
+    if (frame.plainGet(self.accumulator.items[self.receive_start..]) != null) {
+        return true;
+    }
+
     return self.scanner.scan(self.accumulator.items[self.receive_start..]) != null;
 }
 
@@ -208,9 +229,21 @@ pub fn takeFrame(self: *Self) ?[]u8 {
     return unread[0..length];
 }
 
+/// Returns the key if the next frame is a plain GET, and marks the frame consumed.
+/// The key stays valid as long as the result of `takeFrame`.
+pub fn takePlainGet(self: *Self) ?[]const u8 {
+    const get = frame.plainGet(self.accumulator.items[self.receive_start..]) orelse {
+        return null;
+    };
+    self.receive_start += get.length;
+    self.scanner = .{};
+    return get.key;
+}
+
 /// Empties the receive buffer once every buffered byte has been consumed.
 pub fn releaseConsumed(self: *Self) void {
     if (self.receive_start != self.accumulator.items.len) return;
+
     self.accumulator.clearRetainingCapacity();
     self.receive_start = 0;
 }
@@ -229,7 +262,10 @@ pub fn writePending(self: *Self) !void {
 pub fn writePendingTimed(self: *Self, timeout: std.Io.Timeout) !void {
     var written: usize = 0;
     while (written < self.tx_accumulator.items.len) {
-        written += try self.stream.writeTimed(self.tx_accumulator.items[written..], timeout);
+        written += try self.stream.writeTimed(
+            self.tx_accumulator.items[written..],
+            timeout,
+        );
     }
     self.tx_accumulator.clearRetainingCapacity();
 }

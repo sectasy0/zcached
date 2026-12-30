@@ -143,12 +143,12 @@ fn writeShard(self: *Capture, shard: *Shard) !void {
     var iterator = shard.map.iterator();
     var visited: usize = 0;
     try self.checkDeadline();
-    while (iterator.next()) |entry| {
+    while (iterator.next()) |node| {
         visited += 1;
         if (visited % 256 == 0) try self.checkDeadline();
-        if (entry.value_ptr.isExpired(now)) continue;
+        if (node.isExpired(now)) continue;
         const start = self.buffer.items.len;
-        try self.encode(self.buffer, entry.key_ptr.*, entry.value_ptr.value, entry.value_ptr.expired_at);
+        try self.encode(self.buffer, node.key(), node.value(), node.expired_at);
         self.checksum.update(self.buffer.items[start..]);
         self.entries += 1;
         if (self.buffer.items.len >= self.chunk_size) try self.flushBuffer();

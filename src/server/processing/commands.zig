@@ -551,7 +551,7 @@ pub const Handler = struct {
         var count: usize = 0;
         var remaining = self.maxResponse();
         while (measured.next()) |entry| : (count += 1) {
-            const length = try Deserializer.encodedLen(.{ .str = entry.key_ptr.* });
+            const length = try Deserializer.encodedLen(.{ .str = entry.key });
             if (length > remaining) return error.ResponseTooLarge;
             remaining -= length;
         }
@@ -562,7 +562,7 @@ pub const Handler = struct {
             types.ztype_free(&owned, self.allocator);
         }
         while (keys.next()) |entry|
-            result.appendAssumeCapacity(.{ .str = try self.allocator.dupe(u8, entry.key_ptr.*) });
+            result.appendAssumeCapacity(.{ .str = try self.allocator.dupe(u8, entry.key) });
         return result;
     }
 

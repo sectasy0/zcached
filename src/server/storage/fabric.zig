@@ -237,8 +237,7 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType, record: Record) !void 
     }
 
     const Prepared = struct {
-        key: []u8,
-        entry: Shard.Entry,
+        node: *Shard.Node,
         shard: *Shard,
         consumed: bool = false,
     };
@@ -251,12 +250,7 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType, record: Record) !void 
         while (cleanup.next()) |item| {
             if (item.value_ptr.consumed) continue;
 
-            item.value_ptr.shard.allocator().free(item.value_ptr.key);
-
-            types.ztype_free(
-                &item.value_ptr.entry.value,
-                item.value_ptr.shard.allocator(),
-            );
+            item.value_ptr.node.destroy(item.value_ptr.shard.allocator());
         }
         prepared.deinit();
     }
@@ -265,31 +259,14 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType, record: Record) !void 
         const key = entries[index * 2].str;
         const shard = self.shardFor(key);
 
-        const allocated_key = shard.allocator().dupe(u8, key) catch |err| {
+        const node = Shard.Node.create(shard.allocator(), key, entries[index * 2 + 1], 0) catch |err| {
             return self.classifyAllocation(err);
         };
+        errdefer node.destroy(shard.allocator());
 
-        errdefer shard.allocator().free(allocated_key);
-
-        var value = types.ztype_copy(entries[index * 2 + 1], shard.allocator()) catch |err| {
-            return self.classifyAllocation(err);
-        };
-        errdefer types.ztype_free(&value, shard.allocator());
-
-        if (prepared.fetchRemove(key)) |previous_const| {
-            var previous = previous_const;
-            previous.value.shard.allocator().free(previous.value.key);
-            types.ztype_free(
-                &previous.value.entry.value,
-                previous.value.shard.allocator(),
-            );
-        }
-
-        try prepared.put(key, .{
-            .key = allocated_key,
-            .entry = .{ .value = value },
-            .shard = shard,
-        });
+        const staged = try prepared.getOrPut(key);
+        if (staged.found_existing) staged.value_ptr.node.destroy(shard.allocator());
+        staged.value_ptr.* = .{ .node = node, .shard = shard };
     }
 
     var counts = try self.allocator.alloc(usize, self.shards.len);
@@ -299,9 +276,9 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType, record: Record) !void 
 
     var staged = prepared.iterator();
     while (staged.next()) |item| {
-        if (item.value_ptr.shard.map.contains(item.value_ptr.key)) continue;
+        if (item.value_ptr.shard.map.contains(item.key_ptr.*)) continue;
 
-        counts[self.shardIndex(item.value_ptr.key)] += 1;
+        counts[self.shardIndex(item.key_ptr.*)] += 1;
     }
 
     // A failure must not leave the shards before it with needlessly large maps.
@@ -320,8 +297,7 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType, record: Record) !void 
 
     staged = prepared.iterator();
     while (staged.next()) |item| {
-        const owned = item.value_ptr.*;
-        owned.shard.installOwned(owned.key, owned.entry);
+        item.value_ptr.shard.install(item.value_ptr.node);
         item.value_ptr.consumed = true;
     }
     try record.write(false);
@@ -520,11 +496,11 @@ pub fn getExJournaled(
     const shard = self.lockForWrite(self.shardIndex(key));
     defer shard.lock.unlock();
 
-    const entry = shard.map.getPtr(key) orelse return null;
+    const entry = shard.map.find(key) orelse return null;
     const now = self.expiryTime();
     if (entry.isExpired(now)) return null;
 
-    const value: types.ZType = switch (entry.value) {
+    const value: types.ZType = switch (entry.value()) {
         .str, .sstr => |text| .{ .str = try allocator.dupe(u8, text) },
         .int => |number| .{
             .str = try std.fmt.allocPrint(allocator, "{d}", .{number}),
@@ -581,7 +557,7 @@ pub fn expireAtJournaled(self: *Fabric, key: []const u8, deadline: i64, record: 
     const shard = self.lockForWrite(self.shardIndex(key));
     defer shard.lock.unlock();
 
-    const entry = shard.map.getPtr(key) orelse return false;
+    const entry = shard.map.find(key) orelse return false;
 
     const now = self.expiryTime();
     if (entry.isExpired(now)) {
@@ -610,7 +586,7 @@ pub fn persistJournaled(self: *Fabric, key: []const u8, record: Record) !bool {
     const shard = self.lockForWrite(self.shardIndex(key));
     defer shard.lock.unlock();
 
-    const entry = shard.map.getPtr(key) orelse return false;
+    const entry = shard.map.find(key) orelse return false;
     if (entry.expired_at == 0) return false;
 
     if (entry.isExpired(self.expiryTime())) {
@@ -850,7 +826,7 @@ pub fn keys(self: *Fabric, allocator: std.mem.Allocator) !types.ZType.Array {
     errdefer result.deinit();
 
     while (iter.next()) |entry| {
-        result.appendAssumeCapacity(.{ .str = entry.key_ptr.* });
+        result.appendAssumeCapacity(.{ .str = entry.key });
     }
 
     return result;
@@ -871,7 +847,7 @@ pub fn keysCopy(self: *Fabric, allocator: std.mem.Allocator) !types.ZType.Array 
 
     while (iter.next()) |entry| {
         result.appendAssumeCapacity(.{
-            .str = try allocator.dupe(u8, entry.key_ptr.*),
+            .str = try allocator.dupe(u8, entry.key),
         });
     }
 
@@ -936,8 +912,8 @@ pub const Iterator = struct {
     current: ?Shard.Map.Iterator = null,
 
     pub const Entry = struct {
-        key_ptr: *const []const u8,
-        value_ptr: *const types.ZType,
+        key: []const u8,
+        value: types.ZType,
         expired_at: i64,
     };
 
@@ -947,12 +923,12 @@ pub const Iterator = struct {
                 self.current = self.fabric.shards[self.shard_index].map.iterator();
             }
 
-            while (self.current.?.next()) |entry| {
-                if (entry.value_ptr.isExpired(self.now)) continue;
+            while (self.current.?.next()) |node| {
+                if (node.isExpired(self.now)) continue;
                 return .{
-                    .key_ptr = entry.key_ptr,
-                    .value_ptr = &entry.value_ptr.value,
-                    .expired_at = entry.value_ptr.expired_at,
+                    .key = node.key(),
+                    .value = node.value(),
+                    .expired_at = node.expired_at,
                 };
             }
 
@@ -970,8 +946,8 @@ pub const Iterator = struct {
             if (shard.expiring == 0) continue;
 
             var iter = shard.map.iterator();
-            while (iter.next()) |entry| {
-                if (entry.value_ptr.isExpired(self.now)) total -= 1;
+            while (iter.next()) |node| {
+                if (node.isExpired(self.now)) total -= 1;
             }
         }
         return total;

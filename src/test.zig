@@ -30,6 +30,7 @@ comptime {
     _ = @import("tests/server/memory.zig");
     _ = @import("tests/server/snapshot.zig");
     _ = @import("tests/server/aof.zig");
+    _ = @import("tests/server/node.zig");
 
     _ = @import("tests/runtime/evented.zig");
     _ = @import("tests/runtime/fs.zig");

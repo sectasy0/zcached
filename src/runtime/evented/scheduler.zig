@@ -122,6 +122,7 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             while (candidate) |fiber| {
                 candidate = fiber.socket_wait_next;
                 fiber.socket_wait_next = null;
+                fiber.wait = .none;
                 self.enqueue(fiber);
             }
         }
@@ -269,20 +270,25 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
                 self.siftDown(index);
         }
 
-        pub fn wakeExpired(self: *Self, io: Io) void {
+        /// Makes fibers with a passed deadline ready. Returns the nanoseconds until the
+        /// next deadline, or null without one.
+        pub fn wakeExpired(self: *Self, io: Io) ?u64 {
+            if (self.deadlines.items.len == 0) return null;
+            var clock = self.deadlines.items[0].deadline.?.clock;
+            var now = clock.now(io);
             while (self.deadlines.items.len != 0) {
                 const fiber = self.deadlines.items[0];
-                if (fiber.deadline.?.durationFromNow(io).raw.nanoseconds > 0) return;
+                const deadline = fiber.deadline.?;
+                if (deadline.clock != clock) {
+                    clock = deadline.clock;
+                    now = clock.now(io);
+                }
+                const remaining = now.durationTo(deadline.raw).nanoseconds;
+                if (remaining > 0) return @intCast(@min(remaining, std.math.maxInt(u64)));
                 self.removeDeadline(fiber);
                 self.enqueue(fiber);
             }
-        }
-
-        pub fn nextDeadline(self: *const Self, io: Io) ?u64 {
-            if (self.deadlines.items.len == 0) return null;
-            const remaining = self.deadlines.items[0].deadline.?.durationFromNow(io).raw.nanoseconds;
-            if (remaining <= 0) return 0;
-            return @intCast(@min(remaining, std.math.maxInt(u64)));
+            return null;
         }
     };
 }
@@ -363,8 +369,10 @@ pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool,
     self.mutex.unlock();
     self.switchToScheduler();
     self.mutex.lock();
+    // Readiness has already ended the registration and cleared the wait.
+    const registered = fiber.wait == .socket;
     endPark(self, fiber);
-    if (wait == .socket) {
+    if (wait == .socket and registered) {
         self.scheduler.removeSocketWaiter(fiber, wait.socket);
         if (!self.scheduler.socket_waiters.contains(wait.socket)) self.reactor.disarm(wait.socket) catch |err| {
             std.log.err("socket readiness cancellation failed: {s}", .{@errorName(err)});
@@ -404,22 +412,22 @@ pub fn run(self: anytype) noreturn {
                 self.scheduler.destroy(self.allocator, fiber);
             }
         }
-        self.scheduler.wakeExpired(self.blocking.io());
-        var timeout = self.scheduler.nextDeadline(self.blocking.io());
-        if (self.scheduler.ready_head != null) timeout = 0;
-        const poll = self.scheduler.ready_head == null or ready_runs >= 32;
-        self.mutex.unlock();
+        if (self.scheduler.ready_head == null or ready_runs >= 32) {
+            ready_runs = 0;
+            const remaining = self.scheduler.wakeExpired(self.blocking.io());
+            const timeout = if (self.scheduler.ready_head != null) 0 else remaining;
+            self.mutex.unlock();
 
-        var events: [64]Reactor.Key = undefined;
-        const count = if (poll) self.reactor.wait(&events, timeout) catch |err| {
-            std.log.err("reactor wait failed: {s}", .{@errorName(err)});
-            @panic("reactor wait failed");
-        } else 0;
-        if (poll) ready_runs = 0;
-        self.mutex.lock();
-        for (events[0..count]) |key| {
-            if (!self.consumeWake(key)) {
-                self.scheduler.wakeSocket(key);
+            var events: [64]Reactor.Key = undefined;
+            const count = self.reactor.wait(&events, timeout) catch |err| {
+                std.log.err("reactor wait failed: {s}", .{@errorName(err)});
+                @panic("reactor wait failed");
+            };
+            self.mutex.lock();
+            for (events[0..count]) |key| {
+                if (!self.consumeWake(key)) {
+                    self.scheduler.wakeSocket(key);
+                }
             }
         }
         if (self.scheduler.ready_head) |fiber| {
@@ -428,6 +436,7 @@ pub fn run(self: anytype) noreturn {
             fiber.ready_next = null;
             fiber.queued = false;
             self.scheduler.current = fiber;
+            fiber.socket_operations = 0;
             ready_runs += 1;
             self.mutex.unlock();
             self.switchToFiber(fiber);

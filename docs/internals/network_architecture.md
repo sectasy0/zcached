@@ -165,9 +165,10 @@ effect. A resumed fiber takes the bucket mutex before it continues, which keeps
 its backend alive until the waker is done with it.
 
 Commands call storage directly from connection fibers, not through the Agent.
-Within each worker, task execution is cooperative, not preemptive. TCP
-accept/connect/read/write yield through the FIFO ready queue even when a
-syscall could complete immediately, allowing other fibers and deadlines to
+Within each worker, task execution is cooperative, not preemptive. A fiber may
+read a request and write its reply without interruption. Before further socket
+operations, and before every accept, it yields through the FIFO ready queue even
+when a syscall could complete immediately, allowing other fibers and deadlines to
 progress. Pure computation and synchronous filesystem calls can still delay
 that worker's reactor.
 Socket readiness uses a direct key-to-waiter index, so completions do not scan
@@ -189,7 +190,7 @@ flowchart TD
     Task["connection fiber: std.Io operation"]
     FIFO["FIFO ready fibers"]
     Call["nonblocking accept / connect / recvmsg / sendmsg"]
-    Park["EAGAIN or pending connect: register fd + interest; park fiber"]
+    Park["EAGAIN, pending connect, or read after a short read:<br/>register fd + interest; park fiber"]
     Kernel["macOS: kqueue EV_ONESHOT<br/>Linux: io_uring POLL_ADD / POLL_REMOVE<br/>Windows: IOCP + overlapped AcceptEx/WSARecv/WSASend/ConnectEx"]
     Scheduler["scheduler: readiness + deadlines + queued wakeups"]
     Cancel["cancel request / futex wake from Agent thread"]
@@ -203,9 +204,13 @@ flowchart TD
 
 The kernel watches descriptors, **not fiber pointers or application byte
 buffers**. Buffer reads/writes happen in the resumed fiber using nonblocking
-syscalls. On Linux, monotonically generated registration IDs reject stale
-completions after disarm/rearm; cancellation CQEs use a reserved ID. Read and
-write interests are independent, and multiple accept fibers may wait on the
+syscalls. A read that returned less than was asked for has emptied the socket, so
+the next read of that fiber waits for readiness first instead of failing with
+`EAGAIN`. On macOS and Linux, registrations are submitted by the system call that
+waits. Each carries a generation number, so that a completion from before a
+disarm/rearm is recognized as stale; cancellation CQEs use a reserved ID. On Linux
+5.19 and later, completions do not interrupt a running worker. Read and write
+interests are independent, and multiple accept fibers may wait on the
 same listening descriptor.
 
 The scheduler polls readiness without blocking while fibers are ready.
@@ -239,6 +244,12 @@ completion, even if the write was cancelled before.
 | Filesystem, processes, clocks, randomness, socket close/shutdown | Reused synchronous `std.Io.Threaded` platform services with no concurrency and no signal handlers; its task scheduler is not used. The server ignores SIGPIPE through the `std.Io.Threaded` instance of its process entry point. |
 | DNS, UDP/datagram operations, Unix sockets, socketpair, sendfile | Not used by this server; explicitly logged and rejected rather than silently routed to a blocking network backend. |
 
+A shard's map holds one pointer per slot. It points to a
+[node](../../src/server/storage/node.zig): one allocation with the expiry, the key,
+and a short string value or an integer. Longer strings have an allocation of their
+own if that takes less memory after rounding to powers of two, and so do the
+contents of collections.
+
 Each memory shard owns a debug allocator and an independent buddy pool. The pool
 uses `.memory.allocator_pool_size` bytes (default 512 KiB) for allocations from
 64 B through the configured pool capacity. When exhausted, it can allocate
@@ -266,6 +277,8 @@ reuse (default 2; 0 disables pooling), with a stack size set by
 `.io.fiber_stack_size` (default 4 MiB). The settings apply to the main backend
 and each worker. The stack size must be page-aligned. Changing it drains pooled
 blocks from the previous size; already-running stacks keep their original size.
+On Linux, stacks opt out of transparent huge pages, which would commit 2 MiB for a
+few used KiB.
 Additional stacks are released, and the pool is drained during backend teardown.
 Pooled stacks retain their guard pages and may retain resident memory. On
 Windows, the mappings also retain their commit charge. Overflow hits the lower

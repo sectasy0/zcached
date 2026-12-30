@@ -84,3 +84,48 @@ test "frame scanner agrees with the parser on random values" {
         try std.testing.expectEqual(value_end, stream.pos);
     }
 }
+
+test "plain GET recognition agrees with the scanner and the parser" {
+    var handler = try ProtocolHandler.init(std.testing.allocator);
+    defer handler.deinit();
+    var prng: std.Random.DefaultPrng = .init(0);
+    const random = prng.random();
+
+    const requests = [_][]const u8{
+        "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03",
+        "*2\r\n$3\r\nGET\r\n$0\r\n\r\n\x03",
+        "*2\r\n$3\r\nGET\r\n$12\r\na\x03b\r\nc*2\r\n$\n\r\n\x03",
+        "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\nl\r\n\x03",
+    };
+    for (requests) |request| {
+        const get = frame.plainGet(request).?;
+        for (0..get.length) |length| try std.testing.expectEqual(null, frame.plainGet(request[0..length]));
+    }
+
+    const alphabet = "*$0123456789GETget\r\n\x03+-_ ";
+    var recognized: usize = 0;
+    var buffer: [128]u8 = undefined;
+    for (0..50_000) |_| {
+        const source = requests[random.uintLessThan(usize, requests.len)];
+        const request = buffer[0..source.len];
+        @memcpy(request, source);
+        for (0..random.uintLessThan(usize, 3)) |_| {
+            request[random.uintLessThan(usize, request.len)] = alphabet[random.uintLessThan(usize, alphabet.len)];
+        }
+
+        const get = frame.plainGet(request) orelse continue;
+        recognized += 1;
+        var scanner: frame.Scanner = .{};
+        try std.testing.expectEqual(@as(?usize, get.length - 1), scanner.scan(request));
+        try std.testing.expect(!scanner.malformed);
+
+        defer handler.reset();
+        var stream = fixed_buffer_stream.fixedBufferStream(request[0 .. get.length - 1]);
+        const parsed = try handler.serialize(stream.reader());
+        try std.testing.expectEqual(get.length - 1, stream.pos);
+        try std.testing.expectEqual(@as(usize, 2), parsed.array.items.len);
+        try std.testing.expectEqualStrings("GET", parsed.array.items[0].str);
+        try std.testing.expectEqualStrings(get.key, parsed.array.items[1].str);
+    }
+    try std.testing.expect(recognized > 10_000);
+}

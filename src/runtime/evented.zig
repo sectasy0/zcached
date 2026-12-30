@@ -128,6 +128,11 @@ const Fiber = struct {
     deadline_index: ?usize = null,
     /// Prevents duplicate insertion into the ready queue.
     queued: bool = false,
+    /// Socket operations since the scheduler last resumed this fiber.
+    socket_operations: u8 = 0,
+    /// Socket whose last read by this fiber returned less than was asked for, so that
+    /// another read would most likely find nothing.
+    drained: ?Io.net.Socket.Handle = null,
     /// Set by scheduler after the callback returns.
     done: bool = false,
     /// True while the fiber is suspended awaiting an event or another fiber.
@@ -342,6 +347,7 @@ fn switchContext(message: *const Io.fiber.Switch) void {
     call(message);
 }
 
+// Writing FPCR is slow, so it is restored only if it differs.
 // Save the C ABI's callee-saved state explicitly; inline fiber asm loses live registers in optimized Zig 0.17 builds.
 /// Saves and restores the ABI-preserved machine state during a fiber switch.
 fn switchAssembly() callconv(.naked) void {
@@ -355,8 +361,7 @@ fn switchAssembly() callconv(.naked) void {
             \\ stp x27, x28, [sp, #64]
             \\ stp x29, x30, [sp, #80]
             \\ mrs x9, fpcr
-            \\ mrs x10, fpsr
-            \\ stp x9, x10, [sp, #96]
+            \\ str x9, [sp, #96]
             \\ stp d8, d9, [sp, #112]
             \\ stp d10, d11, [sp, #128]
             \\ stp d12, d13, [sp, #144]
@@ -371,9 +376,12 @@ fn switchAssembly() callconv(.naked) void {
             \\ mov sp, x4
             \\ br x3
             \\0:
-            \\ ldp x9, x10, [sp, #96]
+            \\ ldr x9, [sp, #96]
+            \\ mrs x10, fpcr
+            \\ cmp x9, x10
+            \\ b.eq 1f
             \\ msr fpcr, x9
-            \\ msr fpsr, x10
+            \\1:
             \\ ldp d8, d9, [sp, #112]
             \\ ldp d10, d11, [sp, #128]
             \\ ldp d12, d13, [sp, #144]
@@ -534,7 +542,7 @@ pub fn consumeWake(self: *Evented, key: Reactor.Key) bool {
         }
     }
     self.wake_pending.store(false, .release);
-    self.reactor.rearm(key) catch |err| {
+    self.reactor.arm(key) catch |err| {
         std.log.err("reactor wake registration failed: {s}", .{@errorName(err)});
         @panic("reactor wake registration failed");
     };
@@ -611,7 +619,7 @@ fn asyncStart(userdata: ?*anyopaque, result: []u8, alignment: std.mem.Alignment,
 
 /// Marks cancellation pending and makes an eligible parked fiber runnable.
 fn requestCancel(self: *Evented, fiber: *Fiber) void {
-    fiber.cancel_requested = true;
+    @atomicStore(bool, &fiber.cancel_requested, true, .monotonic);
     if (fiber.parked and fiber.cancelable and fiber.protection == .unblocked) self.enqueue(fiber);
 }
 
@@ -867,6 +875,8 @@ fn batchCancel(userdata: ?*anyopaque, batch: *Io.Batch) void {
 fn checkCancel(userdata: ?*anyopaque) Io.Cancelable!void {
     const self = from(userdata);
     if (self.active()) |fiber| {
+        // Other threads set this flag. A request missed here is seen before parking.
+        if (!@atomicLoad(bool, &fiber.cancel_requested, .monotonic)) return;
         self.mutex.lock();
         defer self.mutex.unlock();
         if (fiber.cancel_requested and fiber.protection == .unblocked) {
@@ -1118,7 +1128,12 @@ fn operate(userdata: ?*anyopaque, operation: Io.Operation) Io.Cancelable!Io.Oper
 /// Runs a socket read or write in the active fiber until it transfers data, fails,
 /// or `deadline` passes. An operation that can complete at once ignores the deadline.
 fn operateSocket(self: *Evented, operation: Io.Operation, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error)!Io.Operation.Result {
-    self.yieldReady();
+    const fiber = self.scheduler.current;
+    // Let other fibers run, except between a request and its reply.
+    if (!drainedRead(fiber, operation)) {
+        if (fiber.socket_operations >= 2) self.yieldReady();
+        fiber.socket_operations += 1;
+    }
     try checkCancel(&self.blocking);
     return switch (operation) {
         .net_read => |read| .{ .net_read = readSocket(self, read, deadline) catch |err| switch (err) {
@@ -1136,6 +1151,11 @@ fn operateSocket(self: *Evented, operation: Io.Operation, deadline: Io.Timeout) 
 }
 
 /// Receives stream data and ancillary control bytes, retrying after read readiness.
+fn drainedRead(fiber: *const Fiber, operation: Io.Operation) bool {
+    if (builtin.os.tag == .windows or operation != .net_read) return false;
+    return fiber.drained == operation.net_read.socket_handle;
+}
+
 fn readSocket(self: *Evented, operation: Io.Operation.NetRead, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
     if (builtin.os.tag == .windows) return Windows.readSocket(self, operation, deadline);
     return Posix.readSocket(self, operation, deadline);

@@ -35,7 +35,11 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 - AOF rewrites and snapshots stream the state while mutations continue.
 - With `.always`, concurrent clients and the commands of a pipeline share AOF syncs.
   `.auto` flushes in the background instead of delaying the client that reached the threshold.
-- Pipelined commands are faster, most of all short ones and writes with the AOF enabled.
+- Single and pipelined commands are faster, most of all short ones and writes with the
+  AOF enabled.
+- Keys take less memory: about 80 bytes instead of 250 to 320 for a 10-byte key with a
+  20-byte value. On Linux, connections no longer take up to 2 MiB each when transparent
+  huge pages are enabled for all programs.
 - With the AOF enabled, mutations of different shards no longer wait for each other, and
   the longest delay of a write during an AOF rewrite is shorter.
 - AOF rewrites finish under constant load with `.always`. Before, the journal could keep

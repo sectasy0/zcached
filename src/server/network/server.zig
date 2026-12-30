@@ -450,7 +450,8 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
             if (connection.auth.isAuthenticated()) auth_deadline = .none;
             if (connection.tx_accumulator.items.len == 0) break;
             const batch_bytes = connection.tx_accumulator.items.len;
-            connection.writePendingTimed(earlier(deadline(io, network.write_timeout_ms), auth_deadline)) catch |err| {
+            const write_deadline = deadline(io, network.write_timeout_ms);
+            connection.writePendingTimed(earlier(write_deadline, auth_deadline)) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 if (err == error.Timeout and socket.expired(io, auth_deadline)) metrics.authTimeout();
                 metrics.writeFailed();

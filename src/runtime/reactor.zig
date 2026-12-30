@@ -10,21 +10,31 @@ const winsock = if (builtin.os.tag == .windows) @import("winsock.zig") else unde
 const Reactor = @This();
 
 /// Read or write readiness requested for a descriptor.
-pub const Interest = enum { read, write };
+pub const Interest = enum(u1) { read, write };
 /// Identifies one descriptor's readiness direction in this reactor.
 pub const Key = struct {
     fd: std.Io.net.Socket.Handle,
     interest: Interest,
 };
 
-/// Current one-shot registration and its completion state.
-const Watch = struct {
-    /// Monotonic token used to reject stale native completions.
-    id: u64,
-    /// Set once readiness arrives, retained until emitted by `wait`.
-    ready: bool = false,
-    pending: ?*anyopaque = null,
+/// One-shot registration as passed to the kernel and returned with its completion.
+/// The generation tells a completion from those of earlier registrations.
+const Token = packed struct(u64) {
+    generation: u32,
+    interest: Interest,
+    fd: u31,
+
+    fn init(key: Key, generation: u32) Token {
+        return .{ .generation = generation, .interest = key.interest, .fd = @intCast(key.fd) };
+    }
 };
+
+/// Active registrations. The kernel keeps descriptors small, so they index a list
+/// with the generations of the read and write registration, or zero.
+const Watches = if (builtin.os.tag == .windows)
+    std.AutoHashMapUnmanaged(Key, void)
+else
+    std.ArrayListUnmanaged([2]u32);
 
 const Overlapped = if (builtin.os.tag == .windows) struct {
     const windows = std.os.windows;
@@ -374,12 +384,13 @@ const PendingChanges = if (builtin.os.tag == .macos) struct {
 allocator: std.mem.Allocator,
 /// Native kqueue or io_uring handle owned by this reactor.
 native: Native,
-/// Active descriptor interests, including ready events not yet returned.
-watches: std.AutoHashMapUnmanaged(Key, Watch) = .empty,
-/// Maps live native tokens back to watches; stale tokens are ignored safely.
-generations: std.AutoHashMapUnmanaged(u64, Key) = .empty,
-/// Next unique token; exhaustion is reported rather than reusing a generation.
-next_id: u64 = 1,
+/// Descriptor interests that `wait` has not reported yet.
+watches: Watches = .empty,
+/// Completions taken from the kernel to make room for submissions.
+backlog: std.ArrayListUnmanaged(Token) = .empty,
+/// Generation of the last registration. A stale completion could only be taken for a
+/// current one if it stayed queued while this counter wrapped around.
+generation: u32 = 0,
 pending_changes: PendingChanges = if (builtin.os.tag == .macos) .{} else {},
 overlapped: Overlapped = undefined,
 
@@ -396,7 +407,12 @@ pub fn init(allocator: std.mem.Allocator) !Reactor {
             return nativeError(err);
         }
     } else if (builtin.os.tag == .linux) blk: {
-        var ring = try linux.IoUring.init(256, 0);
+        // Without this flag, every completion interrupts the thread, although it looks
+        // for completions only when it waits. Linux before 5.19 does not know the flag.
+        var ring = linux.IoUring.init(256, linux.IORING_SETUP_COOP_TASKRUN) catch |err| switch (err) {
+            error.ArgumentsInvalid => try linux.IoUring.init(256, 0),
+            else => return err,
+        };
         errdefer ring.deinit();
 
         // EXT_ARG has syscall-scoped timeout storage, unlike an async SQE.
@@ -435,53 +451,48 @@ pub fn deinit(self: *Reactor) void {
     }
 
     self.watches.deinit(self.allocator);
-    self.generations.deinit(self.allocator);
+    self.backlog.deinit(self.allocator);
     self.* = undefined;
 }
 
 /// Registers `key` once; repeated registration is a no-op. The descriptor stays
-/// caller-owned, and invalid descriptors or exhausted generations are errors.
+/// caller-owned. On Linux and macOS the next `wait` submits the registration, and
+/// reports the key as ready if the kernel refuses the descriptor.
 pub fn arm(self: *Reactor, key: Key) !void {
-    return self.armInner(key, false);
-}
+    if (builtin.os.tag == .windows) {
+        if (self.watches.contains(key)) return;
+        if (@intFromPtr(key.fd) == std.math.maxInt(usize)) return error.FileDescriptorInvalid;
 
-/// Re-registers a one-shot watch for the next wait.
-/// On macOS the change is submitted together with the blocking `kevent` call.
-pub fn rearm(self: *Reactor, key: Key) !void {
-    return self.armInner(key, true);
-}
-
-fn armInner(self: *Reactor, key: Key, defer_change: bool) !void {
-    if (self.watches.contains(key)) return;
-
-    if (comptime builtin.os.tag != .windows) {
-        if (key.fd < 0) return error.FileDescriptorInvalid;
-    } else if (@intFromPtr(key.fd) == std.math.maxInt(usize)) {
-        return error.FileDescriptorInvalid;
+        try self.watches.ensureUnusedCapacity(self.allocator, 1);
+        try self.overlapped.arm(key);
+        self.watches.putAssumeCapacity(key, {});
+        return;
     }
 
-    if (self.next_id == std.math.maxInt(u64)) return error.GenerationExhausted;
+    if (key.fd < 0) return error.FileDescriptorInvalid;
 
-    const id = self.next_id;
-    self.next_id += 1;
+    const index: usize = @intCast(key.fd);
+    if (index >= self.watches.items.len) {
+        try self.watches.appendNTimes(self.allocator, .{ 0, 0 }, index + 1 - self.watches.items.len);
+    }
 
-    try self.watches.ensureUnusedCapacity(self.allocator, 1);
-    try self.generations.ensureUnusedCapacity(self.allocator, 1);
+    const watch = &self.watches.items[index][@backingInt(key.interest)];
+    if (watch.* != 0) return;
+
+    self.generation = if (self.generation == std.math.maxInt(u32)) 1 else self.generation + 1;
+    const token: Token = .init(key, self.generation);
 
     if (builtin.os.tag == .macos) {
-        const native_change = eventFor(key, id, std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.ONESHOT);
-        if (defer_change) {
-            if (self.pending_changes.len == self.pending_changes.items.len) {
-                return error.TooManyPendingChanges;
-            }
+        const native_change = eventFor(token, std.c.EV.ADD | std.c.EV.ENABLE | std.c.EV.ONESHOT);
+        if (self.pending_changes.len < self.pending_changes.items.len) {
             self.pending_changes.items[self.pending_changes.len] = native_change;
             self.pending_changes.len += 1;
         } else try self.applyChange(native_change);
-    } else if (builtin.os.tag == .linux) {
+    } else {
         const mask: u32 = (if (key.interest == .read) @as(u32, linux.POLL.IN) else @as(u32, linux.POLL.OUT)) |
             linux.POLL.ERR | linux.POLL.HUP;
         while (true) {
-            _ = self.native.poll_add(id, key.fd, mask) catch |err| switch (err) {
+            _ = self.native.poll_add(@bitCast(token), key.fd, mask) catch |err| switch (err) {
                 error.SubmissionQueueFull => {
                     try self.flush();
                     continue;
@@ -489,42 +500,60 @@ fn armInner(self: *Reactor, key: Key, defer_change: bool) !void {
             };
             break;
         }
-    } else {
-        try self.overlapped.arm(key);
     }
 
-    self.watches.putAssumeCapacity(key, .{ .id = id });
-    self.generations.putAssumeCapacity(id, key);
+    watch.* = token.generation;
 }
 
 /// Cancels a registration if present. An already-ready event is simply removed.
 pub fn disarm(self: *Reactor, key: Key) !void {
-    const watch = self.watches.get(key) orelse return;
+    if (builtin.os.tag == .windows) {
+        if (self.watches.remove(key)) self.overlapped.disarm(key);
+        return;
+    }
+
+    const index = std.math.cast(usize, key.fd) orelse return;
+    if (index >= self.watches.items.len) return;
+
+    const watch = &self.watches.items[index][@backingInt(key.interest)];
+    if (watch.* == 0) return;
+    const token: Token = .init(key, watch.*);
+
     if (builtin.os.tag == .macos) {
-        if (!self.removePendingChange(key, watch.id)) {
-            self.applyChange(eventFor(key, watch.id, std.c.EV.DELETE)) catch |err| switch (err) {
+        if (!self.removePendingChange(token)) {
+            self.applyChange(eventFor(token, std.c.EV.DELETE)) catch |err| switch (err) {
                 // A closed fd or an already-emitted EV_ONESHOT is already deleted.
                 error.FileNotFound, error.FileDescriptorInvalid => {},
                 else => return err,
             };
         }
-    } else if (builtin.os.tag == .linux and !watch.ready) {
+    } else {
         while (true) {
-            _ = self.native.poll_remove(0, watch.id) catch |err| switch (err) {
+            _ = self.native.poll_remove(0, @bitCast(token)) catch |err| switch (err) {
                 error.SubmissionQueueFull => {
                     try self.flush();
                     continue;
                 },
             };
-
             break;
         }
-    } else if (builtin.os.tag == .windows) {
-        self.overlapped.disarm(key);
     }
 
-    _ = self.watches.remove(key);
-    _ = self.generations.remove(watch.id);
+    watch.* = 0;
+}
+
+/// Whether the registration that produced `token` is still active.
+fn isCurrent(self: *const Reactor, token: Token) bool {
+    return self.watches.items[token.fd][@backingInt(token.interest)] == token.generation;
+}
+
+/// Ends the registration that produced `token` and returns its key, or null if the
+/// registration has already ended.
+fn finish(self: *Reactor, token: Token) ?Key {
+    if (!self.isCurrent(token)) return null;
+
+    self.watches.items[token.fd][@backingInt(token.interest)] = 0;
+    return .{ .fd = token.fd, .interest = token.interest };
 }
 
 /// Waits for up to the supplied capacity of one-shot events.
@@ -534,43 +563,48 @@ pub fn disarm(self: *Reactor, key: Key) !void {
 pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
     if (events.len == 0) return 0;
 
-    const deadline: ?u64 = if (timeout_ns) |ns|
-        (try if (builtin.os.tag == .windows) Overlapped.monotonic() else monotonic()) +| ns
-    else
-        null;
-
-    if (builtin.os.tag == .macos) return self.waitKqueue(events, deadline);
-
     if (builtin.os.tag == .windows) {
+        const deadline = if (timeout_ns) |ns| try Overlapped.monotonic() +| ns else null;
         while (true) {
             const remaining = if (deadline) |end| end -| try Overlapped.monotonic() else null;
             const count = try self.overlapped.wait(events, remaining);
-            if (count == 0 or self.watches.contains(events[0])) return count;
+            if (count == 0 or self.watches.remove(events[0])) return count;
         }
     }
 
+    // A poll that has to be repeated needs no clock, because no time may pass.
+    const deadline: ?u64 = if (timeout_ns) |ns| (if (ns == 0) 0 else try monotonic() +| ns) else null;
+    if (builtin.os.tag == .macos) return self.waitKqueue(events, timeout_ns, deadline);
+
+    var remaining = timeout_ns;
     var entered = false;
     while (true) {
-        _ = try self.drain();
-        const count = self.emit(events);
+        const count = try self.drain(events);
         if (count != 0) return count;
-
-        const remaining: ?u64 = if (deadline) |end| end -| try monotonic() else null;
-        if (remaining == 0 and entered) return 0;
+        if (entered) {
+            remaining = try timeLeft(deadline);
+            if (remaining == 0) return 0;
+        }
 
         const submitted = self.native.flush_sq();
         const outcome = self.enterWait(submitted, remaining) catch |err| switch (err) {
             error.CompletionQueueOvercommitted, error.SystemResources => {
-                if (try self.drain() == 0) return err;
+                if (try self.setAside() == 0) return err;
                 continue;
             },
             else => return err,
         };
-        if (outcome == .timed_out) return 0;
-        if (outcome == .interrupted) continue;
-
-        entered = true;
+        switch (outcome) {
+            .completed => entered = true,
+            .interrupted => {},
+            .timed_out => return 0,
+        }
     }
+}
+
+fn timeLeft(deadline: ?u64) !?u64 {
+    const end = deadline orelse return null;
+    return if (end == 0) 0 else end -| try monotonic();
 }
 
 pub fn notify(self: *const Reactor) void {
@@ -603,45 +637,20 @@ pub fn takeAccepted(self: *Reactor, listener: std.Io.net.Socket.Handle) ?winsock
     return self.overlapped.takeAccepted(.{ .fd = listener, .interest = .read });
 }
 
-/// Copies ready keys into caller storage and consumes exactly those registrations.
-fn emit(self: *Reactor, events: []Key) usize {
-    var count: usize = 0;
-
-    var it = self.watches.iterator();
-    while (it.next()) |entry| {
-        if (!entry.value_ptr.ready) continue;
-
-        events[count] = entry.key_ptr.*;
-        count += 1;
-
-        if (count == events.len) break;
-    }
-
-    // Removing after iteration avoids invalidating the iterator.
-    for (events[0..count]) |key| {
-        const watch = self.watches.fetchRemove(key).?.value;
-        _ = self.generations.remove(watch.id);
-    }
-
-    return count;
-}
-
-/// Applies a single kqueue change, retrying interrupted syscalls.
-fn eventFor(key: Key, id: u64, flags: u16) std.c.Kevent {
+fn eventFor(token: Token, flags: u16) std.c.Kevent {
     return .{
-        .ident = @intCast(key.fd),
-        .filter = if (key.interest == .read) std.c.EVFILT.READ else std.c.EVFILT.WRITE,
+        .ident = token.fd,
+        .filter = if (token.interest == .read) std.c.EVFILT.READ else std.c.EVFILT.WRITE,
         .flags = flags,
         .fflags = 0,
         .data = 0,
-        .udata = @intCast(id),
+        .udata = @bitCast(token),
     };
 }
 
-fn removePendingChange(self: *Reactor, key: Key, id: u64) bool {
-    const expected = eventFor(key, id, 0);
+fn removePendingChange(self: *Reactor, token: Token) bool {
     for (self.pending_changes.items[0..self.pending_changes.len], 0..) |change, index| {
-        if (change.ident != expected.ident or change.filter != expected.filter or change.udata != expected.udata) continue;
+        if (change.udata != @as(usize, @bitCast(token))) continue;
 
         self.pending_changes.len -= 1;
         self.pending_changes.items[index] = self.pending_changes.items[self.pending_changes.len];
@@ -650,6 +659,7 @@ fn removePendingChange(self: *Reactor, key: Key, id: u64) bool {
     return false;
 }
 
+/// Applies a single kqueue change, retrying interrupted syscalls.
 fn applyChange(self: *Reactor, native_change: std.c.Kevent) !void {
     const changes = [1]std.c.Kevent{native_change};
     var unused: [0]std.c.Kevent = .{};
@@ -672,13 +682,13 @@ fn applyChange(self: *Reactor, native_change: std.c.Kevent) !void {
 }
 
 /// Waits on kqueue until an event or deadline, discarding stale tokens.
-fn waitKqueue(self: *Reactor, events: []Key, deadline: ?u64) !usize {
+fn waitKqueue(self: *Reactor, events: []Key, timeout_ns: ?u64, deadline: ?u64) !usize {
     var native_events: [128]std.c.Kevent = undefined;
 
-    while (true) {
+    var remaining = timeout_ns;
+    while (true) : (remaining = try timeLeft(deadline)) {
         var ts: std.c.timespec = undefined;
-        if (deadline) |end| {
-            const ns = end -| try monotonic();
+        if (remaining) |ns| {
             ts = .{
                 .sec = @intCast(ns / std.time.ns_per_s),
                 .nsec = @intCast(ns % std.time.ns_per_s),
@@ -693,7 +703,7 @@ fn waitKqueue(self: *Reactor, events: []Key, deadline: ?u64) !usize {
             @intCast(
                 @min(events.len, native_events.len),
             ),
-            if (deadline != null) &ts else null,
+            if (remaining != null) &ts else null,
         );
 
         if (rc < 0) {
@@ -705,19 +715,11 @@ fn waitKqueue(self: *Reactor, events: []Key, deadline: ?u64) !usize {
         self.pending_changes.len = 0;
         var count: usize = 0;
         for (native_events[0..@intCast(rc)]) |event| {
-            const key = self.generations.get(event.udata) orelse continue;
-
             // EV_EOF and EV_ERROR are deliberately not filtered out.
-            events[count] = key;
+            events[count] = self.finish(@bitCast(event.udata)) orelse continue;
             count += 1;
-            _ = self.watches.remove(key);
-            _ = self.generations.remove(event.udata);
         }
-        if (count != 0 or rc == 0) return count;
-
-        if (deadline) |end| {
-            if (try monotonic() >= end) return 0;
-        }
+        if (count != 0 or rc == 0 or remaining == 0) return count;
     }
 }
 
@@ -730,7 +732,7 @@ fn flush(self: *Reactor) !void {
             error.SignalInterrupt => continue,
             error.CompletionQueueOvercommitted, error.SystemResources => {
                 // Preserve readiness under CQ pressure rather than discarding it.
-                if (try self.drain() == 0) return err;
+                if (try self.setAside() == 0) return err;
                 continue;
             },
             else => return err,
@@ -738,54 +740,79 @@ fn flush(self: *Reactor) !void {
     }
 }
 
-/// Copies available io_uring completions and updates corresponding watches.
-fn drain(self: *Reactor) !usize {
+/// Moves available completions to `events` and returns the number of keys stored.
+fn drain(self: *Reactor, events: []Key) !usize {
+    var total: usize = 0;
+    while (total < events.len) {
+        const token = self.backlog.pop() orelse break;
+        events[total] = self.finish(token) orelse continue;
+        total += 1;
+    }
+
+    var cqes: [64]linux.io_uring_cqe = undefined;
+    while (total < events.len) {
+        const room = @min(events.len - total, cqes.len);
+        const count = try self.copyCompletions(cqes[0..room]);
+        for (cqes[0..count]) |cqe| {
+            const token = try self.classify(cqe) orelse continue;
+            events[total] = self.finish(token) orelse continue;
+            total += 1;
+        }
+
+        if (count < room) break;
+    }
+    return total;
+}
+
+/// Moves available completions to the backlog and returns how many the kernel had.
+fn setAside(self: *Reactor) !usize {
     var cqes: [128]linux.io_uring_cqe = undefined;
     var total: usize = 0;
     while (true) {
-        const count = self.native.copy_cqes(&cqes, 0) catch |err| switch (err) {
-            error.SignalInterrupt => continue,
-            else => return err,
-        };
-
-        total += count;
+        try self.backlog.ensureUnusedCapacity(self.allocator, cqes.len);
+        const count = try self.copyCompletions(&cqes);
         for (cqes[0..count]) |cqe| {
-            try self.complete(cqe);
+            if (try self.classify(cqe)) |token| self.backlog.appendAssumeCapacity(token);
         }
 
+        total += count;
         if (count < cqes.len) return total;
     }
 }
 
-/// Marks a live watch ready or classifies a cancellation/stale completion.
-fn complete(self: *Reactor, cqe: linux.io_uring_cqe) !void {
+fn copyCompletions(self: *Reactor, cqes: []linux.io_uring_cqe) !usize {
+    while (true) {
+        return self.native.copy_cqes(cqes, 0) catch |err| switch (err) {
+            error.SignalInterrupt => continue,
+            else => return err,
+        };
+    }
+}
+
+/// Returns the registration whose readiness `cqe` reports, or null for the result of
+/// a cancellation and for a registration that has already ended.
+fn classify(self: *const Reactor, cqe: linux.io_uring_cqe) !?Token {
     if (cqe.user_data == 0) {
         // A poll may win its race with cancellation (ENOENT/EALREADY).
         if (cqe.res == 0 or cqe.res == -@as(i32, @backingInt(linux.E.NOENT)) or
             cqe.res == -@as(i32, @backingInt(linux.E.ALREADY)))
         {
-            return;
+            return null;
         }
 
         std.log.err("reactor poll_remove completion: {d}", .{cqe.res});
 
         return error.PollRemoveFailed;
     }
-    const key = self.generations.get(cqe.user_data) orelse {
-        // Only a canceled or previously completed generation may be stale.
-        if (cqe.res >= 0 or cqe.res == -@as(i32, @backingInt(linux.E.CANCELED))) return;
 
-        std.log.err("reactor stale poll completion {d}: {d}", .{ cqe.user_data, cqe.res });
-
-        return error.PollFailed;
-    };
-    if (cqe.res < 0 and cqe.res != -@as(i32, @backingInt(linux.E.BADF))) {
-        std.log.err("reactor poll completion {d}: {d}", .{ cqe.user_data, cqe.res });
+    const token: Token = @bitCast(cqe.user_data);
+    const current = self.isCurrent(token);
+    const expected: linux.E = if (current) .BADF else .CANCELED;
+    if (cqe.res < 0 and cqe.res != -@as(i32, @backingInt(expected))) {
+        std.log.err("reactor poll completion for descriptor {d}: {d}", .{ token.fd, cqe.res });
         return error.PollFailed;
     }
-
-    self.watches.getPtr(key).?.ready = true;
-    _ = self.generations.remove(cqe.user_data);
+    return if (current) token else null;
 }
 
 /// Enters io_uring once to submit queued SQEs and wait for a completion.

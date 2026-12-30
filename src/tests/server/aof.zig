@@ -70,7 +70,7 @@ fn keyDeadline(fixture: *ContextFixture, key: []const u8) !i64 {
     var iter = fixture.memory.?.iterator();
     defer iter.deinit();
     while (iter.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, key)) return entry.expired_at;
+        if (std.mem.eql(u8, entry.key, key)) return entry.expired_at;
     }
 
     return error.NotFound;
@@ -909,16 +909,16 @@ fn expectSameState(expected: *Memory, actual: *Memory) !void {
     var iterator = expected.iterator();
     defer iterator.deinit();
     while (iterator.next()) |entry| {
-        const value = actual.get(entry.key_ptr.*) catch |err| {
-            std.debug.print("missing key {s}\n", .{entry.key_ptr.*});
+        const value = actual.get(entry.key) catch |err| {
+            std.debug.print("missing key {s}\n", .{entry.key});
             return err;
         };
-        switch (entry.value_ptr.*) {
+        switch (entry.value) {
             .int => |number| try std.testing.expectEqual(number, value.int),
             .str => |text| try std.testing.expectEqualStrings(text, value.str),
             else => unreachable,
         }
-        try std.testing.expectEqual(entry.expired_at == 0, actual.ttl(entry.key_ptr.*) == -1);
+        try std.testing.expectEqual(entry.expired_at == 0, actual.ttl(entry.key) == -1);
     }
 }
 

@@ -29,7 +29,7 @@ pub fn replay(aof: *AOF) !void {
         var iterator = memory.historicalIterator();
         defer iterator.deinit();
         while (iterator.next()) |entry|
-            try staged.putExpiring(entry.key_ptr.*, entry.value_ptr.*, entry.expired_at);
+            try staged.putExpiring(entry.key, entry.value, entry.expired_at);
     }
 
     var protocol: Protocol = try .init(allocator);
