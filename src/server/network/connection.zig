@@ -118,9 +118,8 @@ pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
         self.read_chunk;
 
     if (self.receive_start > 0 and self.accumulator.capacity - self.accumulator.items.len < read_capacity) {
-        std.mem.copyForwards(
-            u8,
-            self.accumulator.items,
+        @memmove(
+            self.accumulator.items[0..pending_len],
             self.accumulator.items[self.receive_start..],
         );
         self.accumulator.shrinkRetainingCapacity(pending_len);
@@ -178,9 +177,8 @@ fn hasExcessCapacity(self: *const Self) bool {
 fn releaseExcessCapacity(self: *Self) void {
     const unread = self.accumulator.items.len - self.receive_start;
     if (self.accumulator.capacity - unread > self.quietCapacity()) {
-        std.mem.copyForwards(
-            u8,
-            self.accumulator.items,
+        @memmove(
+            self.accumulator.items[0..unread],
             self.accumulator.items[self.receive_start..],
         );
         self.receive_start = 0;
