@@ -308,7 +308,7 @@ fn submit(self: *Logger, level: LogLevel, record: []const u8, urgent: bool) void
 
 /// Wakes the writer thread if it is still in the given state.
 fn wake(self: *Logger, activity: Activity) void {
-    if (self.activity.cmpxchgStrong(activity, .awake, .seq_cst, .monotonic) != null,) {
+    if (self.activity.cmpxchgStrong(activity, .awake, .seq_cst, .monotonic) != null) {
         return;
     }
     runtime_io.get().futexWake(Activity, &self.activity.raw, 1);
