@@ -581,10 +581,18 @@ fn testHandshakeDeadline() !void {
     defer if (child.id != null) {
         _ = stopServer(&child) catch {};
     };
-    var socket = try connectUnsecure(Stream);
+    // Wait for the server first; only the evented backend supports timed reads on Windows.
+    var probe = try connectUnsecure(Stream);
+    probe.close();
+    var backend: runtime_io.Evented = undefined;
+    try backend.init(std.heap.page_allocator);
+    defer backend.deinit();
+    const evented = backend.io();
+    const address = try std.Io.net.IpAddress.parse(consts.HOST, consts.PORT);
+    var socket: Stream = .{ .io = evented, .socket = try address.connect(evented, .{ .mode = .stream }) };
     defer socket.close();
     var byte: [1]u8 = undefined;
-    const timeout: std.Io.Timeout = .{ .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{
+    const timeout: std.Io.Timeout = .{ .deadline = std.Io.Clock.Timestamp.now(evented, .awake).addDuration(.{
         .raw = .fromMilliseconds(5000),
         .clock = .awake,
     }) };

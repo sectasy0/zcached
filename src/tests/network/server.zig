@@ -280,12 +280,12 @@ test "Server waits for a port that is about to be released" {
     const io = running.backend.io();
     var holder = try running.fixture.config.address.ip.listen(io, .{});
     var held = true;
-    defer if (held) holder.deinit(io);
     running.fixture.config.address = Address.fromIp(holder.socket.address);
 
     running.server = try .init(running.fixture.allocator, io, running.fixture.context());
     running.task = try io.concurrent(Server.run, .{ &running.server, io });
     defer running.deinit(io);
+    defer if (held) holder.deinit(io);
     try io.sleep(.fromMilliseconds(50), .awake);
     try std.testing.expect(running.server.transport.listener == null);
     holder.deinit(io);
@@ -332,12 +332,13 @@ test "Server reports a port that stays in use" {
     try running.init();
     const io = running.backend.io();
     var holder = try running.fixture.config.address.ip.listen(io, .{});
-    defer holder.deinit(io);
     running.fixture.config.address = Address.fromIp(holder.socket.address);
 
     running.server = try .init(running.fixture.allocator, io, running.fixture.context());
     running.task = try io.concurrent(Server.run, .{ &running.server, io });
     defer running.deinit(io);
+    // Before the backend that owns it.
+    defer holder.deinit(io);
     try std.testing.expectError(error.AddressInUse, running.task.await(io));
 }
 

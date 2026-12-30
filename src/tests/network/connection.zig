@@ -185,7 +185,11 @@ test "Connection flushes responses larger than the old write chunk" {
 }
 
 test "Connection releases large buffers when the client goes quiet" {
-    const io = runtime_io.get();
+    // Only the server's own backend supports timed reads on Windows.
+    var backend: runtime_io.Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
     var listener = try StreamServer.init(io, .{});
     defer listener.deinit();
     try listener.listen(Address.initIp4(.{ 127, 0, 0, 1 }, 0));
@@ -219,7 +223,11 @@ test "Connection releases large buffers when the client goes quiet" {
 }
 
 test "a large client_buffer is not released and reserved again while the client is quiet" {
-    const io = runtime_io.get();
+    // Only the server's own backend supports timed reads on Windows.
+    var backend: runtime_io.Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const io = backend.io();
     var listener = try StreamServer.init(io, .{});
     defer listener.deinit();
     try listener.listen(Address.initIp4(.{ 127, 0, 0, 1 }, 0));

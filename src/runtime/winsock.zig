@@ -478,7 +478,7 @@ pub fn errorFromCode(code: c_int) anyerror {
 pub fn windowsError() anyerror {
     const code = errorCode();
     if (code != WSAEWOULDBLOCK and code != WSAEINPROGRESS and code != WSAEINTR and
-        code != 10053 and code != 10054)
+        code != 10053 and code != 10054 and code != 10048) // The caller reports a port in use.
     {
         std.log.err("WinSock operation failed with code {d}", .{code});
     }

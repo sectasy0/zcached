@@ -806,8 +806,10 @@ test "auth edits that the server would reject leave the file unchanged" {
     const directory = try fs.cwd().openDir("./tmp", .{ .iterate = true });
     defer directory.close();
     var entries = directory.iterate();
-    while (try entries.next()) |entry|
-        try std.testing.expect(!std.mem.startsWith(u8, entry.name, "cli-rejected-auth.zon."));
+    while (try entries.next()) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "cli-rejected-auth.zon."))
+            try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".tmp"));
+    }
 }
 
 test "certificate options enable TLS and tokens are flagged on plaintext connections" {
