@@ -374,7 +374,8 @@ pub fn writePanic(path: []const u8, msg: []const u8, first_address: usize) !void
 
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
-    try file_writer.seekTo((try file.stat(io)).size);
+    // Unlike `stat`, this needs no read access on Windows.
+    try file_writer.seekTo(try file.length(io));
     const writer = &file_writer.interface;
     try writer.print("== PANIC ==\n{s}\n", .{msg});
     try std.debug.writeCurrentStackTrace(

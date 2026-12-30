@@ -176,7 +176,8 @@ fn saveLocked(self: *Handler, fabric: *Fabric) !usize {
     try capture.begin();
     try capture.run(null);
     try file.inner.writePositionalAll(io, formatHeader(&header, capture.entries, capture.checksum.final()), 0);
-    const size: usize = @intCast((try file.stat()).size);
+    // Unlike `stat`, this works on a write-only file on Windows.
+    const size: usize = @intCast(try file.inner.length(io));
 
     try capture.checkDeadline();
     try file.sync();
