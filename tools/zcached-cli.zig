@@ -379,15 +379,39 @@ fn lockAuthFile(allocator: std.mem.Allocator, path: []const u8) !fs.DirectoryLoc
     };
 }
 
+/// Symbolic links followed before giving up, as on Linux.
+const MAX_LINKS = 40;
+
 /// Returns the file that a change to `path` replaces: the target of a symbolic
-/// link, or `path` itself if nothing exists there. The caller owns the result.
+/// link, or `path` itself if it is not a link. The caller owns the result.
+///
+/// Reads the links instead of asking for the name of the opened file. Another edit
+/// can replace that file in the meantime, and Windows then names a deleted file in
+/// a system directory, where no lock can be created.
 fn resolveTarget(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const resolved = fs.cwd().realpathAlloc(allocator, path) catch |err| switch (err) {
-        error.FileNotFound => return allocator.dupe(u8, path),
-        else => return err,
-    };
-    defer allocator.free(resolved);
-    return allocator.dupe(u8, resolved);
+    var target = try allocator.dupe(u8, path);
+    errdefer allocator.free(target);
+
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    for (0..MAX_LINKS) |_| {
+        const length = std.Io.Dir.cwd().readLink(runtime_io.get(), target, &buffer) catch |err| switch (err) {
+            // Windows also marks ordinary files this way, for example those kept in the cloud.
+            error.UnsupportedReparsePointType,
+            error.NotLink,
+            error.FileNotFound,
+            => return target,
+            else => return err,
+        };
+
+        const link = buffer[0..length];
+        const next = if (fs.path.isAbsolute(link))
+            try allocator.dupe(u8, link)
+        else
+            try fs.path.join(allocator, &.{ fs.path.dirname(target) orelse ".", link });
+        allocator.free(target);
+        target = next;
+    }
+    return error.SymLinkLoop;
 }
 
 const AuthDocument = struct {
@@ -732,27 +756,50 @@ test "auth edits keep the mode of the file and follow symbolic links" {
     }
 }
 
+test "auth edits follow chained and dangling symbolic links" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const root = "./tmp/cli-links";
+    fs.cwd().deleteTree(root) catch {};
+    defer fs.cwd().deleteTree(root) catch {};
+    try fs.cwd().makePath(root ++ "/real");
+
+    // The links are in another directory than the file, which does not exist at first.
+    try cwd.symLink(io, "second.zon", root ++ "/first.zon", .{});
+    try cwd.symLink(io, "real/auth.zon", root ++ "/second.zon", .{});
+    try addPrincipal(std.testing.allocator, .{ .file = root ++ "/first.zon", .id = "one", .token = test_token });
+    try addPrincipal(std.testing.allocator, .{ .file = root ++ "/first.zon", .id = "two", .token = test_token ++ "2" });
+
+    var document = try AuthDocument.load(std.testing.allocator, root ++ "/real/auth.zon");
+    defer document.deinit();
+    try std.testing.expectEqual(@as(usize, 2), document.principals.items.len);
+
+    try cwd.symLink(io, "loop.zon", root ++ "/loop.zon", .{});
+    try std.testing.expectError(error.SymLinkLoop, resolveTarget(std.testing.allocator, root ++ "/loop.zon"));
+}
+
 test "simultaneous auth edits are all kept" {
     const path = "./tmp/cli-parallel-auth.zon";
     try fs.cwd().makePath("./tmp");
     fs.cwd().deleteFile(path) catch {};
     defer fs.cwd().deleteFile(path) catch {};
     const Work = struct {
-        fn add(index: usize, failed: *std.atomic.Value(bool)) void {
+        fn add(index: usize, result: *anyerror!void) void {
             var id: [8]u8 = undefined;
             var token: [32]u8 = undefined;
-            addPrincipal(std.heap.page_allocator, .{
+            result.* = addPrincipal(std.heap.page_allocator, .{
                 .file = path,
                 .id = std.fmt.bufPrint(&id, "id{d}", .{index}) catch unreachable,
                 .token = std.fmt.bufPrint(&token, "{d:0>20}", .{index}) catch unreachable,
-            }) catch failed.store(true, .release);
+            });
         }
     };
-    var failed: std.atomic.Value(bool) = .init(false);
     var threads: [16]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Work.add, .{ index, &failed });
+    var results: [threads.len]anyerror!void = undefined;
+    for (&threads, &results, 0..) |*thread, *result, index| thread.* = try std.Thread.spawn(.{}, Work.add, .{ index, result });
     for (threads) |thread| thread.join();
-    try std.testing.expect(!failed.load(.acquire));
+    for (results) |result| try result;
     var document = try AuthDocument.load(std.testing.allocator, path);
     defer document.deinit();
     try std.testing.expectEqual(threads.len, document.principals.items.len);
