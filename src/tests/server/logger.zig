@@ -136,17 +136,13 @@ test "payload records are written after the flush interval or a full batch" {
 }
 
 test "a full queue drops records, keeps room for errors, and reports the count" {
-    for ([_]struct { bytes: usize, records: usize }{
-        .{ .bytes = 4096, .records = 1_000_000 },
-        .{ .bytes = 1024 * 1024, .records = 20 },
-    }) |limit| {
+    for ([_]usize{ 4096, 100_000 }) |limit| {
         const path = "./tmp/bounded-queue.log";
         fs.cwd().deleteFile(path) catch {};
         var logger = try Logger.init(std.testing.allocator, path, false);
         defer fs.cwd().deleteFile(path) catch {};
         defer logger.deinit();
-        logger.max_queued_bytes = limit.bytes;
-        logger.max_queued_records = limit.records;
+        logger.max_queued_bytes = limit;
         {
             // Stands in for a disk that does not accept writes.
             logger.write_mutex.lock();
@@ -154,9 +150,8 @@ test "a full queue drops records, keeps room for errors, and reports the count" 
             try logger.start();
             for (0..5000) |index| logger.info("filler {d}", .{index});
             logger.err("important", .{});
-            try std.testing.expect(logger.queue.items.len <= limit.bytes);
-            try std.testing.expect(logger.queued_records <= limit.records);
-            try std.testing.expect(logger.dropped_total > 4000);
+            try std.testing.expect(logger.queue.used() <= limit);
+            try std.testing.expect(logger.dropped_total.load(.monotonic) > 3000);
         }
         logger.stop();
 
@@ -164,7 +159,7 @@ test "a full queue drops records, keeps room for errors, and reports the count" 
         defer std.testing.allocator.free(bytes);
         try expectContains(bytes, "] important\n");
         var buffer: [64]u8 = undefined;
-        try expectContains(bytes, try std.fmt.bufPrint(&buffer, "event=log_records_dropped count={d}\n", .{logger.dropped_total}));
+        try expectContains(bytes, try std.fmt.bufPrint(&buffer, "event=log_records_dropped count={d}\n", .{logger.dropped_total.load(.monotonic)}));
     }
 }
 
@@ -186,6 +181,42 @@ test "records are single printable lines of bounded length" {
     try std.testing.expectStringEndsWith(bytes, "xxx... (307200 bytes)\n");
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, bytes, "\n"));
     try std.testing.expect(bytes.len < 2 * Logger.max_text_bytes);
+}
+
+test "a payload in parts gives the same record as one piece" {
+    const path = "./tmp/payload-parts.log";
+    fs.cwd().deleteFile(path) catch {};
+    defer fs.cwd().deleteFile(path) catch {};
+    var logger = try Logger.init(std.testing.allocator, path, false);
+    defer logger.deinit();
+
+    const limit = Logger.max_text_bytes;
+    var payload: [limit + 2]u8 = @splat('\n');
+    for (payload[0..], 0..) |*byte, index| if (index % 3 != 0) {
+        byte.* = 'x';
+    };
+    // Lengths around the limit, split before, at, and behind it.
+    for ([_]usize{ limit - 1, limit, limit + 1, limit + 2 }) |length| {
+        for ([_]usize{ 0, 1, limit - 1, limit, limit + 1 }) |split| {
+            const first = @min(split, length);
+            logger.logEvent(.Response, payload[0..length]);
+            logger.logEventParts(.Response, &.{ payload[0..first], "", payload[first..length] });
+        }
+    }
+
+    const bytes = try readLog(path);
+    defer std.testing.allocator.free(bytes);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var pairs: usize = 0;
+    while (lines.next()) |whole| : (pairs += 1) {
+        const label = "< response: ";
+        const parts = lines.next().?;
+        try std.testing.expectEqualStrings(
+            whole[std.mem.indexOf(u8, whole, label).?..],
+            parts[std.mem.indexOf(u8, parts, label).?..],
+        );
+    }
+    try std.testing.expectEqual(@as(usize, 20), pairs);
 }
 
 test "new log files are private" {
@@ -316,4 +347,82 @@ test "test logger error" {
     try std.testing.expectStringStartsWith(buffer, "ERROR [");
 
     fs.cwd().deleteTree("log") catch {};
+}
+
+test "records of concurrent threads stay whole, in order, and are all written or counted" {
+    const path = "./tmp/concurrent-records.log";
+    fs.cwd().deleteFile(path) catch {};
+    var logger = try Logger.init(std.testing.allocator, path, false);
+    defer fs.cwd().deleteFile(path) catch {};
+    defer logger.deinit();
+    // Small enough to fill up from time to time.
+    logger.max_queued_bytes = 256 * 1024;
+    logger.flush_interval_ms = std.math.maxInt(u32);
+    try logger.start();
+
+    const count = 5000;
+    const Producer = struct {
+        fn run(target: *Logger, id: usize) void {
+            for (0..count) |index| {
+                var buffer: [600]u8 = undefined;
+                const size = (index * 37 + id) % 500;
+                const text = std.fmt.bufPrint(&buffer, "{d} {d} {d} ", .{ id, index, size }) catch unreachable;
+                @memset(buffer[text.len..][0..size], 'a' + @as(u8, @intCast(id)));
+                target.logEvent(.Request, buffer[0 .. text.len + size]);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*thread, id| thread.* = try .spawn(.{}, Producer.run, .{ &logger, id });
+    for (threads) |thread| thread.join();
+    logger.stop();
+
+    const bytes = try readLog(path);
+    defer std.testing.allocator.free(bytes);
+    var next: [threads.len]usize = @splat(0);
+    var written: usize = 0;
+    var dropped: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const report = "event=log_records_dropped count=";
+        if (std.mem.indexOf(u8, line, report)) |start| {
+            dropped += try std.fmt.parseInt(usize, line[start + report.len ..], 10);
+            continue;
+        }
+        const label = "] > request: ";
+        const start = std.mem.indexOf(u8, line, label) orelse return error.BrokenRecord;
+        var fields = std.mem.splitScalar(u8, line[start + label.len ..], ' ');
+        const id = try std.fmt.parseInt(usize, fields.next().?, 10);
+        const index = try std.fmt.parseInt(usize, fields.next().?, 10);
+        const size = try std.fmt.parseInt(usize, fields.next().?, 10);
+        try std.testing.expect(index >= next[id]);
+        next[id] = index + 1;
+        const text = fields.rest();
+        try std.testing.expectEqual(size, text.len);
+        for (text) |byte| try std.testing.expectEqual('a' + @as(u8, @intCast(id)), byte);
+        written += 1;
+    }
+    try std.testing.expectEqual(threads.len * count, written + dropped);
+    try std.testing.expectEqual(dropped, logger.dropped_total.load(.monotonic));
+}
+
+test "an idle writer thread is woken by every urgent record" {
+    const path = "./tmp/woken-writer.log";
+    fs.cwd().deleteFile(path) catch {};
+    var logger = try Logger.init(std.testing.allocator, path, false);
+    defer fs.cwd().deleteFile(path) catch {};
+    defer logger.deinit();
+    logger.flush_interval_ms = std.math.maxInt(u32);
+    try logger.start();
+    // A lost wakeup would leave a record in the queue for good.
+    for (0..20_000) |index| {
+        if (index % 3 == 0) logger.logEvent(.Request, "first");
+        logger.info("record {d}", .{index});
+        var spins: usize = 0;
+        while (logger.queue.used() != 0) : (spins += 1) {
+            if (spins > 10_000) runtime_io.sleepNanoseconds(std.time.ns_per_ms);
+            if (spins > 15_000) return error.WakeupLost;
+            std.atomic.spinLoopHint();
+        }
+    }
 }

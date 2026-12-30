@@ -248,17 +248,18 @@ fn sendSimple(self: *Processor, connection: *Connection, text: []const u8) void 
     };
 }
 
-/// Handles GET through storage's read-locked value callback to serialize directly to output.
+/// Handles GET through storage's read-locked node callback. Serializes the value directly
+/// to the output, or refers to it there if it is large.
 /// Rolls back partial output before reporting lookup, serialization, or terminator errors.
 fn processGet(self: *Processor, connection: *Connection, key: []const u8) void {
     const output_start = connection.tx_accumulator.items.len;
+    const insertions_start = connection.insertions.items.len;
     const fabric = &self.context.resources.memory.fabric;
     const output: ValueOutput = .{
         .connection = connection,
         .fabric = fabric,
         .max_response = self.context.config.network.max_response_bytes,
-        // The log takes the reply from the output buffer.
-        .share = !self.context.config.log_network_payloads and connection.canInsert(),
+        .share = connection.canInsert(),
     };
     fabric.withNode(key, &output, appendNode) catch |err| {
         connection.truncateOutput(output_start);
@@ -273,7 +274,16 @@ fn processGet(self: *Processor, connection: *Connection, key: []const u8) void {
     };
 
     if (self.context.config.log_network_payloads) {
-        self.context.resources.logger.logEvent(.Response, connection.tx_accumulator.items[output_start .. connection.tx_accumulator.items.len - 1]);
+        const logger = self.context.resources.logger;
+        const reply = connection.tx_accumulator.items[output_start .. connection.tx_accumulator.items.len - 1];
+        if (connection.insertions.items.len == insertions_start) {
+            logger.logEvent(.Response, reply);
+        } else {
+            // The connection keeps the value until it has sent the reply.
+            const insertion = connection.insertions.items[insertions_start];
+            const split = insertion.position - output_start;
+            logger.logEventParts(.Response, &.{ reply[0..split], insertion.shared.text, reply[split..] });
+        }
     }
 }
 

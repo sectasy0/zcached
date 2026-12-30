@@ -38,7 +38,7 @@ socket traffic goes through the same reactor as plaintext traffic.
 | `Processor` | Extracts complete frames, parses commands, encodes responses, and compacts unread bytes. | [requests.zig](../../src/server/processing/requests.zig) |
 | Command handler and storage | Execute commands synchronously in the connection task; storage methods provide their own locking. | [commands.zig](../../src/server/processing/commands.zig), [memory.zig](../../src/server/storage/memory.zig) |
 | Access policy | Stateless IP whitelist verification, including rejection logging. | [access.zig](../../src/server/middleware/access.zig) |
-| `Logger` | Formats records into a bounded queue in the calling task; its own thread writes them in batches. | [logger.zig](../../src/server/logger.zig) |
+| `Logger` | Formats records in the calling task and appends them to a bounded lock-free queue; its own thread writes them in batches. | [logger.zig](../../src/server/logger.zig), [record_queue.zig](../../src/server/record_queue.zig) |
 | Background `Agent` | Serializes recurring AOF flushes and other scheduled work on an existing database background thread. | [agent.zig](../../src/server/background/agent.zig), [aof.zig](../../src/server/storage/aof.zig) |
 
 The network supervisor and former listener responsibilities live together:
@@ -322,7 +322,7 @@ is no fallback to Threaded network tasks or epoll.
 | Parsing and snapshot arenas | The connection's `Processor.protocol`; reset after each command once encoding/log copies are complete, destroyed with the processor. |
 | Semaphore permit | Reserved before `accept`; held through access verification, handshake, processing, and teardown. |
 | Fiber stack / copied task closure | Evented backend; finished stacks are cached up to the per-backend limit or freed, while future results remain until await/cancel. |
-| Log records | Formatted text is copied into the logger's queue before the call returns, so arguments and payloads are never retained. The queue and the batch being written are swapped, not copied. |
+| Log records | Formatted text is copied into the logger's queue before the call returns, so arguments and payloads are never retained. The writer thread copies them into its batch and frees their space before it writes. |
 | AOF scheduled callback | Non-owning AOF pointer protected by a cancelable task handle; cancellation waits for an executing callback. |
 
 Passing `Stream`, addresses, or `Context` by value copies metadata and pointers,
@@ -463,14 +463,14 @@ In particular, this is **not** an end-to-end zero-copy design.
 | Incomplete-tail compaction | `@memmove` moves the unread suffix to offset zero. | Conditional in-place copy, only when tail capacity is insufficient for the next read. |
 | Protocol parsing | String/line slices borrow input; arrays/maps/sets allocate container storage in an arena. | Not a deep copy of every request value. |
 | Database `SET` | `Memory.put` routes through Fabric and copies the value; a new key is duplicated. | Each shard's allocator owns data independently of network buffers; compatible string overwrites reuse their storage. |
-| Database `GET` | The value is encoded into the transmit array while holding the shard read lock. A string of 16 KiB or more is referenced instead, except with TLS, with payload logging, and on Windows. | No intermediate copy; a referenced value stays allocated until its reply was sent or given up. |
+| Database `GET` | The value is encoded into the transmit array while holding the shard read lock. A string of 16 KiB or more is referenced instead, except with TLS and on Windows. | No intermediate copy; a referenced value stays allocated until its reply was sent or given up. |
 | Database `MGET` / `KEYS` | Values or keys are copied while holding the relevant shard read locks. | Command-owned snapshots; no storage-borrowed payload survives into network response encoding. |
 | Response encoding | The shared encoder appends scalars, strings, and compound elements directly to the TX array. | One-pass encoding; no repeated concatenation of growing prefixes or separate response-sized staging allocation. |
 | Transmit accumulation | Encoded bytes and delimiters are already in the transmit array. | Connection-owned heap array; growth may relocate its allocation. |
 | Plaintext transmission | Successive slices are passed to the backend until all bytes are accepted. Referenced values are first prefetched, because the kernel copies uncached memory slowly. | No additional full-response application staging buffer. |
 | TLS receive | Ciphertext is read into a 16 KiB local buffer, copied into an input memory BIO, then decrypted into the caller's buffer. | Additional TLS staging/BIO storage; see the TLS diagram. |
 | TLS transmission | OpenSSL encodes records into an output BIO; `BIO_read` copies them into a 16 KiB local buffer before socket writes. | Additional record staging; not direct fd-based TLS. |
-| Request/response logging | The connection task escapes at most the first 4 KiB of a payload directly into the log queue. | No allocation per record and no full payload copy; formatting runs under the logger mutex. |
+| Request/response logging | The connection task escapes at most the first 4 KiB of a payload into a buffer of its thread, also from a referenced value, and copies the record to the log queue. The queue never refers to stored values. | No allocation per record, no full payload copy, and no lock: tasks only compete for the atomic reservation of queue space. |
 | Mutation AOF append | The shared encoder appends command elements directly to the mutex-protected AOF buffer. | No temporary descriptor array or encoded-command staging buffer; `.no` skips encoding entirely. |
 
 Protocol strings must not outlive the receive frame unless copied into a
@@ -704,7 +704,7 @@ Relevant automated coverage:
 | Receive accumulation, pending writes, size checks | [tests/network/connection.zig](../../src/tests/network/connection.zig) |
 | Whitelist rejection and IP-only matching | [tests/server/access.zig](../../src/tests/server/access.zig) |
 | Authentication limits, key scopes, and log contents | [tests/server/auth.zig](../../src/tests/server/auth.zig) |
-| Log queue ownership, limits, escaping, batching, and panic records | [tests/server/logger.zig](../../src/tests/server/logger.zig) |
+| Log queue ownership, limits, escaping, batching, and panic records | [tests/server/logger.zig](../../src/tests/server/logger.zig), [tests/server/record_queue.zig](../../src/tests/server/record_queue.zig) |
 | Delayed queue wakeup, cancellation synchronization, rescheduling | [tests/background/agent.zig](../../src/tests/background/agent.zig) |
 | Queued AOF flush and cancellation before AOF destruction | [tests/server/aof.zig](../../src/tests/server/aof.zig) |
 | Plaintext/TLS commands, large payloads, handshake/shutdown regressions | [tests/e2e/main.zig](../../src/tests/e2e/main.zig) |

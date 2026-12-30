@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const fs = @import("fs");
+const builtin = @import("builtin");
 const ctime = @import("c");
 
 /// Resolves an enum name or tagged-union tag name without regard to ASCII case.
@@ -35,7 +36,13 @@ pub fn timestampf(buff: []u8) usize {
     var buffer: [40]u8 = undefined;
 
     const time = ctime.time(null);
-    const local_time = ctime.localtime(&time);
+    // Threads format timestamps concurrently, and `localtime` returns shared memory,
+    // except on Windows, where each thread has its own.
+    var storage: ctime.struct_tm = undefined;
+    const local_time = if (builtin.os.tag == .windows)
+        ctime.localtime(&time)
+    else
+        ctime.localtime_r(&time, &storage);
 
     const time_len = ctime.strftime(
         &buffer,

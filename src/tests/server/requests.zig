@@ -9,6 +9,7 @@ const Auth = @import("../../server/auth.zig");
 
 const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
+const Logger = @import("../../server/logger.zig");
 
 const Processor = @import("../../server/processing/requests.zig");
 const AOF = @import("../../server/storage/aof.zig");
@@ -744,14 +745,56 @@ test "GET sends large values from the storage" {
     try std.testing.expectStringStartsWith(connection.tx_accumulator.items, "-");
 }
 
-test "large values are copied into the reply when it is logged" {
-    const text: [16 * 1024]u8 = @splat('x');
+test "a reply with a large value is logged like any other" {
+    const path = "./tmp/large-reply.log";
+    fs.cwd().deleteFile(path) catch {};
+    defer fs.cwd().deleteFile(path) catch {};
+    var logger = try Logger.init(std.testing.allocator, path, false);
+    defer logger.deinit();
+
+    // The recorded part ends inside the value and contains bytes that are escaped.
+    var text: [16 * 1024]u8 = undefined;
+    for (&text, 0..) |*byte, index| byte.* = @truncate(index *% 31);
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
     try fixture.create_memory();
     fixture.config.log_network_payloads = true;
     try fixture.memory.?.put("key", .{ .str = &text });
-    try expectExchange(&fixture, "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03", "$16384\r\n" ++ text ++ "\r\n\x03");
+    var context = fixture.context();
+    context.resources.logger = &logger;
+
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, context);
+    defer processor.deinit();
+    const get = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03";
+    try connection.accumulator.appendSlice(get ++ get);
+    processor.deframe(&connection);
+    if (builtin.os.tag != .windows) {
+        try std.testing.expectEqual(@as(usize, 2), connection.insertions.items.len);
+    }
+
+    // What the record looks like if the reply is in one piece.
+    logger.logEvent(.Response, "$16384\r\n" ++ text ++ "\r\n");
+
+    const file = try fs.cwd().openFile(path, .{});
+    defer file.close();
+    const bytes = try file.readToEndAllocOptions(std.testing.allocator, 1024 * 1024, null, .@"1", 0);
+    defer std.testing.allocator.free(bytes);
+    const label = "< response: ";
+    var records: [3][]const u8 = undefined;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const start = std.mem.indexOf(u8, line, label) orelse continue;
+        records[count] = line[start..];
+        count += 1;
+    }
+    try std.testing.expectEqual(records.len, count);
+    try std.testing.expectStringEndsWith(records[2], "... (16394 bytes)");
+    try std.testing.expectEqualStrings(records[2], records[0]);
+    try std.testing.expectEqualStrings(records[2], records[1]);
 }
 
 fn expectExchange(fixture: *ContextFixture, request: []const u8, expected: []const u8) !void {

@@ -11,6 +11,7 @@ comptime {
     _ = @import("tests/server/config.zig");
     _ = @import("tests/server/cli.zig");
     _ = @import("tests/server/logger.zig");
+    _ = @import("tests/server/record_queue.zig");
     if (@import("builtin").os.tag != .windows) _ = @import("tests/server/daemon.zig");
     _ = @import("tests/server/utils.zig");
 
