@@ -96,13 +96,19 @@ pub const File = struct {
         while (rest.len != 0) {
             const length = @min(rest.len, max_transfer);
             try self.inner.writeStreamingAll(runtime_io.get(), rest[0..length]);
+
             rest = rest[length..];
         }
     }
 
     /// Writes one streaming chunk and returns the number of bytes accepted.
     pub fn write(self: File, bytes: []const u8) !usize {
-        return self.inner.writeStreaming(runtime_io.get(), &.{}, &.{bytes}, 1);
+        return self.inner.writeStreaming(
+            runtime_io.get(),
+            &.{},
+            &.{bytes},
+            1,
+        );
     }
 
     /// Creates a streaming writer using caller-owned scratch storage.
@@ -113,10 +119,16 @@ pub const File = struct {
     /// Waits until written data has reached the storage device itself.
     pub fn sync(self: File) !void {
         try self.inner.sync(runtime_io.get());
+
         // On macOS fsync leaves data in the drive's volatile cache. Some network
         // and external file systems do not support flushing it, so ignore errors.
-        if (builtin.os.tag.isDarwin())
-            _ = std.posix.system.fcntl(self.inner.handle, std.posix.F.FULLFSYNC, @as(c_int, 1));
+        if (builtin.os.tag.isDarwin()) {
+            _ = std.posix.system.fcntl(
+                self.inner.handle,
+                std.posix.F.FULLFSYNC,
+                @as(c_int, 1),
+            );
+        }
     }
 
     /// Seeks to `offset` bytes relative to end-of-file; negative targets fail.
@@ -125,6 +137,7 @@ pub const File = struct {
         const size = (try self.inner.stat(io)).size;
         const target = @as(i128, size) + offset;
         if (target < 0) return error.InvalidArgument;
+
         try io.vtable.fileSeekTo(io.userdata, self.inner, @intCast(target));
     }
 
@@ -165,17 +178,35 @@ pub const Dir = struct {
 
     /// Opens a file relative to this directory and transfers handle ownership.
     pub fn openFile(self: Dir, path_arg: []const u8, options: OpenFileOptions) !File {
-        return .{ .inner = try self.inner.openFile(runtime_io.get(), path_arg, options) };
+        return .{
+            .inner = try self.inner.openFile(
+                runtime_io.get(),
+                path_arg,
+                options,
+            ),
+        };
     }
 
     /// Creates or opens a file relative to this directory.
     pub fn createFile(self: Dir, path_arg: []const u8, options: CreateFileOptions) !File {
-        return .{ .inner = try self.inner.createFile(runtime_io.get(), path_arg, options) };
+        return .{
+            .inner = try self.inner.createFile(
+                runtime_io.get(),
+                path_arg,
+                options,
+            ),
+        };
     }
 
     /// Opens a child directory relative to this directory.
     pub fn openDir(self: Dir, path_arg: []const u8, options: OpenOptions) !Dir {
-        return .{ .inner = try self.inner.openDir(runtime_io.get(), path_arg, options) };
+        return .{
+            .inner = try self.inner.openDir(
+                runtime_io.get(),
+                path_arg,
+                options,
+            ),
+        };
     }
 
     /// Starts iteration over this directory; the iterator borrows its handle.
@@ -185,17 +216,62 @@ pub const Dir = struct {
 
     /// Creates a single directory with the runtime's default permissions.
     pub fn makeDir(self: Dir, path_arg: []const u8) !void {
-        try self.inner.createDir(runtime_io.get(), path_arg, .default_dir);
+        try self.inner.createDir(
+            runtime_io.get(),
+            path_arg,
+            .default_dir,
+        );
     }
 
     /// Creates the path and any missing parent directories.
     pub fn makePath(self: Dir, path_arg: []const u8) !void {
-        try self.inner.createDirPath(runtime_io.get(), path_arg);
+        try self.createPath(path_arg, .default_dir);
     }
 
     /// Like `makePath`, but new directories are accessible only to the owner.
     pub fn makePrivatePath(self: Dir, path_arg: []const u8) !void {
-        _ = try self.inner.createDirPathStatus(runtime_io.get(), path_arg, private_dir);
+        try self.createPath(path_arg, private_dir);
+    }
+
+    /// Replaces the standard `createDirPath`, which never returns if a parent exists
+    /// but nothing can be created in it, as with "./name" in a deleted directory.
+    fn createPath(self: Dir, path_arg: []const u8, permissions: Io.File.Permissions) !void {
+        const io = runtime_io.get();
+
+        var components = path.componentIterator(path_arg);
+        var component = components.last() orelse {
+            return error.BadPathName;
+        };
+
+        var parent_exists = false;
+        while (true) {
+            self.inner.createDir(io, component.path, permissions) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    const stat = try self.inner.statFile(
+                        io,
+                        component.path,
+                        .{ .follow_symlinks = false },
+                    );
+
+                    if (stat.kind != .directory) {
+                        return error.NotDir;
+                    }
+                },
+                error.FileNotFound => {
+                    if (parent_exists) {
+                        return err;
+                    }
+
+                    component = components.previous() orelse {
+                        return err;
+                    };
+                    continue;
+                },
+                else => return err,
+            };
+            parent_exists = true;
+            component = components.next() orelse return;
+        }
     }
 
     /// Removes a file relative to this directory.
@@ -215,17 +291,30 @@ pub const Dir = struct {
 
     /// Resolves a path and allocates its NUL-terminated absolute form.
     pub fn realpathAlloc(self: Dir, allocator: std.mem.Allocator, path_arg: []const u8) ![:0]u8 {
-        return self.inner.realPathFileAlloc(runtime_io.get(), path_arg, allocator);
+        return self.inner.realPathFileAlloc(
+            runtime_io.get(),
+            path_arg,
+            allocator,
+        );
     }
 
     /// Returns metadata for a path relative to this directory.
     pub fn statFile(self: Dir, path_arg: []const u8) !Io.File.Stat {
-        return self.inner.statFile(runtime_io.get(), path_arg, .{});
+        return self.inner.statFile(
+            runtime_io.get(),
+            path_arg,
+            .{},
+        );
     }
 
     /// Renames a child path within this directory.
     pub fn rename(self: Dir, old_path: []const u8, new_path: []const u8) !void {
-        try self.inner.rename(old_path, self.inner, new_path, runtime_io.get());
+        try self.inner.rename(
+            old_path,
+            self.inner,
+            new_path,
+            runtime_io.get(),
+        );
     }
 
     /// A stateful iterator borrowing the open directory handle.
@@ -243,9 +332,13 @@ pub const Dir = struct {
 /// Makes a rename or creation of `file_path` durable by syncing its directory.
 /// Windows journals directory changes and offers no equivalent operation.
 pub fn syncParent(file_path: []const u8) !void {
-    if (builtin.os.tag == .windows) return;
+    if (builtin.os.tag == .windows) {
+        return;
+    }
+
     const dir = try cwd().openDir(path.dirname(file_path) orelse ".", .{ .iterate = true });
     defer dir.close();
+
     while (true) switch (std.posix.errno(std.posix.system.fsync(dir.inner.handle))) {
         // Some filesystems do not support syncing directories.
         .SUCCESS, .INVAL => return,
@@ -260,9 +353,15 @@ pub fn syncParent(file_path: []const u8) !void {
 /// drops the lock when the file closes or the process ends, so a crash never
 /// leaves it behind.
 pub fn acquireLock(lock_path: []const u8) !File {
-    const file = try cwd().createFile(lock_path, .{ .truncate = false, .permissions = private_file });
+    const file = try cwd().createFile(
+        lock_path,
+        .{ .truncate = false, .permissions = private_file },
+    );
     errdefer file.close();
-    if (!try file.tryLock(.exclusive)) return error.AlreadyLocked;
+
+    if (!try file.tryLock(.exclusive)) {
+        return error.AlreadyLocked;
+    }
     return file;
 }
 
@@ -276,8 +375,14 @@ pub const DirectoryLock = struct {
     pub fn acquire(allocator: std.mem.Allocator, file_path: []const u8, timeout_ms: i64) !DirectoryLock {
         const deadline = runtime_io.awakeMilliseconds() + timeout_ms;
         while (true) {
-            if (try tryAcquire(allocator, file_path)) |file| return .{ .file = file };
-            if (runtime_io.awakeMilliseconds() >= deadline) return error.AlreadyLocked;
+            if (try tryAcquire(allocator, file_path)) |file| {
+                return .{ .file = file };
+            }
+
+            if (runtime_io.awakeMilliseconds() >= deadline) {
+                return error.AlreadyLocked;
+            }
+
             runtime_io.sleepNanoseconds(10 * std.time.ns_per_ms);
         }
     }
@@ -290,10 +395,19 @@ pub const DirectoryLock = struct {
         if (builtin.os.tag == .windows) {
             const lock_path = try std.fmt.allocPrint(allocator, "{s}.lock", .{file_path});
             defer allocator.free(lock_path);
-            return acquireLock(lock_path) catch |err| if (err == error.AlreadyLocked) null else err;
+
+            return acquireLock(lock_path) catch |err| {
+                if (err == error.AlreadyLocked) {
+                    return null;
+                } else {
+                    return err;
+                }
+            };
         }
+
         const dir = try cwd().openDir(path.dirname(file_path) orelse ".", .{ .iterate = true });
         errdefer dir.close();
+
         while (true) switch (std.posix.errno(std.posix.system.flock(dir.inner.handle, std.posix.LOCK.EX | std.posix.LOCK.NB))) {
             .SUCCESS => return .{ .inner = .{ .handle = dir.inner.handle, .flags = .{ .nonblocking = false } } },
             .AGAIN => {

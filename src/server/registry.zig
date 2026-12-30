@@ -106,8 +106,9 @@ pub const Ownership = enum {
 pub const Spec = struct {
     /// Always changes stored data on success, so it must reach the journal.
     mutates: bool,
-    /// Runs under the mutation lock when journaling is on. True for every
-    /// mutating command and for reads that can change expiry.
+    /// May append to the journal, so it is refused once a journal failure or a
+    /// shutdown stopped the server. True for every mutating command and for reads
+    /// that can change expiry.
     ordered: bool,
     /// Listed by `COMMAND` and accepted from clients.
     public: bool = true,

@@ -4,6 +4,8 @@
 const std = @import("std");
 
 pub const SOCKET = usize;
+const IPPROTO_TCP = 6;
+const TCP_NODELAY = 1;
 pub const INVALID_SOCKET = std.math.maxInt(SOCKET);
 pub const POLLIN = 0x0100;
 pub const POLLOUT = 0x0010;
@@ -144,6 +146,12 @@ pub fn setNonblocking(value: SOCKET) !void {
     if (ioctlsocket(value, FIONBIO, &enabled) != 0) {
         return windowsError();
     }
+}
+
+/// Turns off Nagle's algorithm, see `sendImmediately` in `evented/posix.zig`.
+pub fn sendImmediately(value: SOCKET) void {
+    const enabled: c_int = 1;
+    _ = setsockopt(value, IPPROTO_TCP, TCP_NODELAY, @ptrCast(&enabled), @sizeOf(c_int));
 }
 
 pub fn bindSocket(value: SOCKET, address: *const anyopaque, length: usize) !void {

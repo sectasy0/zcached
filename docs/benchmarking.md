@@ -47,5 +47,5 @@ release. A baseline update requires an explicit review note that explains a
 real workload/environment change or a deliberate product tradeoff; a candidate
 cannot update its baseline merely to make CI pass.
 
-Published 1.0 reference results and the original host configuration are in the
-[README benchmark results](../README.md#pipelining-stress-results).
+Published 1.0 reference results and their host configuration are in the
+[README benchmark results](../README.md#benchmark-results).

@@ -5,7 +5,10 @@
 //! for the next flush. A rewrite streams a point-in-time baseline to a new file,
 //! copies the records journaled meanwhile, and replaces the journal.
 //!
-//! Lock order: `rewrite_mutex`, `Memory.mutation_lock`, `flush_mutex`, `mutex`.
+//! Records are appended while the mutated shards are locked, which keeps the records
+//! of a key in order without a lock shared by all mutations.
+//!
+//! Lock order: `rewrite_mutex`, shard locks, `flush_mutex`, `mutex`.
 
 const std = @import("std");
 const sync = @import("sync");
@@ -40,6 +43,9 @@ const BASELINE = "*1\r\n$5\r\nFLUSH\r\n\x03";
 /// A rewrite stops copying concurrently once less than this remains, and copies
 /// the rest while mutations wait.
 const FINAL_COPY_SIZE = 1024 * 1024;
+/// With `.auto`, mutations wait for the disk only while more than this is not durable
+/// yet. It bounds both the memory used and the data that a crash can lose.
+pub const AUTO_PENDING_LIMIT = 1024 * 1024;
 /// Delay before a failed automatic rewrite is attempted again.
 const REWRITE_RETRY_SECONDS = 60;
 
@@ -69,7 +75,7 @@ synced: u64 = 0,
 
 /// Scheduled periodic flush task for the `.everysec` strategy.
 flush_task: ?Agent.ScheduledTask = null,
-/// Performs flushes for `.always`, so that one sync covers every waiting client.
+/// Performs flushes for `.always` and `.auto`, so that one sync covers many clients.
 commit_thread: ?std.Thread = null,
 commit_requested: sync.Condition = .{},
 commit_done: sync.Condition = .{},
@@ -188,6 +194,8 @@ pub fn appendBuffered(self: *Self, command: []const u8) !void {
     self.mutex.lock();
     defer self.mutex.unlock();
 
+    // A record after a missing one could change the result of replaying its key.
+    if (self.failed.load(.acquire)) return error.PersistenceStopped;
     errdefer self.failed.store(true, .release);
     const terminated = command[command.len - 1] == frame.DELIMITER;
     try self.buffer.ensureUnusedCapacity(command.len + 1);
@@ -232,8 +240,9 @@ fn recordAppended(self: *Self, appended_size: usize) !void {
 }
 
 /// Applies the flush policy to everything appended before this call.
-/// For `.always` it returns once those records are on disk. Call it without
-/// holding `Memory.mutation_lock` so that concurrent commits share one sync.
+/// For `.always` it returns once those records are on disk. For `.auto` it starts a
+/// flush at the threshold, and waits only if the disk falls behind. Call it without
+/// holding a shard lock so that concurrent commits share one sync.
 pub fn commit(self: *Self) !void {
     switch (self.strategy) {
         .always => {
@@ -245,28 +254,48 @@ pub fn commit(self: *Self) !void {
             }
             defer self.mutex.unlock();
             self.commit_requested.signal();
-            while (self.synced < target) {
-                if (self.commit_error) |err| return err;
-                self.commit_done.wait(&self.mutex);
-            }
+            try self.waitSynced(target);
         },
         .auto => {
             self.mutex.lock();
-            const due = self.buffer.items.len >= self.auto_flush_threshold;
-            self.mutex.unlock();
-            if (due) try self.flush();
+            const due = self.flushDue();
+            if (self.commit_thread == null) {
+                self.mutex.unlock();
+                return if (due) self.flush();
+            }
+            defer self.mutex.unlock();
+            if (self.commit_error) |err| return err;
+            if (due) self.commit_requested.signal();
+            // Above the threshold, so what is waited for is always being flushed.
+            const limit = @max(AUTO_PENDING_LIMIT, self.auto_flush_threshold *| 2);
+            try self.waitSynced(self.appended -| limit);
         },
         // Buffered data is flushed by the background task queue.
         .everysec, .no => {},
     }
 }
 
+/// Waits until the first `target` appended bytes are durable. The caller holds `mutex`.
+fn waitSynced(self: *Self, target: u64) !void {
+    while (self.synced < target) {
+        if (self.commit_error) |err| return err;
+        self.commit_done.wait(&self.mutex);
+    }
+}
+
+/// Whether the commit thread has work. Counts records that a failed flush left
+/// behind, too. The caller holds `mutex`.
+fn flushDue(self: *const Self) bool {
+    const pending = self.appended - self.synced;
+    return if (self.strategy == .auto) pending >= self.auto_flush_threshold else pending != 0;
+}
+
 fn runCommits(self: *Self) void {
     while (true) {
         self.mutex.lock();
-        while (self.synced == self.appended and !self.commit_stopping)
+        while (!self.flushDue() and !self.commit_stopping)
             self.commit_requested.wait(&self.mutex);
-        const finished = self.synced == self.appended;
+        const finished = !self.flushDue();
         self.mutex.unlock();
         if (finished) return;
 
@@ -302,7 +331,7 @@ pub fn pendingBytes(self: *Self) u64 {
 /// Starts the background flushing that the strategy needs. Repeated calls are harmless.
 /// The journal must not move in memory afterwards.
 pub fn start(self: *Self) !void {
-    if (self.strategy == .always and self.commit_thread == null)
+    if ((self.strategy == .always or self.strategy == .auto) and self.commit_thread == null)
         self.commit_thread = try std.Thread.spawn(.{}, runCommits, .{self});
     if (self.strategy == .everysec and self.flush_task == null)
         self.flush_task = try self.context.resources.agent.scheduleCancelable(flushQueued, .{self}, 1);
@@ -476,20 +505,22 @@ fn performRewrite(self: *Self) !void {
 
     // The baseline equals the state after exactly the first `copied` journal bytes.
     var copied: u64 = start: {
-        memory.mutation_lock.lockUrgent();
-        defer memory.mutation_lock.unlock();
+        // Mutations append their records before they release their shards.
+        memory.fabric.lockAll();
+        defer memory.fabric.unlockAll();
         if (!running.load(.acquire)) return error.PersistenceStopped;
-        try capture.begin();
+        try capture.beginLocked();
         break :start self.size.load(.seq_cst);
     };
     if (self.test_rewrite_started) |event| event.set();
     if (self.test_rewrite_gate) |event| event.wait();
     try capture.run(running);
 
-    // Copy records journaled meanwhile, without stopping writers, until few remain.
+    // Copy records journaled meanwhile until few remain. `lockUrgent` is needed because
+    // under constant load the next flush always follows immediately.
     for (0..8) |_| {
         const end = end: {
-            self.flush_mutex.lock();
+            self.flush_mutex.lockUrgent();
             defer self.flush_mutex.unlock();
             try self.flushExclusive();
             break :end (try self.journal.stat()).size;
@@ -501,15 +532,18 @@ fn performRewrite(self: *Self) !void {
     }
     try rewritten.sync();
 
-    memory.mutation_lock.lockUrgent();
-    defer memory.mutation_lock.unlock();
-    self.flush_mutex.lock();
+    // Only flushes change the journal file. Mutations continue and stay in the buffer.
+    self.flush_mutex.lockUrgent();
     defer self.flush_mutex.unlock();
     if (!running.load(.acquire)) return error.PersistenceStopped;
     try self.flushExclusive();
     const end = (try self.journal.stat()).size;
     // Offsets are derived from this counter; never install a journal if it drifted.
-    if (end != self.size.load(.seq_cst) or copied > end) return error.JournalSizeMismatch;
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (end + self.buffer.items.len != self.size.load(.seq_cst) or copied > end) return error.JournalSizeMismatch;
+    }
     if (copied < end) {
         try self.copyRecords(source, rewritten, copied, end);
         try rewritten.sync();
@@ -521,8 +555,12 @@ fn performRewrite(self: *Self) !void {
     try fs.cwd().rename(rewritten_path, self.path);
     self.journal.close();
     self.journal = rewritten;
-    self.size.store(rewritten_size, .seq_cst);
-    self.last_rewrite_size.store(rewritten_size, .seq_cst);
+    {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.size.store(rewritten_size + self.buffer.items.len, .seq_cst);
+        self.last_rewrite_size.store(rewritten_size, .seq_cst);
+    }
     fs.syncParent(self.path) catch |err| {
         self.context.resources.logger.warn("# AOF rewritten but its directory was not synced: {any}", .{err});
     };

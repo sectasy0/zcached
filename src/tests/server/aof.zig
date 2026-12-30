@@ -640,6 +640,42 @@ test "auto strategy flushes when the buffer threshold is reached" {
     try std.testing.expectEqual(@as(usize, 0), aof.buffer.items.len);
 }
 
+test "auto strategy flushes in the background and bounds the pending bytes" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .auto);
+
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+    try aof.start();
+
+    const record = try fixture.allocator.alloc(u8, 64 * 1024);
+    defer fixture.allocator.free(record);
+    @memset(record, 'x');
+    {
+        // While the disk is busy, mutations below the limit do not wait for it.
+        aof.flush_mutex.lock();
+        defer aof.flush_mutex.unlock();
+        while (aof.pendingBytes() + record.len + 1 <= AOF.AUTO_PENDING_LIMIT) try aof.append(record);
+        try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
+    }
+    for (0..200) |_| {
+        try aof.append(record);
+        try std.testing.expect(aof.pendingBytes() <= AOF.AUTO_PENDING_LIMIT);
+    }
+
+    const deadline = runtime_io.timestampNanoseconds() + 5 * std.time.ns_per_s;
+    while (aof.pendingBytes() != 0 and runtime_io.timestampNanoseconds() < deadline)
+        runtime_io.sleepNanoseconds(std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
+    try std.testing.expectEqual(@as(u64, aof.size.load(.seq_cst)), try fileSize(path));
+}
+
 // Blocks the database worker so the test can prove every-second flushing uses that queue.
 test "everysec flush waits for the database queue instead of a dedicated thread" {
     const io = runtime_io.get();
@@ -940,7 +976,7 @@ fn appendBufferedAOF(ptr: *anyopaque, bytes: []const u8) anyerror!void {
 }
 
 test "rewrites during non-idempotent mutations preserve the exact state" {
-    for ([_]AOF.Strategy{ .always, .everysec }) |strategy| {
+    for ([_]AOF.Strategy{ .always, .auto, .everysec }) |strategy| {
         var fixture = try ContextFixture.init();
         defer fixture.deinit();
         try fixture.create_memory();
@@ -952,7 +988,7 @@ test "rewrites during non-idempotent mutations preserve the exact state" {
         var context = fixture.context();
         var aof = try AOF.init(fixture.allocator, context);
         defer aof.deinit();
-        if (strategy == .always) try aof.start();
+        if (strategy != .everysec) try aof.start();
         context.resources.aof = .{ .ptr = &aof, .append_bytes = appendBufferedAOF, .commit = commitAOF };
 
         var writers: [4]RandomWriter = undefined;
@@ -1020,6 +1056,65 @@ test "mutations continue while a rewrite is waiting to write shards" {
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
     try std.testing.expectEqualStrings("value+", (try fixture.memory.?.get("new")).str);
     try std.testing.expectError(error.NotFound, fixture.memory.?.get("old"));
+}
+
+test "a rewrite finishes while flushes follow each other without a pause" {
+    const Flusher = struct {
+        aof: *AOF,
+        done: std.atomic.Value(bool) = .init(false),
+        give_up_at: i128,
+
+        // Holds the lock like a flush that syncs, and takes it again at once.
+        fn run(self: *@This()) void {
+            while (!self.done.load(.acquire) and runtime_io.timestampNanoseconds() < self.give_up_at) {
+                self.aof.flush_mutex.lock();
+                defer self.aof.flush_mutex.unlock();
+                runtime_io.sleepNanoseconds(std.time.ns_per_ms);
+            }
+        }
+    };
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .always);
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+
+    var flusher: Flusher = .{ .aof = &aof, .give_up_at = runtime_io.timestampNanoseconds() + 5 * std.time.ns_per_s };
+    const thread = try std.Thread.spawn(.{}, Flusher.run, .{&flusher});
+    for (0..5) |_| aof.rewrite();
+    const finished_at = runtime_io.timestampNanoseconds();
+    flusher.done.store(true, .release);
+    thread.join();
+    try std.testing.expect(finished_at < flusher.give_up_at);
+    try std.testing.expect(try aof.hasBaseline());
+}
+
+test "nothing is journaled after a record was lost" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .everysec);
+    var failing = std.testing.FailingAllocator.init(fixture.allocator, .{});
+    var aof = try AOF.init(failing.allocator(), fixture.context());
+    defer aof.deinit();
+    try aof.appendBuffered("first");
+    // The buffer cannot grow for the second record, but would still fit the third.
+    const large = try fixture.allocator.alloc(u8, 1024 * 1024);
+    defer fixture.allocator.free(large);
+    @memset(large, 'x');
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, aof.appendBuffered(large));
+    try std.testing.expectError(error.PersistenceStopped, aof.appendBuffered("third"));
+    try aof.flush();
+    try std.testing.expectEqual(@as(u64, "first".len + 1), try fileSize(path));
 }
 
 test "small journals are not rewritten after the first baseline" {

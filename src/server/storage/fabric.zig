@@ -82,21 +82,54 @@ fn shardFor(self: *Fabric, key: []const u8) *Shard {
     return &self.shards[self.shardIndex(key)];
 }
 
+/// Journal record of a mutation. The `*Journaled` mutators append it after changing
+/// the data and before releasing their shard locks. Records of one key are therefore
+/// in the order in which they changed it, and mutations of other shards do not wait.
+/// Nothing is appended if the data did not change. If appending fails, the mutator
+/// returns that error although the data may already have changed.
+pub const Record = struct {
+    context: ?*anyopaque = null,
+    append: ?*const fn (context: *anyopaque, bytes: []const u8) anyerror!void = null,
+    bytes: []const u8 = "",
+    /// Appended instead of `bytes` if the mutation created the key. Needed by commands
+    /// that read the value they change: an expired value that the command ignored is
+    /// still present during replay, where the command itself would use it.
+    creation: ?[]const u8 = null,
+
+    fn write(self: Record, created: bool) !void {
+        const append_bytes = self.append orelse return;
+        try append_bytes(
+            self.context.?,
+            if (created) self.creation orelse self.bytes else self.bytes,
+        );
+    }
+};
+
 /// Locks a shard for modification. Captures in progress write the shard out
 /// first, so every path that changes live data must lock through here. Purging
 /// is exempt because captures skip expired entries anyway.
 fn lockForWrite(self: *Fabric, index: usize) *Shard {
     const shard = &self.shards[index];
     shard.lock.lock();
-    for (self.captures) |slot| if (slot) |capture| capture.captureShard(index, shard);
+
+    for (self.captures) |slot| {
+        if (slot) |capture| {
+            capture.captureShard(index, shard);
+        }
+    }
+
     return shard;
 }
 
-fn lockAll(self: *Fabric) void {
-    for (self.shards) |*shard| shard.lock.lock();
+/// Stops all mutations. None of them is between changing the data and appending its
+/// record while this is held, so the data and the journal describe the same state.
+pub fn lockAll(self: *Fabric) void {
+    for (self.shards) |*shard| {
+        shard.lock.lock();
+    }
 }
 
-fn unlockAll(self: *Fabric) void {
+pub fn unlockAll(self: *Fabric) void {
     var index = self.shards.len;
     while (index > 0) {
         index -= 1;
@@ -107,16 +140,24 @@ fn unlockAll(self: *Fabric) void {
 pub fn attachCapture(self: *Fabric, capture: *Capture) !void {
     self.lockAll();
     defer self.unlockAll();
+
+    return self.attachCaptureLocked(capture);
+}
+
+/// The caller holds all shard locks.
+pub fn attachCaptureLocked(self: *Fabric, capture: *Capture) !void {
     for (&self.captures) |*slot| if (slot.* == null) {
         slot.* = capture;
         return;
     };
+
     return error.CaptureInProgress;
 }
 
 pub fn detachCapture(self: *Fabric, capture: *Capture) void {
     self.lockAll();
     defer self.unlockAll();
+
     for (&self.captures) |*slot| if (slot.* == capture) {
         slot.* = null;
     };
@@ -128,7 +169,10 @@ pub fn memoryUsed(self: *Fabric) usize {
 }
 
 fn syncLimit(self: *Fabric) void {
-    self.budget.limit.store(if (self.replaying or self.unlimited) 0 else self.limit, .monotonic);
+    self.budget.limit.store(
+        if (self.replaying or self.unlimited) 0 else self.limit,
+        .monotonic,
+    );
 }
 
 /// Frees expired entries after a write hit the memory limit, and returns whether
@@ -136,7 +180,9 @@ fn syncLimit(self: *Fabric) void {
 /// because another thread may have just freed the entries. Takes shard locks.
 fn reclaim(self: *Fabric, err: anyerror) bool {
     if (err != error.MemoryLimitExceeded) return false;
+
     self.purgeExpired();
+
     return true;
 }
 
@@ -147,16 +193,24 @@ pub fn put(self: *Fabric, key: []const u8, value: types.ZType) !void {
 /// Atomically replaces a set of key/value pairs. Values and map capacity are
 /// fully prepared before any shard is mutated.
 pub fn putAll(self: *Fabric, entries: []const types.ZType) !void {
-    self.tryPutAll(entries) catch |err| {
+    return self.putAllJournaled(entries, .{});
+}
+
+pub fn putAllJournaled(self: *Fabric, entries: []const types.ZType, record: Record) !void {
+    self.tryPutAll(entries, record) catch |err| {
         if (!self.reclaim(err)) return err;
-        try self.tryPutAll(entries);
+
+        try self.tryPutAll(entries, record);
     };
 }
 
-fn tryPutAll(self: *Fabric, entries: []const types.ZType) !void {
+fn tryPutAll(self: *Fabric, entries: []const types.ZType, record: Record) !void {
     self.syncLimit();
 
-    if (entries.len == 0 or entries.len & 1 == 1) return error.InvalidArgs;
+    if (entries.len == 0 or entries.len & 1 == 1) {
+        return error.InvalidArgs;
+    }
+
     for (0..entries.len / 2) |index| if (entries[index * 2] != .str) {
         return error.KeyNotString;
     };
@@ -196,7 +250,9 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType) !void {
         var cleanup = prepared.iterator();
         while (cleanup.next()) |item| {
             if (item.value_ptr.consumed) continue;
+
             item.value_ptr.shard.allocator().free(item.value_ptr.key);
+
             types.ztype_free(
                 &item.value_ptr.entry.value,
                 item.value_ptr.shard.allocator(),
@@ -244,6 +300,7 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType) !void {
     var staged = prepared.iterator();
     while (staged.next()) |item| {
         if (item.value_ptr.shard.map.contains(item.value_ptr.key)) continue;
+
         counts[self.shardIndex(item.value_ptr.key)] += 1;
     }
 
@@ -251,9 +308,11 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType) !void {
     errdefer for (self.shards, touched) |*shard, in_use| if (in_use) {
         _ = shard.shrinkMap();
     };
+
     for (self.shards, counts) |*shard, count| {
         // Shards without new keys are not locked by this operation.
         if (count == 0) continue;
+
         shard.map.ensureUnusedCapacity(
             std.math.cast(u32, count) orelse return error.InvalidCapacity,
         ) catch |err| return self.classifyAllocation(err);
@@ -265,33 +324,44 @@ fn tryPutAll(self: *Fabric, entries: []const types.ZType) !void {
         owned.shard.installOwned(owned.key, owned.entry);
         item.value_ptr.consumed = true;
     }
+    try record.write(false);
 }
 
 pub fn putExpiring(self: *Fabric, key: []const u8, value: types.ZType, deadline: i64) !void {
-    self.tryPutExpiring(key, value, deadline) catch |err| {
+    return self.putExpiringJournaled(key, value, deadline, .{});
+}
+
+pub fn putExpiringJournaled(self: *Fabric, key: []const u8, value: types.ZType, deadline: i64, record: Record) !void {
+    self.tryPutExpiring(key, value, deadline, record) catch |err| {
         if (!self.reclaim(err)) return err;
-        try self.tryPutExpiring(key, value, deadline);
+        try self.tryPutExpiring(key, value, deadline, record);
     };
 }
 
-fn tryPutExpiring(self: *Fabric, key: []const u8, value: types.ZType, deadline: i64) !void {
+fn tryPutExpiring(self: *Fabric, key: []const u8, value: types.ZType, deadline: i64, record: Record) !void {
     self.syncLimit();
 
     const shard = self.lockForWrite(self.shardIndex(key));
     defer shard.lock.unlock();
 
     try shard.put(key, .{ .value = value, .expired_at = deadline });
+    try record.write(false);
 }
 
 /// Atomically stores all alternating key/value entries only when every key is absent.
 pub fn putAllIfAbsent(self: *Fabric, entries: []const types.ZType) !bool {
-    return self.tryPutAllIfAbsent(entries) catch |err| {
+    return self.putAllIfAbsentJournaled(entries, .{});
+}
+
+pub fn putAllIfAbsentJournaled(self: *Fabric, entries: []const types.ZType, record: Record) !bool {
+    return self.tryPutAllIfAbsent(entries, record) catch |err| {
         if (!self.reclaim(err)) return err;
-        return self.tryPutAllIfAbsent(entries);
+
+        return self.tryPutAllIfAbsent(entries, record);
     };
 }
 
-fn tryPutAllIfAbsent(self: *Fabric, entries: []const types.ZType) !bool {
+fn tryPutAllIfAbsent(self: *Fabric, entries: []const types.ZType, record: Record) !bool {
     self.syncLimit();
 
     if (entries.len == 0 or entries.len & 1 == 1) return error.InvalidArgs;
@@ -326,7 +396,9 @@ fn tryPutAllIfAbsent(self: *Fabric, entries: []const types.ZType) !bool {
     pair_index = 0;
     while (pair_index < entries.len) : (pair_index += 2) {
         const key = entries[pair_index].str;
-        if (self.liveEntry(self.shardFor(key), key) != null) return false;
+        if (self.liveEntry(self.shardFor(key), key) != null) {
+            return false;
+        }
     }
 
     var stored: usize = 0;
@@ -341,6 +413,9 @@ fn tryPutAllIfAbsent(self: *Fabric, entries: []const types.ZType) !bool {
         const shard = self.shardFor(key);
         try shard.put(key, .{ .value = entries[stored + 1] });
     }
+
+    try record.write(false);
+
     return true;
 }
 
@@ -351,13 +426,45 @@ pub const GetOrSetResult = struct {
 
 /// Returns an owned copy of the value, inserting the fallback if absent.
 pub fn getOrSet(self: *Fabric, key: []const u8, fallback: types.ZType, allocator: std.mem.Allocator) !GetOrSetResult {
-    return self.tryGetOrSet(key, fallback, allocator) catch |err| {
+    return self.getOrSetJournaled(
+        key,
+        fallback,
+        allocator,
+        .{},
+    );
+}
+
+pub fn getOrSetJournaled(
+    self: *Fabric,
+    key: []const u8,
+    fallback: types.ZType,
+    allocator: std.mem.Allocator,
+    record: Record,
+) !GetOrSetResult {
+    return self.tryGetOrSet(
+        key,
+        fallback,
+        allocator,
+        record,
+    ) catch |err| {
         if (!self.reclaim(err)) return err;
-        return self.tryGetOrSet(key, fallback, allocator);
+
+        return self.tryGetOrSet(
+            key,
+            fallback,
+            allocator,
+            record,
+        );
     };
 }
 
-fn tryGetOrSet(self: *Fabric, key: []const u8, fallback: types.ZType, allocator: std.mem.Allocator) !GetOrSetResult {
+fn tryGetOrSet(
+    self: *Fabric,
+    key: []const u8,
+    fallback: types.ZType,
+    allocator: std.mem.Allocator,
+    record: Record,
+) !GetOrSetResult {
     self.syncLimit();
 
     if (self.getCopy(key, allocator)) |value| {
@@ -382,6 +489,8 @@ fn tryGetOrSet(self: *Fabric, key: []const u8, fallback: types.ZType, allocator:
     errdefer types.ztype_free(&result, allocator);
 
     try shard.put(key, .{ .value = fallback });
+    try record.write(false);
+
     return .{ .value = result, .inserted = true };
 }
 
@@ -398,6 +507,16 @@ pub const GetExResult = struct {
 
 /// Copies a string value and optionally changes its expiry under one shard lock.
 pub fn getEx(self: *Fabric, key: []const u8, action: GetExAction, allocator: std.mem.Allocator) !?GetExResult {
+    return self.getExJournaled(key, action, allocator, .{});
+}
+
+pub fn getExJournaled(
+    self: *Fabric,
+    key: []const u8,
+    action: GetExAction,
+    allocator: std.mem.Allocator,
+    record: Record,
+) !?GetExResult {
     const shard = self.lockForWrite(self.shardIndex(key));
     defer shard.lock.unlock();
 
@@ -407,7 +526,9 @@ pub fn getEx(self: *Fabric, key: []const u8, action: GetExAction, allocator: std
 
     const value: types.ZType = switch (entry.value) {
         .str, .sstr => |text| .{ .str = try allocator.dupe(u8, text) },
-        .int => |number| .{ .str = try std.fmt.allocPrint(allocator, "{d}", .{number}) },
+        .int => |number| .{
+            .str = try std.fmt.allocPrint(allocator, "{d}", .{number}),
+        },
         else => return error.InvalidType,
     };
     errdefer {
@@ -434,17 +555,27 @@ pub fn getEx(self: *Fabric, key: []const u8, action: GetExAction, allocator: std
             changed = true;
         },
     }
+
+    if (changed) try record.write(false);
+
     return .{ .value = value, .changed = changed };
 }
 
 fn liveEntry(self: *const Fabric, shard: *const Shard, key: []const u8) ?Shard.Entry {
     const entry = shard.map.get(key) orelse return null;
-    if (entry.expired_at != 0 and entry.isExpired(self.expiryTime())) return null;
+
+    if (entry.expired_at != 0 and entry.isExpired(self.expiryTime())) {
+        return null;
+    }
 
     return entry;
 }
 
 pub fn expireAt(self: *Fabric, key: []const u8, deadline: i64) bool {
+    return self.expireAtJournaled(key, deadline, .{}) catch unreachable;
+}
+
+pub fn expireAtJournaled(self: *Fabric, key: []const u8, deadline: i64, record: Record) !bool {
     self.syncLimit();
 
     const shard = self.lockForWrite(self.shardIndex(key));
@@ -458,14 +589,22 @@ pub fn expireAt(self: *Fabric, key: []const u8, deadline: i64) bool {
         return false;
     }
 
-    if (deadline <= now) return shard.delete(key);
+    if (deadline <= now) {
+        _ = shard.delete(key);
+    } else {
+        shard.setExpiry(entry, deadline);
+    }
 
-    shard.setExpiry(entry, deadline);
+    try record.write(false);
 
     return true;
 }
 
 pub fn persist(self: *Fabric, key: []const u8) bool {
+    return self.persistJournaled(key, .{}) catch unreachable;
+}
+
+pub fn persistJournaled(self: *Fabric, key: []const u8, record: Record) !bool {
     self.syncLimit();
 
     const shard = self.lockForWrite(self.shardIndex(key));
@@ -481,6 +620,7 @@ pub fn persist(self: *Fabric, key: []const u8) bool {
 
     shard.setExpiry(entry, 0);
 
+    try record.write(false);
     return true;
 }
 
@@ -548,13 +688,17 @@ pub fn Update(comptime T: type) type {
 
 /// Atomically increments or decrements an integer-compatible value.
 pub fn increment(self: *Fabric, key: []const u8, delta: i64) !Update(i64) {
-    return self.tryIncrement(key, delta) catch |err| {
+    return self.incrementJournaled(key, delta, .{});
+}
+
+pub fn incrementJournaled(self: *Fabric, key: []const u8, delta: i64, record: Record) !Update(i64) {
+    return self.tryIncrement(key, delta, record) catch |err| {
         if (!self.reclaim(err)) return err;
-        return self.tryIncrement(key, delta);
+        return self.tryIncrement(key, delta, record);
     };
 }
 
-fn tryIncrement(self: *Fabric, key: []const u8, delta: i64) !Update(i64) {
+fn tryIncrement(self: *Fabric, key: []const u8, delta: i64, record: Record) !Update(i64) {
     self.syncLimit();
 
     const shard = self.lockForWrite(self.shardIndex(key));
@@ -593,18 +737,24 @@ fn tryIncrement(self: *Fabric, key: []const u8, delta: i64) !Update(i64) {
             .expired_at = stored.expired_at,
         }),
     } else try shard.put(key, .{ .value = .{ .int = result } });
+    try record.write(entry == null);
     return .{ .result = result, .created = entry == null };
 }
 
 /// Atomically appends bytes to a string value and returns the resulting length.
 pub fn append(self: *Fabric, key: []const u8, suffix: []const u8) !Update(usize) {
-    return self.tryAppend(key, suffix) catch |err| {
+    return self.appendJournaled(key, suffix, .{});
+}
+
+pub fn appendJournaled(self: *Fabric, key: []const u8, suffix: []const u8, record: Record) !Update(usize) {
+    return self.tryAppend(key, suffix, record) catch |err| {
         if (!self.reclaim(err)) return err;
-        return self.tryAppend(key, suffix);
+
+        return self.tryAppend(key, suffix, record);
     };
 }
 
-fn tryAppend(self: *Fabric, key: []const u8, suffix: []const u8) !Update(usize) {
+fn tryAppend(self: *Fabric, key: []const u8, suffix: []const u8, record: Record) !Update(usize) {
     self.syncLimit();
 
     const shard = self.lockForWrite(self.shardIndex(key));
@@ -636,6 +786,7 @@ fn tryAppend(self: *Fabric, key: []const u8, suffix: []const u8) !Update(usize) 
         key,
         .{ .value = .{ .str = combined } },
     );
+    try record.write(entry == null);
     return .{ .result = length, .created = entry == null };
 }
 
@@ -660,19 +811,29 @@ pub fn valueSize(self: *Fabric, key: []const u8) !usize {
 }
 
 pub fn delete(self: *Fabric, key: []const u8) bool {
+    return self.deleteJournaled(key, .{}) catch unreachable;
+}
+
+pub fn deleteJournaled(self: *Fabric, key: []const u8, record: Record) !bool {
     const shard = self.lockForWrite(self.shardIndex(key));
     defer shard.lock.unlock();
     const was_live = self.liveEntry(shard, key) != null;
     _ = shard.delete(key);
+    if (was_live) try record.write(false);
     return was_live;
 }
 
 pub fn flush(self: *Fabric) void {
+    self.flushJournaled(.{}) catch unreachable;
+}
+
+pub fn flushJournaled(self: *Fabric, record: Record) !void {
     for (0..self.shards.len) |index| _ = self.lockForWrite(index);
     defer self.unlockAll();
     for (self.shards) |*shard| {
         shard.flush();
     }
+    try record.write(false);
 }
 
 pub fn size(self: *Fabric) usize {
@@ -684,41 +845,64 @@ pub fn size(self: *Fabric) usize {
 pub fn keys(self: *Fabric, allocator: std.mem.Allocator) !types.ZType.Array {
     var iter = self.iterator();
     defer iter.deinit();
+
     var result = try types.ZType.Array.initCapacity(allocator, iter.count());
     errdefer result.deinit();
-    while (iter.next()) |entry| result.appendAssumeCapacity(.{ .str = entry.key_ptr.* });
+
+    while (iter.next()) |entry| {
+        result.appendAssumeCapacity(.{ .str = entry.key_ptr.* });
+    }
+
     return result;
 }
 
 pub fn keysCopy(self: *Fabric, allocator: std.mem.Allocator) !types.ZType.Array {
     var iter = self.iterator();
     defer iter.deinit();
+
     var result = try types.ZType.Array.initCapacity(allocator, iter.count());
     errdefer {
-        for (result.items) |*key| types.ztype_free(key, allocator);
+        for (result.items) |*key| {
+            types.ztype_free(key, allocator);
+        }
+
         result.deinit();
     }
-    while (iter.next()) |entry|
-        result.appendAssumeCapacity(.{ .str = try allocator.dupe(u8, entry.key_ptr.*) });
+
+    while (iter.next()) |entry| {
+        result.appendAssumeCapacity(.{
+            .str = try allocator.dupe(u8, entry.key_ptr.*),
+        });
+    }
+
     return result;
 }
 
 pub fn rename(self: *Fabric, source: []const u8, destination: []const u8) !void {
-    return self.transfer(source, destination, true, true);
+    return self.renameJournaled(source, destination, .{});
+}
+
+pub fn renameJournaled(self: *Fabric, source: []const u8, destination: []const u8, record: Record) !void {
+    return self.transfer(source, destination, true, true, record);
 }
 
 pub fn copy(self: *Fabric, source: []const u8, destination: []const u8, replace: bool) !void {
-    return self.transfer(source, destination, replace, false);
+    return self.copyJournaled(source, destination, replace, .{});
 }
 
-fn transfer(self: *Fabric, source: []const u8, destination: []const u8, replace: bool, move: bool) !void {
-    self.tryTransfer(source, destination, replace, move) catch |err| {
+pub fn copyJournaled(self: *Fabric, source: []const u8, destination: []const u8, replace: bool, record: Record) !void {
+    return self.transfer(source, destination, replace, false, record);
+}
+
+fn transfer(self: *Fabric, source: []const u8, destination: []const u8, replace: bool, move: bool, record: Record) !void {
+    self.tryTransfer(source, destination, replace, move, record) catch |err| {
         if (!self.reclaim(err)) return err;
-        try self.tryTransfer(source, destination, replace, move);
+
+        try self.tryTransfer(source, destination, replace, move, record);
     };
 }
 
-fn tryTransfer(self: *Fabric, source: []const u8, destination: []const u8, replace: bool, move: bool) !void {
+fn tryTransfer(self: *Fabric, source: []const u8, destination: []const u8, replace: bool, move: bool, record: Record) !void {
     self.syncLimit();
 
     const source_index = self.shardIndex(source);
@@ -734,7 +918,7 @@ fn tryTransfer(self: *Fabric, source: []const u8, destination: []const u8, repla
     const destination_shard = &self.shards[destination_index];
     const entry = self.liveEntry(source_shard, source) orelse return error.NotFound;
     if (!replace and self.liveEntry(destination_shard, destination) != null) return error.BusyKey;
-    if (std.mem.eql(u8, source, destination)) return;
+    if (std.mem.eql(u8, source, destination)) return record.write(false);
 
     // Copy with the destination allocator before removing anything from the source.
     try destination_shard.put(destination, entry);
@@ -742,6 +926,7 @@ fn tryTransfer(self: *Fabric, source: []const u8, destination: []const u8, repla
         const deleted = source_shard.delete(source);
         std.debug.assert(deleted);
     }
+    try record.write(false);
 }
 
 pub const Iterator = struct {

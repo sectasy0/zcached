@@ -75,9 +75,9 @@ and verify restored data.
 
 Choose an AOF durability policy:
 
-- `.always`: sync after each write;
+- `.always`: sync before acknowledging writes;
 - `.everysec`: sync periodically;
-- `.auto`: delegate flushing to runtime policy;
+- `.auto`: sync in the background once enough data is pending;
 - `.no`: disable AOF writes and replay.
 
 Run `SAVE` before controlled maintenance, then stop the server with SIGTERM and

@@ -61,8 +61,9 @@ An AOF rewrite creates a full-state baseline beginning with `FLUSH`, followed
 by `SET` records for stored values. Values with an expiry use the `PXAT`
 absolute Unix-millisecond deadline argument. The baseline is streamed to
 `<path>.rewrite` while mutations continue to be journaled to the current file.
-Their records are then copied after the baseline, mutations wait while the last
-of them are copied and synced, and an atomic rename installs the new file.
+Their records are then copied after the baseline. While the last of them are
+copied and synced, new records stay in memory; an atomic rename then installs the
+new file.
 
 A record ends with the byte `0x03` after its command array. Readers follow the
 declared lengths, so that byte may also occur inside values. Replay removes an

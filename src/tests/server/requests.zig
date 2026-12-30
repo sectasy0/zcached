@@ -10,6 +10,8 @@ const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
 
 const Processor = @import("../../server/processing/requests.zig");
+const AOF = @import("../../server/storage/aof.zig");
+const replay = @import("../../server/processing/replay.zig").replay;
 
 test "should deframe" {
     var fixture: ContextFixture = try .init();
@@ -113,6 +115,146 @@ test "deframe batches pipelines by command count" {
     processor.deframe(&connection);
     try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
     try std.testing.expectEqual(@as(usize, 0), connection.accumulator.items.len);
+}
+
+/// Counts journal calls and fails commits on request.
+const JournalProbe = struct {
+    appends: usize = 0,
+    commits: usize = 0,
+    appends_at_commit: usize = 0,
+    fail: bool = false,
+
+    fn append(ptr: *anyopaque, _: []const u8) anyerror!void {
+        const self: *JournalProbe = @ptrCast(@alignCast(ptr));
+        self.appends += 1;
+    }
+
+    fn commit(ptr: *anyopaque) anyerror!void {
+        const self: *JournalProbe = @ptrCast(@alignCast(ptr));
+        self.commits += 1;
+        self.appends_at_commit = self.appends;
+        if (self.fail) return error.InputOutput;
+    }
+};
+
+test "a pipeline shares one journal commit, and its failure acknowledges nothing" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    var probe: JournalProbe = .{};
+    var context = fixture.context();
+    context.resources.aof = .{ .ptr = &probe, .append_bytes = JournalProbe.append, .commit = JournalProbe.commit };
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, context);
+    defer processor.deinit();
+
+    const set = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:2\r\n\x03";
+    const get = "*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n\x03";
+    try connection.accumulator.appendSlice(set ++ set ++ get ++ set);
+    processor.deframe(&connection);
+    try std.testing.expectEqualStrings("+OK\r\n\x03+OK\r\n\x03:2\r\n\x03+OK\r\n\x03", connection.tx_accumulator.items);
+    try std.testing.expectEqual(@as(usize, 1), probe.commits);
+    try std.testing.expectEqual(@as(usize, 3), probe.appends_at_commit);
+
+    // Reads have nothing to wait for.
+    connection.tx_accumulator.clearRetainingCapacity();
+    try connection.accumulator.appendSlice(get);
+    processor.deframe(&connection);
+    try std.testing.expectEqual(@as(usize, 1), probe.commits);
+    try std.testing.expect(!connection.closing);
+
+    connection.tx_accumulator.clearRetainingCapacity();
+    probe.fail = true;
+    try connection.accumulator.appendSlice(get ++ set ++ set);
+    processor.deframe(&connection);
+    try std.testing.expectEqual(@as(usize, 2), probe.commits);
+    try std.testing.expectStringStartsWith(connection.tx_accumulator.items, "-");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, connection.tx_accumulator.items, "\x03"));
+    try std.testing.expect(connection.closing);
+    try std.testing.expect(!context.running.load(.acquire));
+}
+
+test "metrics include every command of a pipeline, also for an INFO inside it" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, fixture.context());
+    defer processor.deinit();
+
+    const ping = "*1\r\n$4\r\nPING\r\n\x03";
+    const miss = "*2\r\n$3\r\nGET\r\n$4\r\nnone\r\n\x03";
+    try connection.accumulator.appendSlice(ping ++ miss ++ "*1\r\n$4\r\nINFO\r\n\x03" ++ miss);
+    processor.deframe(&connection);
+    try std.testing.expect(std.mem.indexOf(u8, connection.tx_accumulator.items, "commands_total:3\r\ncommand_errors_total:1\r\n") != null);
+    try std.testing.expectEqual(@as(usize, 4), fixture.metrics.commands_total.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 2), fixture.metrics.command_errors_total.load(.monotonic));
+}
+
+test "requests are journaled as received and replayed to the same state" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const path = try std.fmt.allocPrint(std.testing.allocator, "tmp/raw-{d}.aof", .{runtime_io.timestampNanoseconds()});
+    defer std.testing.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    if (fixture.config.aof.path) |configured| fixture.allocator.free(configured);
+    fixture.config.aof.path = try fixture.allocator.dupe(u8, path);
+    fixture.config.aof.flush_strategy = .always;
+    var context = fixture.context();
+    var aof = try AOF.init(fixture.allocator, context);
+    defer aof.deinit();
+    const Adapter = struct {
+        fn append(ptr: *anyopaque, bytes: []const u8) anyerror!void {
+            try @as(*AOF, @ptrCast(@alignCast(ptr))).appendBuffered(bytes);
+        }
+        fn commit(ptr: *anyopaque) anyerror!void {
+            try @as(*AOF, @ptrCast(@alignCast(ptr))).commit();
+        }
+    };
+    context.resources.aof = .{ .ptr = &aof, .append_bytes = Adapter.append, .commit = Adapter.commit };
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, context);
+    defer processor.deinit();
+
+    const ok = "+OK\r\n\x03";
+    // Valid spellings that the server itself would write differently.
+    const requests = "*3\r\n$03\r\nset\r\n$5\r\nfloat\r\n,1e2\r\n\x03" ++
+        "*3\r\n$3\r\nSET\r\n$4\r\ntext\r\n$3\r\na\x03b\r\n\x03" ++
+        "*3\r\n$3\r\nSET\r\n$4\r\nlist\r\n*3\r\n:+1\r\n+s\x03\r\n%1\r\n+k\r\n#T\r\n\x03" ++
+        "*5\r\n$4\r\nmset\r\n$1\r\na\r\n:1\r\n$1\r\nb\r\n~2\r\n:1\r\n:1\r\n\x03" ++
+        "*2\r\n$4\r\nincr\r\n$1\r\na\r\n\x03";
+    try connection.accumulator.appendSlice(requests);
+    processor.deframe(&connection);
+    try std.testing.expectEqualStrings(ok ++ ok ++ ok ++ ok ++ ":2\r\n\x03", connection.tx_accumulator.items);
+    const journal = try fs.cwd().openFile(path, .{});
+    defer journal.close();
+    try std.testing.expectEqual(@as(u64, requests.len), (try journal.stat()).size);
+    var stored: [requests.len]u8 = undefined;
+    _ = try journal.readAll(&stored);
+    try std.testing.expectEqualStrings(requests, &stored);
+
+    const reads = "*2\r\n$3\r\nGET\r\n$5\r\nfloat\r\n\x03*2\r\n$3\r\nGET\r\n$4\r\ntext\r\n\x03" ++
+        "*2\r\n$3\r\nGET\r\n$4\r\nlist\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\na\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\nb\r\n\x03";
+    connection.tx_accumulator.clearRetainingCapacity();
+    try connection.accumulator.appendSlice(reads);
+    processor.deframe(&connection);
+    const before = try std.testing.allocator.dupe(u8, connection.tx_accumulator.items);
+    defer std.testing.allocator.free(before);
+    try std.testing.expect(std.mem.indexOfScalar(u8, before, '-') == null);
+
+    fixture.memory.?.flush();
+    try replay(&aof);
+    connection.tx_accumulator.clearRetainingCapacity();
+    try connection.accumulator.appendSlice(reads);
+    processor.deframe(&connection);
+    try std.testing.expectEqualStrings(before, connection.tx_accumulator.items);
 }
 
 test "response size limit rejects a large reply before serialization" {

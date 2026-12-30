@@ -9,16 +9,25 @@ pub const Mutex = struct {
     /// Callers waiting in `lockUrgent`.
     urgent: std.atomic.Value(u32) = .init(0),
 
-    /// Acquires the lock without observing task cancellation.
+    /// Attempts to take a held lock before the caller is suspended.
+    const spins = 200;
+
+    /// Acquires the lock without observing task cancellation. Most critical sections
+    /// are much shorter than suspending and waking a fiber on another thread, so
+    /// this retries for a few microseconds first.
     pub fn lock(self: *Mutex) void {
         while (self.urgent.load(.monotonic) != 0) Io.sleepNanoseconds(20 * std.time.ns_per_us);
+        for (0..spins) |_| {
+            if (self.inner.state.load(.monotonic) == .unlocked and self.inner.tryLock()) return;
+            std.atomic.spinLoopHint();
+        }
         self.inner.lockUncancelable(Io.get());
     }
 
     /// Acquires the lock ahead of callers of `lock` that arrive later. The lock is
     /// not fair, so busy fibers could otherwise keep a background thread waiting
-    /// for seconds. Only for locks acquired before any other: a caller of `lock`
-    /// that held something needed here would never give way.
+    /// for seconds. Only for locks whose other callers hold nothing that the current
+    /// owner needs: they do not give way until this caller owns the lock.
     pub fn lockUrgent(self: *Mutex) void {
         _ = self.urgent.fetchAdd(1, .monotonic);
         defer _ = self.urgent.fetchSub(1, .monotonic);
@@ -36,8 +45,13 @@ pub const RwLock = struct {
     /// Standard-library lock state shared by exclusive and reader ownership.
     inner: std.Io.RwLock = .init,
 
-    /// Acquires exclusive ownership without cancellation.
+    /// Acquires exclusive ownership without cancellation. Retries before suspending
+    /// the caller for the same reason as `Mutex.lock`.
     pub fn lock(self: *RwLock) void {
+        for (0..Mutex.spins) |_| {
+            if (self.inner.mutex.state.load(.monotonic) == .unlocked and self.inner.tryLock(Io.get())) return;
+            std.atomic.spinLoopHint();
+        }
         self.inner.lockUncancelable(Io.get());
     }
 

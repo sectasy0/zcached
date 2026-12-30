@@ -14,6 +14,8 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
     errdefer self.closeWindowsSocket(winsock.toHandle(socket));
 
     winsock.setNonblocking(socket) catch |err| return connectError(err);
+    if (options.mode == .stream) winsock.sendImmediately(socket);
+
     const deadline = options.timeout.toTimestamp(self.io());
     var local_storage: Io.Threaded.PosixAddress = undefined;
     const local_address: Io.net.IpAddress = switch (address.*) {
@@ -101,6 +103,7 @@ pub fn accept(self: anytype, listener: Io.net.Socket.Handle, options: Io.net.Ser
                 winsock.close(accepted);
                 return acceptError(err);
             };
+            winsock.sendImmediately(accepted);
             return .{ .handle = winsock.toHandle(accepted), .address = Io.Threaded.addressFromPosix(&address) };
         }
         const key: Reactor.Key = .{ .fd = listener, .interest = .read };
@@ -122,6 +125,7 @@ pub fn accept(self: anytype, listener: Io.net.Socket.Handle, options: Io.net.Ser
         };
         errdefer winsock.close(socket);
         winsock.setNonblocking(socket) catch |err| return acceptError(err);
+        winsock.sendImmediately(socket);
         return .{ .handle = winsock.toHandle(socket), .address = Io.Threaded.addressFromPosix(&storage) };
     }
 }

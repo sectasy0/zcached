@@ -446,6 +446,7 @@ pub fn main(init: std.process.Init) !u8 {
     try testAuthentication();
     try testHandshakeDeadline();
     if (@import("builtin").os.tag != .windows) {
+        try testDeletedWorkingDirectory();
         try testFailedHandshakeCleanup();
         try testSessionResumption();
     }
@@ -505,9 +506,11 @@ fn testAuthentication() !void {
         \\        .rate_window_ms = 10000,
         \\        .rate_block_ms = 10000,
         \\    }},
+        \\    .snapshot = .{{ .path = "{s}/snapshots" }},
+        \\    .aof = .{{ .path = "{s}/appendonly.aof" }},
         \\    .whitelist = .{{ "{s}" }},
         \\}}
-    , .{ consts.HOST, consts.PORT, auth_path, consts.HOST });
+    , .{ consts.HOST, consts.PORT, auth_path, path, path, consts.HOST });
     try cwd.writeFile(io, .{ .sub_path = config_path, .data = config });
 
     std.debug.print("\n[authentication] ", .{});
@@ -950,6 +953,73 @@ fn testShutdownTimeout(mode: enum { snapshot, aof }) !void {
         if (std.mem.endsWith(u8, entry.name, ".zcpf")) snapshots += 1;
     }
     try std.testing.expectEqual(mode == .snapshot, snapshots != 0);
+}
+
+/// Kills a server that is still running after `timeout`, so that a hang fails the test.
+const Watchdog = struct {
+    pid: std.posix.pid_t,
+    timeout: std.Io.Duration,
+    done: std.Io.Event = .unset,
+
+    fn run(self: *Watchdog) void {
+        self.done.waitTimeout(runtime_io.get(), .{
+            .duration = .{ .raw = self.timeout, .clock = .awake },
+        }) catch std.posix.kill(self.pid, .KILL) catch {};
+    }
+};
+
+/// A final snapshot that cannot be written must end the server with an error, not hang it.
+fn testDeletedWorkingDirectory() !void {
+    const io = runtime_io.get();
+    const cwd = std.Io.Dir.cwd();
+    const allocator = std.heap.page_allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const path = try std.fmt.allocPrint(arena, ".zcached-e2e-cwd-{d}", .{runtime_io.timestampNanoseconds()});
+    try cwd.createDir(io, path, .default_dir);
+    defer cwd.deleteTree(io, path) catch |err| {
+        std.debug.print("\nFailed to clean up {s}: {s}\n", .{ path, @errorName(err) });
+    };
+    // The server runs elsewhere, so everything except the snapshot path is absolute.
+    const root = try cwd.realPathFileAlloc(io, path, arena);
+    const executable = try cwd.realPathFileAlloc(io, "./zig-out/bin/zcached", arena);
+    const work_path = try std.fmt.allocPrint(arena, "{s}/work", .{root});
+    const config_path = try std.fmt.allocPrint(arena, "{s}/config.zon", .{root});
+    const log_path = try std.fmt.allocPrint(arena, "{s}/server.log", .{root});
+    try cwd.createDir(io, work_path, .default_dir);
+    try cwd.writeFile(io, .{ .sub_path = config_path, .data = try std.fmt.allocPrint(arena,
+        \\.{{
+        \\    .address = "{s}", .port = {d}, .workers = 1,
+        \\    .snapshot = .{{ .path = "./persist" }},
+        \\    .aof = .{{ .flush_strategy = .no }},
+        \\}}
+    , .{ consts.HOST, consts.PORT }) });
+
+    std.debug.print("\n[deleted working directory] ", .{});
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ executable, "--config-path", config_path, "--log-path", log_path },
+        .cwd = .{ .path = work_path },
+    });
+    defer if (child.id != null) child.kill(io);
+    {
+        var socket = try connectUnsecure(Stream);
+        defer socket.close();
+        try expectCommand(&socket, &.{ "SET", "key", "value" }, "write before the directory is deleted", "+OK\r\n");
+    }
+    try cwd.deleteTree(io, work_path);
+
+    var watchdog: Watchdog = .{ .pid = child.id.?, .timeout = .fromSeconds(10) };
+    const thread = try std.Thread.spawn(.{}, Watchdog.run, .{&watchdog});
+    const stopped = stopServer(&child);
+    watchdog.done.set(io);
+    thread.join();
+    const term = try stopped;
+    check("the server exits by itself", term == .exited);
+    check("the exit status reports the lost snapshot", term == .exited and term.exited == 1);
+    const log = try cwd.readFileAlloc(io, log_path, arena, .limited(1024 * 1024));
+    check("the log names the failed snapshot", std.mem.indexOf(u8, log, "shutdown snapshot failed") != null);
 }
 
 fn testCrashRecovery(mode: enum { snapshot, aof }) !void {

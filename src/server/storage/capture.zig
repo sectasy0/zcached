@@ -73,17 +73,28 @@ pub fn begin(self: *Capture) !void {
     self.attached = true;
 }
 
+/// Like `begin` for a caller that holds all shard locks.
+pub fn beginLocked(self: *Capture) !void {
+    try self.fabric.attachCaptureLocked(self);
+    self.attached = true;
+}
+
 /// Writes every shard that no mutation has written yet.
 /// Stops with `Canceled` when `running` becomes false.
 pub fn run(self: *Capture, running: ?*const std.atomic.Value(bool)) !void {
     for (self.fabric.shards, 0..) |*shard, index| {
         if (running) |flag| if (!flag.load(.acquire)) return error.Canceled;
-        while (self.waiting_writers.load(.acquire) != 0)
+
+        while (self.waiting_writers.load(.acquire) != 0) {
             runtime_io.sleepNanoseconds(20 * std.time.ns_per_us);
+        }
+
         shard.lock.lockShared();
         defer shard.lock.unlockShared();
+
         self.mutex.lock();
         defer self.mutex.unlock();
+
         self.writeOnce(index, shard);
     }
     self.end();

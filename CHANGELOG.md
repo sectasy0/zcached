@@ -33,7 +33,15 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 ### Durability and performance
 
 - AOF rewrites and snapshots stream the state while mutations continue.
-- With `.always`, concurrent clients share AOF syncs.
+- With `.always`, concurrent clients and the commands of a pipeline share AOF syncs.
+  `.auto` flushes in the background instead of delaying the client that reached the threshold.
+- Pipelined commands are faster, most of all short ones and writes with the AOF enabled.
+- With the AOF enabled, mutations of different shards no longer wait for each other, and
+  the longest delay of a write during an AOF rewrite is shorter.
+- AOF rewrites finish under constant load with `.always`. Before, the journal could keep
+  growing until the load paused.
+- Replies and client requests no longer wait for the peer's delayed TCP acknowledgements,
+  which could add 40 ms or more when a pipeline arrived in several parts.
 - Freeing memory, bulk deletes, and `FLUSH` no longer slow down with the number
   of stored keys, and lookups stay fast when keys are constantly replaced.
 - A server refuses to start if its snapshots cannot be restored, or if another
@@ -41,6 +49,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   for the port, because Linux frees the port of a killed server with a delay.
 - Persistence failures are reported through the exit status. The final snapshot and
   AOF flush also happen when the network layer fails.
+- A server whose working directory was deleted exits with an error instead of hanging
+  when it cannot create a relative snapshot directory.
 - `.maintenance.shutdown_timeout_ms` limits the shutdown snapshot when the AOF holds
   the same data, and `.client_buffer` sets the initial buffer size of connections.
 - A snapshot loads even if it exceeds `.memory.limit`; the server logs a warning and

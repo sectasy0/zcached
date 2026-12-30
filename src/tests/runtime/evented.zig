@@ -229,6 +229,30 @@ test "evented TCP accept, connect, streaming and batch timeout" {
     try std.testing.expectError(error.Canceled, pending.cancel(interface));
 }
 
+test "TCP connections send short writes without waiting for acknowledgements" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+    const interface = backend.io();
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = try address.listen(interface, .{ .reuse_address = true });
+    defer listener.deinit(interface);
+    const client = try listener.socket.address.connect(interface, .{ .mode = .stream });
+    defer client.close(interface);
+    var accepted = try interface.concurrent(Io.net.Server.accept, .{ &listener, interface });
+    const peer = try accepted.await(interface);
+    defer peer.close(interface);
+    for ([_]Io.net.Stream{ client, peer }) |stream| {
+        const posix = std.posix;
+        var enabled: c_int = 0;
+        var length: posix.socklen_t = @sizeOf(c_int);
+        const result = posix.system.getsockopt(stream.socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&enabled), &length);
+        try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(result));
+        try std.testing.expect(enabled != 0);
+    }
+}
+
 test "evented futex wakeups interoperate with an external queue thread" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);

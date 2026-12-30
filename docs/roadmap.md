@@ -62,7 +62,7 @@ Acceptance criteria:
 - ✅ Timestamped `.zcpf` snapshots with atomic replacement and retention.
 - ✅ Snapshot and AOF TTL metadata using absolute deadlines.
 - ✅ AOF flush strategies and background AOF rewrite.
-- ✅ Serialize AOF-enabled mutations with journal appends and rewrite; install
+- ✅ Journal mutations under their shard locks, consistently with rewrites; install
   a complete-state baseline on startup before accepting new requests.
 - ◐ Legacy non-baseline AOF plus snapshots retain the old overlay behavior
   with a startup warning; operators must verify potentially repeated mutations.

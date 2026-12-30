@@ -48,7 +48,15 @@ pub fn init(allocator: std.mem.Allocator, context: Context) !Processor {
 /// Leaves unprocessed bytes in place and updates `receive_start`.
 /// Input of another protocol gets one error, and the connection must then be closed:
 /// a browser could otherwise be made to send commands inside an HTTP request.
+/// All commands of the batch share one journal commit, which precedes their replies,
+/// and one update of the shared metrics.
 pub fn deframe(self: *Processor, connection: *Connection) void {
+    const start = connection.tx_accumulator.items.len;
+    self.deframeUncommitted(connection);
+    self.commit(connection, start);
+}
+
+fn deframeUncommitted(self: *Processor, connection: *Connection) void {
     const watermark = self.context.config.network.max_pending_response_bytes;
     const max_commands = self.context.config.network.max_pipeline_commands;
     var processed: usize = 0;
@@ -62,7 +70,7 @@ pub fn deframe(self: *Processor, connection: *Connection) void {
             connection.closing = true;
             return;
         }
-        self.process(connection, connection.takeFrame() orelse break);
+        self.processUncommitted(connection, connection.takeFrame() orelse break);
         processed += 1;
     }
     connection.releaseConsumed();
@@ -71,8 +79,25 @@ pub fn deframe(self: *Processor, connection: *Connection) void {
 /// Decodes and executes one request payload, appending one terminated response or error.
 /// Request bytes are borrowed; per-request protocol arena allocations are reset on return.
 pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
+    const start = connection.tx_accumulator.items.len;
+    self.processUncommitted(connection, request);
+    self.commit(connection, start);
+}
+
+/// Makes the processed commands durable. If that fails, the replies added since `start`
+/// would acknowledge lost data: one error replaces them, and the connection must be closed.
+fn commit(self: *Processor, connection: *Connection, start: usize) void {
+    defer self.cmd_handler.reportMetrics();
+    self.cmd_handler.commit() catch |err| {
+        connection.tx_accumulator.shrinkRetainingCapacity(start);
+        self.sendError(connection, err);
+        connection.closing = true;
+    };
+}
+
+fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) void {
     defer self.protocol.reset();
-    self.context.resources.metrics.commandCompleted();
+    self.cmd_handler.unreported.commands += 1;
     self.cmd_handler.allocator = self.protocol.serializer.arena.allocator();
     var stream = fixed_buffer_stream.fixedBufferStream(request);
     const reader = stream.reader();
@@ -118,7 +143,7 @@ pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
         return;
     }
 
-    var cmd_result = self.cmd_handler.process(command_set);
+    var cmd_result = self.cmd_handler.processUncommitted(command_set, request);
     if (cmd_result != .ok) {
         self.failCommand(connection, cmd_result.err);
         return;
@@ -291,7 +316,7 @@ fn appendSerializedValue(output: *const LimitedOutput, value: ZType) !void {
 
 /// Writes an error response; failures to write are logged because this path cannot return them.
 fn sendError(self: *Processor, connection: *Connection, err: anyerror) void {
-    self.context.resources.metrics.commandFailed(err);
+    self.context.resources.metrics.commandFailed(&self.cmd_handler.unreported, err);
     errors.handle(connection.out(), err, self.context.resources.logger) catch |write_error| {
         self.context.resources.logger.err("event=error_response_write_failed error={s}", .{@errorName(write_error)});
     };
@@ -300,6 +325,7 @@ fn sendError(self: *Processor, connection: *Connection, err: anyerror) void {
 /// Sends a stable transport/session error without requiring a decoded command.
 pub fn sendConnectionError(self: *Processor, connection: *Connection, err: anyerror) void {
     self.sendError(connection, err);
+    self.cmd_handler.reportMetrics();
 }
 
 /// Releases protocol serializer and deserializer resources owned by this processor.

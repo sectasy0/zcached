@@ -315,16 +315,19 @@ pub const Result = union(enum) {
 ```
 
 The input array is borrowed. Successful aggregate results can own memory;
-call `free` after encoding them. `pending_command` and prepared AOF bytes are
-internal temporary state and are cleared when `process` returns.
+call `free` after encoding them. The pending journal record is internal
+temporary state and is cleared when `process` returns.
 
 Mutating commands:
 
-1. pre-encode the AOF record,
-2. mutate storage,
-3. append the prepared persistence bytes,
-4. clear the process-running flag if AOF append fails,
-5. release the mutation lock and wait in `commit` until the record is durable.
+1. use the received request as the AOF record, or pre-encode the record if the
+   journal needs another one, such as an absolute deadline,
+2. lock the shards of all keys involved and mutate storage,
+3. append the record while those shards are still locked, so the records of a key
+   are in the order in which they changed it,
+4. clear the process-running flag if AOF append fails; the AOF then takes no
+   further records,
+5. release the shards and wait in `commit` until the record is durable.
 
 ## `Memory`
 
@@ -371,6 +374,9 @@ pub fn deinit(self: *Memory) void
 order. The global byte budget is atomic; independent shard writes remain
 concurrent.
 
+The mutators of `Memory` do not journal. Command handlers call the `*Journaled`
+variants of `Fabric`, which take a `Fabric.Record`.
+
 ## Persistence
 
 ### Snapshot `Handler`
@@ -394,7 +400,7 @@ pub fn flush(self: *AOF) !void
 pub fn recover(self: *AOF) ![]u8
 /// Rebuilds and atomically replaces the journal from a current storage snapshot.
 pub fn rewrite(self: *AOF) void
-/// Starts the background flushing that `.everysec` and `.always` need.
+/// Starts the background flushing that every strategy except `.no` needs.
 pub fn start(self: *AOF) !void
 /// Ends background work and attempts the final flush.
 pub fn stop(self: *AOF) !void
@@ -410,7 +416,8 @@ complete success, so the storage modules do not depend on command processing.
 the new storage only after the complete journal succeeds. A malformed complete
 record leaves live memory unchanged.
 
-`.always` and threshold-triggered `.auto` flushes execute on the command path.
+`.always` and `.auto` flushes run in a dedicated commit thread. With `.always`, a
+connection waits for it once per pipeline batch, before the replies are sent.
 `.everysec` flushes run through `Agent`. A rewrite runs in a dedicated thread.
 
 ## `Agent`

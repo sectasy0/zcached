@@ -23,8 +23,11 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
     const fd: posix.fd_t = @intCast(created);
     errdefer Io.Threaded.closeFd(fd);
     nonblocking(fd) catch return error.Unexpected;
+
     _ = fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
+    if (options.mode == .stream) sendImmediately(fd);
     const deadline = options.timeout.toTimestamp(self.io());
+
     var err = posix.errno(posix.system.connect(fd, &storage.any, length));
     while (true) {
         switch (err) {
@@ -46,7 +49,10 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
         var socket_error: i32 = 0;
         var error_length: posix.socklen_t = @sizeOf(i32);
         const result = posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&socket_error), &error_length);
-        if (posix.errno(result) != .SUCCESS) return posix.unexpectedErrno(posix.errno(result));
+        if (posix.errno(result) != .SUCCESS) {
+            return posix.unexpectedErrno(posix.errno(result));
+        }
+
         err = @fromBackingInt(@intCast(socket_error));
     }
 }
@@ -59,10 +65,13 @@ pub fn listen(_: anytype, address: *const Io.net.IpAddress, options: Io.net.IpAd
     var length = Io.Threaded.addressToPosix(address, &storage);
     const mode, const protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
     const created = posix.system.socket(storage.any.family, @intCast(mode), @intCast(protocol));
-    if (posix.errno(created) != .SUCCESS) return listenError(posix.errno(created));
+    if (posix.errno(created) != .SUCCESS) {
+        return listenError(posix.errno(created));
+    }
     const fd: posix.fd_t = @intCast(created);
     errdefer Io.Threaded.closeFd(fd);
     nonblocking(fd) catch return error.Unexpected;
+
     _ = fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
 
     if (options.reuse_address) {
@@ -70,13 +79,20 @@ pub fn listen(_: anytype, address: *const Io.net.IpAddress, options: Io.net.IpAd
         const result = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&enabled), @sizeOf(c_int));
         if (posix.errno(result) != .SUCCESS) return listenError(posix.errno(result));
     }
+
     const bound = posix.errno(posix.system.bind(fd, &storage.any, length));
     if (bound != .SUCCESS) return listenError(bound);
+
     const listening = posix.errno(posix.system.listen(fd, options.kernel_backlog));
     if (listening != .SUCCESS) return listenError(listening);
+
     const named = posix.errno(posix.system.getsockname(fd, &storage.any, &length));
     if (named != .SUCCESS) return listenError(named);
-    return .{ .handle = fd, .address = Io.Threaded.addressFromPosix(&storage) };
+
+    return .{
+        .handle = fd,
+        .address = Io.Threaded.addressFromPosix(&storage),
+    };
 }
 
 fn listenError(err: posix.E) Io.net.IpAddress.ListenError {
@@ -106,6 +122,7 @@ pub fn accept(self: anytype, fd: Io.net.Socket.Handle, _: Io.net.Server.AcceptOp
                 errdefer Io.Threaded.closeFd(incoming);
                 nonblocking(incoming) catch return error.Unexpected;
                 _ = fcntl(incoming, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
+                sendImmediately(incoming);
                 return .{ .handle = incoming, .address = Io.Threaded.addressFromPosix(&address) };
             },
             .INTR => continue,
@@ -128,10 +145,12 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.T
     for (operation.data) |bytes| {
         if (count == buffers.len) break;
         if (bytes.len == 0) continue;
+
         buffers[count] = .{ .base = bytes.ptr, .len = bytes.len };
         count += 1;
     }
     if (count == 0) return .{ .data_len = 0 };
+
     var message: posix.msghdr = .{
         .name = null,
         .namelen = 0,
@@ -165,19 +184,26 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io
     var buffers: [8]posix.iovec_const = undefined;
     var count: usize = 0;
     if (operation.header.len > 0) {
-        buffers[count] = .{ .base = operation.header.ptr, .len = operation.header.len };
+        buffers[count] = .{
+            .base = operation.header.ptr,
+            .len = operation.header.len,
+        };
         count += 1;
     }
+
     for (operation.data, 0..) |bytes, index| {
         const repeats = if (index + 1 == operation.data.len) operation.splat else 1;
         for (0..@min(repeats, buffers.len - count)) |_| {
             if (bytes.len == 0) continue;
+
             buffers[count] = .{ .base = bytes.ptr, .len = bytes.len };
             count += 1;
         }
+
         if (count == buffers.len) break;
     }
     if (count == 0) return 0;
+
     const message: posix.msghdr_const = .{
         .name = null,
         .namelen = 0,
@@ -219,6 +245,14 @@ fn parkSocket(self: anytype, key: @import("../reactor.zig").Key, timeout: Io.Tim
             return error.Unexpected;
         },
     };
+}
+
+/// Turns off Nagle's algorithm. Otherwise a short write waits until the peer has
+/// acknowledged the previous one, which the peer may delay by 40 ms or more.
+/// Failure only costs latency, and is normal for sockets that do not use TCP.
+fn sendImmediately(fd: posix.fd_t) void {
+    const enabled: c_int = 1;
+    _ = posix.system.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&enabled), @sizeOf(c_int));
 }
 
 fn nonblocking(fd: posix.fd_t) !void {

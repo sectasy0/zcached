@@ -256,8 +256,8 @@ their requested size in that limit.
 
 This is a **network-evented, synchronous-filesystem hybrid**, not an
 asynchronous disk engine or a complete implementation of every `std.Io`
-network facility. AOF `everysec` remains on the Agent queue; synchronous AOF
-append in a command can block the reactor.
+network facility. AOF `everysec` remains on the Agent queue; `always` and `auto`
+flush in a commit thread, so waiting for the disk does not block the reactor.
 
 Each spawned fiber and the scheduler reserve a 4 MiB virtual stack plus one
 guard page. Fiber stacks are acquired and released through a backend-local

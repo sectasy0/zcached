@@ -481,14 +481,16 @@ Configure the journal with a durability strategy:
 
 | Strategy | Behavior |
 | --- | --- |
-| `.always` | Acknowledges a mutation after it was written and synced; strongest durability and highest I/O cost. Concurrent clients share syncs. |
+| `.always` | Acknowledges a mutation after it was written and synced; strongest durability and highest I/O cost. Concurrent clients and the commands of a pipeline share syncs. |
 | `.everysec` | Flushes buffered records on the recurring background schedule. Up to the pending interval can be lost on abrupt failure. |
-| `.auto` | Flushes when the internal buffer threshold is reached. |
+| `.auto` | Flushes in the background when `auto_flush_threshold` bytes are pending; fewer bytes stay in memory until then. Writers wait only while more than 1 MiB (or twice the threshold, if larger) is not durable, so up to about that much can be lost on abrupt failure. |
 | `.no` | Disables AOF appends and replay. |
 
 A rewrite streams the current state to a separate file, adds the mutations made
 meanwhile, syncs, and atomically replaces the journal. Mutations continue during
-a rewrite except for a short final step. It starts once the journal has at least
+a rewrite, but the first change to a shard waits until that shard has been written
+out, which can take tens to hundreds of milliseconds with millions of keys. With
+`.always`, replies also wait while the new file is installed. A rewrite starts once the journal has at least
 `rewrite_min_size` and has grown by `rewrite_percentage` since the last rewrite
 or since startup. A failed rewrite keeps the current journal and is retried after
 a minute at the earliest. Reserve disk space for a second copy of the data.

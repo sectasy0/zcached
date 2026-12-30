@@ -175,6 +175,69 @@ test "AOF commit failure stops server after memory mutation" {
     try std.testing.expectEqualStrings("value", (try fixture.memory.?.get("key")).str);
 }
 
+test "records are journaled while the mutated shards are locked" {
+    const io = @import("runtime_io");
+    const Journal = struct {
+        memory: *Memory,
+        keys: []const []const u8 = &.{},
+        appended: usize = 0,
+        unlocked: usize = 0,
+
+        fn appendBytes(ptr: *anyopaque, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.appended += 1;
+            for (self.keys) |key| {
+                const lock = &self.memory.fabric.shards[self.memory.fabric.shardIndex(key)].lock;
+                if (!lock.inner.tryLockShared(io.get())) continue;
+                lock.unlockShared();
+                self.unlocked += 1;
+            }
+        }
+    };
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    var context = fixture.context();
+    var journal: Journal = .{ .memory = &fixture.memory.? };
+    context.resources.aof = .{ .ptr = &journal, .append_bytes = Journal.appendBytes };
+    var handler = commands.Handler.init(std.testing.allocator, context);
+
+    const a: ZType = .{ .str = "a" };
+    const b: ZType = .{ .str = "b" };
+    const c: ZType = .{ .str = "c" };
+    const one: ZType = .{ .int = 1 };
+    const cases = [_]struct { command: []const ZType, keys: []const []const u8, records: usize = 1 }{
+        .{ .command = &.{ .{ .str = "SET" }, a, one }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "SET" }, a, one, .{ .str = "EX" }, .{ .int = 100 } }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "GETEX" }, a, .{ .str = "EX" }, .{ .int = 200 } }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "PERSIST" }, a }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "PERSIST" }, a }, .keys = &.{}, .records = 0 },
+        .{ .command = &.{ .{ .str = "EXPIRE" }, a, .{ .int = 100 } }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "INCR" }, a }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "DECR" }, a }, .keys = &.{"a"} },
+        .{ .command = &.{ .{ .str = "GSET" }, b, .{ .str = "x" } }, .keys = &.{"b"} },
+        .{ .command = &.{ .{ .str = "GSET" }, b, .{ .str = "x" } }, .keys = &.{}, .records = 0 },
+        .{ .command = &.{ .{ .str = "APPEND" }, b, .{ .str = "y" } }, .keys = &.{"b"} },
+        .{ .command = &.{ .{ .str = "MSET" }, a, one, b, one }, .keys = &.{ "a", "b" } },
+        .{ .command = &.{ .{ .str = "MSETNX" }, a, one, c, one }, .keys = &.{}, .records = 0 },
+        .{ .command = &.{ .{ .str = "COPY" }, a, b, .{ .str = "REPLACE" } }, .keys = &.{ "a", "b" } },
+        .{ .command = &.{ .{ .str = "RENAME" }, a, c }, .keys = &.{ "a", "c" } },
+        .{ .command = &.{ .{ .str = "DELETE" }, c }, .keys = &.{"c"} },
+        .{ .command = &.{ .{ .str = "MSETNX" }, a, one, c, one }, .keys = &.{ "a", "c" } },
+        .{ .command = &.{.{ .str = "FLUSH" }}, .keys = &.{ "a", "b", "c" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("command: {s}\n", .{case.command[0].str});
+        journal.keys = case.keys;
+        journal.appended = 0;
+        var result = try runCommand(&handler, case.command);
+        try std.testing.expect(result == .ok);
+        if (std.mem.startsWith(u8, case.command[0].str, "G")) types.ztype_free(&result.ok, std.testing.allocator);
+        try std.testing.expectEqual(case.records, journal.appended);
+        try std.testing.expectEqual(@as(usize, 0), journal.unlocked);
+    }
+}
+
 test "a failed commit rejects the command and stops the server" {
     const FailCommit = struct {
         fn appendBytes(_: *anyopaque, _: []const u8) anyerror!void {}

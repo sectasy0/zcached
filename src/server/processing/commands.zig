@@ -2,6 +2,7 @@
 //! Returned values may own allocator-backed data; callers release them with `Handler.free`.
 
 const std = @import("std");
+const Metrics = @import("../metrics.zig");
 const Deserializer = @import("../../protocol/deserializer.zig").Deserializer;
 
 // Protocol types
@@ -28,11 +29,16 @@ pub const Handler = struct {
 
     /// Storage, persistence, logging, and configuration dependencies.
     context: Context,
-    /// Command currently being processed, borrowed only until `process` returns.
-    pending_command: ?[]const ZType = null,
+    /// Journal record of the command being processed: the request itself, or
+    /// `prepared_pending` if the command did not arrive in encoded form.
+    pending_record: ?[]const u8 = null,
     prepared_pending: ?[]u8 = null,
     /// Whether the current command appended a journal record.
     journaled: bool = false,
+    /// Whether commands succeeded whose journal records `commit` has not covered yet.
+    uncommitted: bool = false,
+    /// Commands and failures that the shared metrics do not include yet.
+    unreported: Metrics.Batch = .{},
     replaying: bool = false,
     /// Connection that sends the commands; null when they do not come from the network.
     client: ?*const Client = null,
@@ -53,26 +59,49 @@ pub const Handler = struct {
     /// Executes a command and waits until its journal record is durable.
     /// The input is borrowed; returned owned results must be released with `free`.
     pub fn process(self: *Handler, command_set: *const std.array_list.Managed(ZType)) Result {
-        self.journaled = false;
-        var result = self.execute(command_set);
-        if (result != .ok or !self.journaled) return result;
-
-        // Wait after releasing the mutation lock, so that one sync serves many clients.
-        const aof = self.context.resources.aof orelse return result;
-        const commit = aof.commit orelse return result;
-        commit(aof.ptr) catch |err| {
-            self.context.running.store(false, .release);
-            self.free(command_set, &result);
+        var result = self.processUncommitted(command_set, null);
+        self.commit() catch |err| {
+            if (result == .ok) self.free(command_set, &result);
             return .{ .err = err };
         };
         return result;
     }
 
+    /// Like `process`, but does not wait for the journal. The result must not reach
+    /// a client before `commit` succeeded.
+    /// `encoded` is the request that `command_set` was parsed from, if there is one.
+    /// The journal takes it as it is, which saves encoding the command again.
+    pub fn processUncommitted(self: *Handler, command_set: *const std.array_list.Managed(ZType), encoded: ?[]const u8) Result {
+        self.journaled = false;
+        self.pending_record = encoded;
+        defer self.pending_record = null;
+        const result = self.execute(command_set);
+        if (result == .ok and self.journaled) self.uncommitted = true;
+        return result;
+    }
+
+    /// Waits until the records of all commands processed so far are as durable as the
+    /// configuration requires. No storage lock is held here, so one sync serves many
+    /// clients. A failure stops the server.
+    pub fn commit(self: *Handler) !void {
+        if (!self.uncommitted) return;
+        self.uncommitted = false;
+        const aof = self.context.resources.aof orelse return;
+        const commitRecords = aof.commit orelse return;
+        commitRecords(aof.ptr) catch |err| {
+            self.context.running.store(false, .release);
+            return err;
+        };
+    }
+
+    /// Adds the commands processed so far to the shared metrics.
+    pub fn reportMetrics(self: *Handler) void {
+        self.context.resources.metrics.commandsCompleted(&self.unreported);
+    }
+
     /// Validates and dispatches a command array, borrowing it temporarily for AOF mutation logging.
     fn execute(self: *Handler, command_set: *const std.array_list.Managed(ZType)) Result {
-        self.pending_command = command_set.items;
         defer {
-            self.pending_command = null;
             if (self.prepared_pending) |prepared| self.allocator.free(prepared);
             self.prepared_pending = null;
         }
@@ -87,18 +116,14 @@ pub const Handler = struct {
         };
         const spec = registry.spec(command_type);
         if (!spec.public and !self.replaying) return .{ .err = error.UnknownCommand };
-        if (spec.mutates) {
+        if (spec.mutates and self.pending_record == null) {
             self.prepared_pending = self.prepareCommand(command_set.items) catch |err| {
                 return .{ .err = err };
             };
+            self.pending_record = self.prepared_pending;
         }
 
         const ordered = self.context.resources.aof != null and !self.replaying and spec.ordered;
-        if (ordered) {
-            self.context.resources.memory.mutation_lock.lock();
-        }
-        defer if (ordered) self.context.resources.memory.mutation_lock.unlock();
-
         if (ordered and !self.context.running.load(.acquire)) {
             return .{ .err = error.ServerShuttingDown };
         }
@@ -128,8 +153,8 @@ pub const Handler = struct {
                 if (key != .str) return .{ .err = error.KeyNotString };
                 const memory = self.context.resources.memory;
                 if (command_type == .TTL) return .{ .ok = .{ .int = memory.ttl(key.str) } };
-                if (!memory.persist(key.str)) return .{ .ok = .{ .int = 0 } };
-                self.appendMutation() catch |err| return .{ .err = err };
+                const changed = memory.fabric.persistJournaled(key.str, self.mutationRecord()) catch |err| return .{ .err = err };
+                if (!changed) return .{ .ok = .{ .int = 0 } };
                 return .{ .ok = .{ .int = 1 } };
             },
             .DELETE => {
@@ -279,18 +304,12 @@ pub const Handler = struct {
             }
         }
 
-        var result = (self.context.resources.memory.getEx(key.str, action, self.allocator) catch |err| {
+        const result = (self.context.resources.memory.fabric.getExJournaled(key.str, action, self.allocator, self.record(prepared orelse "", null)) catch |err| {
             return .{ .err = err };
         }) orelse {
             return .{ .ok = .null };
         };
 
-        if (result.changed) {
-            self.appendPrepared(prepared.?) catch |err| {
-                types.ztype_free(&result.value, self.allocator);
-                return .{ .err = err };
-            };
-        }
         return .{ .ok = result.value };
     }
 
@@ -311,8 +330,7 @@ pub const Handler = struct {
         const value = args[1];
         const memory = self.context.resources.memory;
         if (args.len == 2) {
-            memory.put(key.str, value) catch |err| return .{ .err = err };
-            self.appendMutation() catch |err| return .{ .err = err };
+            memory.fabric.putExpiringJournaled(key.str, value, 0, self.mutationRecord()) catch |err| return .{ .err = err };
         } else {
             if (args[2] != .str) return .{ .err = error.InvalidCommand };
             const duration = expiry_args.parseExpiry(args[3]) catch |err| return .{ .err = err };
@@ -330,9 +348,7 @@ pub const Handler = struct {
                 .{ .str = "SET" }, key, value, .{ .str = "PXAT" }, .{ .int = deadline },
             }) catch |err| return .{ .err = err };
             defer self.allocator.free(prepared);
-            memory.putExpiring(key.str, value, deadline) catch |err| return .{ .err = err };
-            self.appendPrepared(prepared) catch |err|
-                return .{ .err = err };
+            memory.fabric.putExpiringJournaled(key.str, value, deadline, self.record(prepared, null)) catch |err| return .{ .err = err };
         }
         return .{ .ok = .{ .sstr = "OK" } };
     }
@@ -342,15 +358,9 @@ pub const Handler = struct {
         const prepared = self.prepareCommand(&.{ .{ .str = "SET" }, key, fallback }) catch |err|
             return .{ .err = err };
         defer self.allocator.free(prepared);
-        var result = self.context.resources.memory.getOrSet(key.str, fallback, self.allocator) catch |err|
+        // Replay must apply the write even if an expired historical value still exists.
+        const result = self.context.resources.memory.fabric.getOrSetJournaled(key.str, fallback, self.allocator, self.record(prepared, null)) catch |err|
             return .{ .err = err };
-        if (result.inserted) {
-            // Replay must apply the write even if an expired historical value still exists.
-            self.appendPrepared(prepared) catch |err| {
-                types.ztype_free(&result.value, self.allocator);
-                return .{ .err = err };
-            };
-        }
         return .{ .ok = result.value };
     }
 
@@ -369,19 +379,17 @@ pub const Handler = struct {
         const prepared = self.prepareCommand(&.{ .{ .str = "PEXPIREAT" }, key, .{ .int = deadline } }) catch |err|
             return .{ .err = err };
         defer self.allocator.free(prepared);
-        if (!self.context.resources.memory.expireAt(key.str, deadline)) return .{ .ok = .{ .int = 0 } };
-        self.appendPrepared(prepared) catch |err|
-            return .{ .err = err };
+        const changed = self.context.resources.memory.fabric.expireAtJournaled(key.str, deadline, self.record(prepared, null)) catch |err| return .{ .err = err };
+        if (!changed) return .{ .ok = .{ .int = 0 } };
         return .{ .ok = .{ .int = 1 } };
     }
 
     /// Deletes an existing key and records the mutation; returns `NotFound` if absent.
     fn delete(self: *Handler, key: ZType) Result {
         if (key != .str) return .{ .err = error.KeyNotString };
-        const result = self.context.resources.memory.delete(key.str);
+        const result = self.context.resources.memory.fabric.deleteJournaled(key.str, self.mutationRecord()) catch |err| return .{ .err = err };
 
         if (result) {
-            self.appendMutation() catch |err| return .{ .err = err };
             return .{ .ok = .{ .sstr = "OK" } };
         } else {
             return .{ .err = error.NotFound };
@@ -390,8 +398,7 @@ pub const Handler = struct {
 
     /// Clears storage and records the flush operation for replay.
     fn flush(self: *Handler) Result {
-        self.context.resources.memory.flush();
-        self.appendMutation() catch |err| return .{ .err = err };
+        self.context.resources.memory.fabric.flushJournaled(self.mutationRecord()) catch |err| return .{ .err = err };
         return .{ .ok = .{ .sstr = "OK" } };
     }
 
@@ -482,8 +489,7 @@ pub const Handler = struct {
             if (index & 1 == 1 or index + 1 == entries.len) continue;
             if (entry != .str) return .{ .err = error.KeyNotString };
         }
-        self.context.resources.memory.putAll(entries) catch |err| return .{ .err = err };
-        self.appendMutation() catch |err| return .{ .err = err };
+        self.context.resources.memory.fabric.putAllJournaled(entries, self.mutationRecord()) catch |err| return .{ .err = err };
         return .{ .ok = .{ .sstr = "OK" } };
     }
 
@@ -500,10 +506,9 @@ pub const Handler = struct {
         defer self.allocator.free(effect);
         const prepared = self.prepareCommand(effect) catch |err| return .{ .err = err };
         defer self.allocator.free(prepared);
-        const inserted = self.context.resources.memory.putAllIfAbsent(entries) catch |err|
+        const inserted = self.context.resources.memory.fabric.putAllIfAbsentJournaled(entries, self.record(prepared, null)) catch |err|
             return .{ .err = err };
         if (!inserted) return .{ .ok = .{ .int = 0 } };
-        self.appendPrepared(prepared) catch |err| return .{ .err = err };
         return .{ .ok = .{ .int = 1 } };
     }
 
@@ -512,9 +517,8 @@ pub const Handler = struct {
         const creation = self.prepareCommand(&.{ .{ .str = "SET" }, key, .{ .int = delta } }) catch |err|
             return .{ .err = err };
         defer self.allocator.free(creation);
-        const update = self.context.resources.memory.increment(key.str, delta) catch |err|
+        const update = self.context.resources.memory.fabric.incrementJournaled(key.str, delta, self.record(self.pending_record orelse "", creation)) catch |err|
             return .{ .err = err };
-        self.appendUpdate(update.created, creation) catch |err| return .{ .err = err };
         return .{ .ok = .{ .int = update.result } };
     }
 
@@ -527,9 +531,8 @@ pub const Handler = struct {
         const creation = self.prepareCommand(&.{ .{ .str = "SET" }, key, .{ .str = suffix_bytes } }) catch |err|
             return .{ .err = err };
         defer self.allocator.free(creation);
-        const update = self.context.resources.memory.append(key.str, suffix_bytes) catch |err|
+        const update = self.context.resources.memory.fabric.appendJournaled(key.str, suffix_bytes, self.record(self.pending_record orelse "", creation)) catch |err|
             return .{ .err = err };
-        self.appendUpdate(update.created, creation) catch |err| return .{ .err = err };
         return .{ .ok = .{ .int = @intCast(update.result) } };
     }
 
@@ -579,11 +582,9 @@ pub const Handler = struct {
             return .{ .err = error.KeyNotString };
         }
 
-        self.context.resources.memory.rename(key.str, value.str) catch |err| {
+        self.context.resources.memory.fabric.renameJournaled(key.str, value.str, self.mutationRecord()) catch |err| {
             return .{ .err = err };
         };
-
-        self.appendMutation() catch |err| return .{ .err = err };
         return .{ .ok = .{ .sstr = "OK" } };
     }
 
@@ -599,17 +600,16 @@ pub const Handler = struct {
         const prepared = self.prepareCommand(&.{ .{ .str = "COPY" }, entries[0], entries[1], .{ .str = "REPLACE" } }) catch |err|
             return .{ .err = err };
         defer self.allocator.free(prepared);
-        self.context.resources.memory.copy(entries[0].str, entries[1].str, replace) catch |err| {
+        // Replay may still have the destination's historical, now-expired value.
+        self.context.resources.memory.fabric.copyJournaled(entries[0].str, entries[1].str, replace, self.record(prepared, null)) catch |err| {
             return .{ .err = err };
         };
-        // Replay may still have the destination's historical, now-expired value.
-        self.appendPrepared(prepared) catch |err|
-            return .{ .err = err };
         return .{ .ok = .{ .str = "OK" } };
     }
 
     /// Returns server identity and key-space/resource metadata.
     fn info(self: *Handler) Result {
+        self.reportMetrics();
         const text = std.fmt.allocPrint(
             self.allocator,
             "# Server\r\nzcached_version:{s}\r\nworkers:{d}\r\nmax_clients:{d}\r\ntls_enabled:{s}\r\n\r\n# Connections\r\nconnections_accepted_total:{d}\r\nconnections_active:{d}\r\nconnections_closed_total:{d}\r\nread_timeouts_total:{d}\r\nauth_timeouts_total:{d}\r\nrequest_limit_rejections_total:{d}\r\n\r\n# Auth\r\nauth_generation:{d}\r\nauth_reload_total:{d}\r\nauth_reload_failures_total:{d}\r\n\r\n# Traffic\r\ncommands_total:{d}\r\ncommand_errors_total:{d}\r\nauth_failures_total:{d}\r\nauthorization_denials_total:{d}\r\nmalformed_requests_total:{d}\r\nmemory_limit_rejections_total:{d}\r\nresponse_limit_rejections_total:{d}\r\nrequest_bytes_total:{d}\r\nresponse_bytes_total:{d}\r\nresponse_batches_total:{d}\r\nwrite_errors_total:{d}\r\n\r\n# Persistence\r\naof_enabled:{s}\r\nlast_save_timestamp:{d}\r\nsave_in_progress:{s}\r\n\r\n# Keyspace\r\ndb_keys:{d}\r\nused_memory:{d}\r\nmemory_limit:{d}\r\n",
@@ -686,17 +686,27 @@ pub const Handler = struct {
         return .{ .err = error.InvalidCommand };
     }
 
-    /// Appends the currently processed command to AOF, if one is configured.
-    fn appendMutation(self: *Handler) !void {
-        const bytes = self.prepared_pending orelse return error.InvalidCommand;
-        try self.appendPrepared(bytes);
+    /// Journal record for a storage mutator, see `Fabric.Record`. The mutator journals
+    /// `creation` instead of `bytes` if it created the key.
+    fn record(self: *Handler, bytes: []const u8, creation: ?[]const u8) Memory.Fabric.Record {
+        if (self.context.resources.aof == null) return .{};
+        return .{ .context = self, .append = appendRecord, .bytes = bytes, .creation = creation };
     }
 
-    /// Journals a command that reads the value it changes. If it created the key,
-    /// `creation` is journaled instead: an expired value that the command ignored
-    /// is still present during replay, where the command itself would use it.
-    fn appendUpdate(self: *Handler, created: bool, creation: []const u8) !void {
-        if (created) try self.appendPrepared(creation) else try self.appendMutation();
+    /// Record of the command as it was received.
+    fn mutationRecord(self: *Handler) Memory.Fabric.Record {
+        return self.record(self.pending_record orelse "", null);
+    }
+
+    fn appendRecord(context: *anyopaque, bytes: []const u8) anyerror!void {
+        const self: *Handler = @ptrCast(@alignCast(context));
+        const aof = self.context.resources.aof orelse return;
+        if (bytes.len == 0) return error.InvalidCommand;
+        aof.appendBytes(bytes) catch |err| {
+            self.context.running.store(false, .release);
+            return err;
+        };
+        self.journaled = true;
     }
 
     /// Serializes a command for the AOF; returns an empty slice if there is none.
@@ -707,16 +717,6 @@ pub const Handler = struct {
         try Deserializer.writeArray(&output, command);
         try output.append(@import("../network/consts.zig").EXT_CHAR);
         return output.toOwnedSlice();
-    }
-
-    fn appendPrepared(self: *Handler, prepared: []const u8) !void {
-        const aof = self.context.resources.aof orelse return;
-        if (prepared.len == 0) return;
-        aof.appendBytes(prepared) catch |err| {
-            self.context.running.store(false, .release);
-            return err;
-        };
-        self.journaled = true;
     }
 
     /// Releases allocator-owned data in a successful result according to its command kind.
