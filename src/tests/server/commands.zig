@@ -176,7 +176,6 @@ test "AOF commit failure stops server after memory mutation" {
 }
 
 test "records are journaled while the mutated shards are locked" {
-    const io = @import("runtime_io");
     const Journal = struct {
         memory: *Memory,
         keys: []const []const u8 = &.{},
@@ -188,7 +187,7 @@ test "records are journaled while the mutated shards are locked" {
             self.appended += 1;
             for (self.keys) |key| {
                 const lock = &self.memory.fabric.shards[self.memory.fabric.shardIndex(key)].lock;
-                if (!lock.inner.tryLockShared(io.get())) continue;
+                if (!lock.tryLockShared()) continue;
                 lock.unlockShared();
                 self.unlocked += 1;
             }
@@ -878,17 +877,16 @@ test "should handle KEYS command" {
 
     try command_set.append(.{ .str = "KEYS" });
 
-    var expected = std.array_list.Managed(ZType).init(fixture.allocator);
-    defer expected.deinit();
-
-    try expected.append(.{ .str = "key2" });
-    try expected.append(.{ .str = "key" });
-
     var result = cmd_handler.process(&command_set);
     defer cmd_handler.free(&command_set, &result);
     fixture.memory.?.flush();
 
-    try helper.expectEqualZTypes(result.ok, .{ .array = expected });
+    // The order depends on the shards of the keys.
+    const keys = result.ok.array.items;
+    try std.testing.expectEqual(2, keys.len);
+    const swapped = keys[0].str.len > keys[1].str.len;
+    try std.testing.expectEqualStrings("key", keys[@intFromBool(swapped)].str);
+    try std.testing.expectEqualStrings("key2", keys[@intFromBool(!swapped)].str);
 }
 
 // Checks KEYS returns an empty array for empty storage.

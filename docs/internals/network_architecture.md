@@ -498,6 +498,9 @@ by a shared-budget allocator. Every allocation, resize, remap, and free updates
 one atomic requested-byte counter with a compare-exchange reservation. Writes
 on independent shards therefore remain concurrent; no Fabric-wide mutation
 mutex is used. The shard lock still protects that shard's map and owned values.
+Its waiters retry for a few microseconds and then sleep without owning it. A woken
+fiber waits behind the other ready fibers of its worker, so an owner that slept would
+close the shard for that long. The lock does not guarantee an order among waiters.
 
 Logging queues, database allocations, AOF buffers, and kernel socket buffers
 are additional memory consumers. `.memory.limit` (falling back to
