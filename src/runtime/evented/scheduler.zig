@@ -419,7 +419,7 @@ pub fn run(self: anytype) noreturn {
             self.mutex.unlock();
 
             var events: [64]Reactor.Key = undefined;
-            const count = self.reactor.wait(&events, timeout) catch |err| {
+            const count = self.reactor.waitBusy(&events, timeout, self.busy_poll_ns) catch |err| {
                 std.log.err("reactor wait failed: {s}", .{@errorName(err)});
                 @panic("reactor wait failed");
             };

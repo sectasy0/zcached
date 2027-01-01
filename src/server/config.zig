@@ -11,7 +11,8 @@ pub const NetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
     request_timeout_ms: u32 = 0,
     write_timeout_ms: u32 = 0,
-    accept_backlog: u31 = 128,
+    /// Connections the kernel queues until the server accepts them.
+    accept_backlog: u31 = 1024,
     /// Maximum complete commands processed before flushing a pipeline batch.
     /// Zero disables the command-count boundary.
     max_pipeline_commands: usize = 256,
@@ -25,7 +26,7 @@ const RawNetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
     request_timeout_ms: u32 = 0,
     write_timeout_ms: u32 = 0,
-    accept_backlog: u31 = 128,
+    accept_backlog: u31 = 1024,
     max_pipeline_commands: usize = 256,
     max_pending_response_bytes: std.zig.Zoir.Node.Index = .root,
     max_response_bytes: std.zig.Zoir.Node.Index = .root,
@@ -169,10 +170,11 @@ pub const AOFConfig = struct {
     rewrite_buffer_size: usize = 64 * 1024, // 64KB
     /// Maximum buffer capacity used while rewriting the AOF.
     rewrite_buffer_max_size: usize = 256 * 1024, // 256KB
-    /// Initial size of the normal append buffer.
-    buffer_size: usize = 8 * 1024,
-    /// Maximum normal append-buffer capacity retained after a flush.
-    buffer_max_size: usize = 64 * 1024,
+    /// Size of the chunks in which records wait to be written. With `.everysec`, a full
+    /// chunk is written immediately.
+    buffer_size: usize = 256 * 1024,
+    /// Memory for chunks that is kept for reuse after they were written.
+    buffer_max_size: usize = 1024 * 1024,
     /// Minimum buffered bytes that trigger an automatic flush.
     auto_flush_threshold: usize = 4 * 1024,
 
@@ -278,11 +280,15 @@ pub const IOConfig = struct {
     fiber_stack_pool_capacity: usize = 2,
     /// Guarded stack size in bytes for newly allocated fibers.
     fiber_stack_size: usize = 4 * 1024 * 1024,
+    /// Microseconds that a worker polls for events before its thread sleeps.
+    /// Zero lets it sleep at once.
+    busy_poll_us: u32 = 0,
 };
 
 const RawIOConfig = struct {
     fiber_stack_pool_capacity: usize = 2,
     fiber_stack_size: std.zig.Zoir.Node.Index = .root,
+    busy_poll_us: u32 = 0,
 };
 
 /// Listening address, including its port.
@@ -518,6 +524,7 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
             &ast,
             scratch.allocator(),
         ),
+        .busy_poll_us = raw.io.busy_poll_us,
     };
     config.client_buffer = try parseByteSize(
         raw.client_buffer,
@@ -639,14 +646,14 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         ),
         .buffer_size = try parseByteSize(
             raw.aof.buffer_size,
-            8 * 1024,
+            256 * 1024,
             &zoir,
             &ast,
             scratch.allocator(),
         ),
         .buffer_max_size = try parseByteSize(
             raw.aof.buffer_max_size,
-            64 * 1024,
+            1024 * 1024,
             &zoir,
             &ast,
             scratch.allocator(),

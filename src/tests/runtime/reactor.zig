@@ -109,3 +109,41 @@ test "a registration can be canceled before wait submits it" {
     try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
     try std.testing.expectEqual(key, events[0]);
 }
+
+test "a busy wait reports events while it polls and after it, and honors its timeout" {
+    var reactor = try init(std.testing.allocator);
+    defer reactor.deinit();
+    const fds = try testPipe();
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    const key: Key = .{ .fd = fds[0], .interest = .read };
+    var events: [1]Key = undefined;
+    const Writer = struct {
+        fn run(fd: std.posix.fd_t) void {
+            std.testing.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            _ = std.c.write(fd, "x", 1);
+        }
+    };
+
+    // The event arrives while the first wait still polls, and after the second one sleeps.
+    for ([_]u64{ 60 * std.time.ns_per_s, std.time.ns_per_ms }) |busy_ns| {
+        try reactor.arm(key);
+        const writer = try std.Thread.spawn(.{}, Writer.run, .{fds[1]});
+        const count = reactor.waitBusy(&events, null, busy_ns);
+        writer.join();
+        try std.testing.expectEqual(@as(usize, 1), try count);
+        try std.testing.expectEqual(key, events[0]);
+        var byte: [1]u8 = undefined;
+        try std.testing.expectEqual(@as(isize, 1), std.c.read(fds[0], &byte, 1));
+    }
+
+    try reactor.arm(key);
+    const timeout = 5 * std.time.ns_per_ms;
+    for ([_]u64{ 0, std.time.ns_per_ms, 60 * std.time.ns_per_s }) |busy_ns| {
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        try std.testing.expectEqual(@as(usize, 0), try reactor.waitBusy(&events, timeout, busy_ns));
+        const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
+        try std.testing.expect(elapsed >= timeout);
+        try std.testing.expect(elapsed < 10 * std.time.ns_per_s);
+    }
+}

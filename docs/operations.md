@@ -38,7 +38,7 @@ logging, and daemon process metadata:
 ```zon
 .network = .{
     .write_timeout_ms = 5000,
-    .accept_backlog = 128,
+    .accept_backlog = 1024,
 }
 
 .maintenance = .{
@@ -66,7 +66,14 @@ logging, and daemon process metadata:
 ```
 
 `write_timeout_ms` limits complete socket response writes. A zero value disables
-the deadline. `accept_backlog` sets the pending TCP accept queue.
+the deadline.
+
+`accept_backlog` (default 1024) is the number of new connections that the kernel
+queues until the server accepts them. If more clients connect at once, the attempts
+of the others are dropped and repeated by their system after a second or more. The
+operating system applies its own limit: `net.core.somaxconn` on Linux and
+`kern.ipc.somaxconn` on macOS, where it is only 128 by default. Raise that limit too
+if you need a longer queue.
 
 `expired_key_purge_interval_ms` controls background reclamation of expired keys.
 `save_on_shutdown` writes a snapshot during graceful shutdown.
@@ -482,7 +489,7 @@ Configure the journal with a durability strategy:
 | Strategy | Behavior |
 | --- | --- |
 | `.always` | Acknowledges a mutation after it was written and synced; strongest durability and highest I/O cost. Concurrent clients and the commands of a pipeline share syncs. |
-| `.everysec` | Flushes buffered records on the recurring background schedule. Up to the pending interval can be lost on abrupt failure. |
+| `.everysec` | Writes records in the background in chunks of `buffer_size` (256 KiB by default), and syncs all of them once per second. Up to the pending interval can be lost on abrupt failure. |
 | `.auto` | Flushes in the background when `auto_flush_threshold` bytes are pending; fewer bytes stay in memory until then. Writers wait only while more than 1 MiB (or twice the threshold, if larger) is not durable, so up to about that much can be lost on abrupt failure. |
 | `.no` | Disables AOF appends and replay. |
 
@@ -494,6 +501,11 @@ out, which can take tens to hundreds of milliseconds with millions of keys. With
 `rewrite_min_size` and has grown by `rewrite_percentage` since the last rewrite
 or since startup. A failed rewrite keeps the current journal and is retried after
 a minute at the earliest. Reserve disk space for a second copy of the data.
+
+Records wait for the disk in chunks of `buffer_size`. Up to `buffer_max_size` (1 MiB by
+default) of them are kept for reuse. Smaller chunks can slow down pipelined writes, so
+remove both options from configurations that still set the former defaults of 8 KiB and
+64 KiB.
 
 If a mutation cannot be journaled, for example because the disk is full, the
 server rejects it, stops, and exits with a non-zero status. The status is also

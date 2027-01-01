@@ -151,28 +151,62 @@ pub const PlainGet = struct {
     length: usize,
 };
 
+/// A SET request without an expiry whose value is a bulk string, like `PlainGet`.
+pub const PlainSet = struct {
+    key: []const u8,
+    value: []const u8,
+    /// Bytes of the frame including its delimiter.
+    length: usize,
+};
+
 /// Recognizes a complete `GET key` frame without parsing it in general. Returns null
 /// for every other input, also if it is an unusual or incomplete encoding of GET.
 pub fn plainGet(bytes: []const u8) ?PlainGet {
-    const prefix = "*2\r\n$3\r\nGET\r\n$";
+    const prefix = "*2\r\n$3\r\nGET\r\n";
     if (!std.mem.startsWith(u8, bytes, prefix)) return null;
 
     var pos: usize = prefix.len;
-    var length: usize = 0;
-    while (pos < bytes.len and std.ascii.isDigit(bytes[pos])) : (pos += 1) {
-        // Longer keys are rare, and the bound rules out overflow.
-        if (pos == prefix.len + 4) return null;
-        length = length * 10 + (bytes[pos] - '0');
-    }
-    if (pos == prefix.len) return null;
+    const key = plainString(bytes, &pos) orelse return null;
+    if (pos == bytes.len or bytes[pos] != DELIMITER) return null;
+    return .{ .key = key, .length = pos + 1 };
+}
 
-    const start = pos + "\r\n".len;
+/// Recognizes a complete `SET key value` frame under the same conditions as `plainGet`.
+pub fn plainSet(bytes: []const u8) ?PlainSet {
+    const prefix = "*3\r\n$3\r\nSET\r\n";
+    if (!std.mem.startsWith(u8, bytes, prefix)) return null;
+
+    var pos: usize = prefix.len;
+    const key = plainString(bytes, &pos) orelse return null;
+    const value = plainString(bytes, &pos) orelse return null;
+    if (pos == bytes.len or bytes[pos] != DELIMITER) return null;
+    return .{ .key = key, .value = value, .length = pos + 1 };
+}
+
+/// Returns the bulk string at `pos` and moves `pos` behind it. Returns null if it is
+/// incomplete, or if its length is written with anything but a few digits.
+inline fn plainString(bytes: []const u8, pos: *usize) ?[]const u8 {
+    // Longer strings are rare, and the bound rules out overflow.
+    const max_digits = 9;
+    if (pos.* == bytes.len or bytes[pos.*] != '$') return null;
+
+    const digits = pos.* + 1;
+    var digits_end = digits;
+    var length: usize = 0;
+    while (digits_end < bytes.len and std.ascii.isDigit(bytes[digits_end])) : (digits_end += 1) {
+        if (digits_end == digits + max_digits) return null;
+        length = length * 10 + (bytes[digits_end] - '0');
+    }
+    if (digits_end == digits) return null;
+
+    const line_break = "\r\n";
+    const start = digits_end + line_break.len;
     const end = start + length;
-    const tail = "\r\n" ++ [_]u8{DELIMITER};
-    if (bytes.len < end + tail.len) return null;
-    if (!std.mem.eql(u8, bytes[pos..start], "\r\n")) return null;
-    if (!std.mem.eql(u8, bytes[end..][0..tail.len], tail)) return null;
-    return .{ .key = bytes[start..end], .length = end + tail.len };
+    if (bytes.len < end + line_break.len) return null;
+    if (!std.mem.eql(u8, bytes[digits_end..][0..line_break.len], line_break)) return null;
+    if (!std.mem.eql(u8, bytes[end..][0..line_break.len], line_break)) return null;
+    pos.* = end + line_break.len;
+    return bytes[start..end];
 }
 
 /// Parses a length exactly as the value parser does, so both agree on boundaries.

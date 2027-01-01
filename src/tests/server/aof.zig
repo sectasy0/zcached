@@ -170,6 +170,7 @@ test "automatic AOF rewrite does not replay buffered mutations twice" {
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "SET" }, .{ .str = "count" }, .{ .int = 1 } });
     try aof.flush();
     fixture.config.aof.rewrite_min_size = 1;
+    aof.check_size_at.store(0, .monotonic);
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
 
     const deadline = runtime_io.timestampNanoseconds() + 3 * std.time.ns_per_s;
@@ -545,11 +546,11 @@ test "always strategy flushes each append immediately" {
 
     try aof.append("x");
     try std.testing.expectEqual(@as(u64, 2), try fileSize(path));
-    try std.testing.expectEqual(@as(usize, 0), aof.buffer.items.len);
+    try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
 }
 
-// Ensures large pending records are preserved until flush and buffer capacity is then bounded.
-test "everysec preserves pending bytes beyond the retained buffer threshold" {
+// Records of any size are preserved until the flush, in order.
+test "everysec preserves pending records larger than a chunk" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
     try fixture.create_memory();
@@ -560,19 +561,18 @@ test "everysec preserves pending bytes beyond the retained buffer threshold" {
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
 
-    const payload = try fixture.allocator.alloc(u8, AOF.BUFFER_MAX_SIZE * 2);
+    const payload = try fixture.allocator.alloc(u8, fixture.config.aof.buffer_size * 2);
     defer fixture.allocator.free(payload);
     @memset(payload, 'x');
     try aof.append("first");
     try aof.append(payload);
     try aof.append("last");
     const expected_size = "first\x03".len + payload.len + 1 + "last\x03".len;
-    try std.testing.expectEqual(expected_size, aof.buffer.items.len);
+    try std.testing.expectEqual(@as(u64, expected_size), aof.pendingBytes());
     try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
     try aof.flush();
     try std.testing.expectEqual(expected_size, try fileSize(path));
-    try std.testing.expectEqual(@as(usize, 0), aof.buffer.items.len);
-    try std.testing.expect(aof.buffer.capacity <= AOF.BUFFER_MAX_SIZE);
+    try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
     const file = try fs.cwd().openFile(path, .{});
     defer file.close();
     const bytes = try fixture.allocator.alloc(u8, expected_size);
@@ -602,9 +602,9 @@ test "AOF uses configured buffer and rewrite sizes" {
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
 
-    try std.testing.expect(aof.buffer.capacity >= 1024);
+    try std.testing.expectEqual(@as(usize, 1024), aof.queue.chunk_size);
+    try std.testing.expectEqual(@as(usize, 2), aof.queue.retained_chunks);
     try std.testing.expect(aof.rewrite_buffer.capacity >= 512);
-    try std.testing.expectEqual(@as(usize, 2048), aof.buffer_max_size);
     try std.testing.expectEqual(@as(usize, 1024), aof.rewrite_buffer_max_size);
     try std.testing.expectEqual(@as(usize, 16), aof.auto_flush_threshold);
 
@@ -633,11 +633,11 @@ test "auto strategy flushes when the buffer threshold is reached" {
     @memset(below_threshold, 'x');
     try aof.append(below_threshold);
     try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
-    try std.testing.expectEqual(@as(usize, 4095), aof.buffer.items.len);
+    try std.testing.expectEqual(@as(u64, 4095), aof.pendingBytes());
 
     try aof.append("x");
     try std.testing.expectEqual(@as(u64, 4097), try fileSize(path));
-    try std.testing.expectEqual(@as(usize, 0), aof.buffer.items.len);
+    try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
 }
 
 test "auto strategy flushes in the background and bounds the pending bytes" {
@@ -673,7 +673,52 @@ test "auto strategy flushes in the background and bounds the pending bytes" {
     while (aof.pendingBytes() != 0 and runtime_io.timestampNanoseconds() < deadline)
         runtime_io.sleepNanoseconds(std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
-    try std.testing.expectEqual(@as(u64, aof.size.load(.seq_cst)), try fileSize(path));
+    try std.testing.expectEqual(aof.size(), try fileSize(path));
+}
+
+test "everysec writes full chunks before the next sync and reuses them" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    // Without its worker, the background queue never flushes.
+    defer fixture.agent.deinit();
+
+    const path = try uniquePath(fixture.allocator);
+    defer fixture.allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+    try configureAOF(&fixture, path, .everysec);
+    fixture.config.aof.buffer_size = 1024;
+    fixture.config.aof.buffer_max_size = 4096;
+
+    var aof = try AOF.init(fixture.allocator, fixture.context());
+    defer aof.deinit();
+    try aof.start();
+
+    const record: [99]u8 = @splat('x');
+    const expected = 10 * (record.len + 1);
+    for (1..1001) |count| {
+        try aof.append(&record);
+        if (count % 10 != 0) continue;
+
+        // Ten records fill a chunk; the last one stays in memory.
+        const written = (count / 10 - 1) * expected;
+        const deadline = runtime_io.timestampNanoseconds() + 5 * std.time.ns_per_s;
+        while (try fileSize(path) < written and runtime_io.timestampNanoseconds() < deadline)
+            runtime_io.sleepNanoseconds(std.time.ns_per_ms / 10);
+        try std.testing.expectEqual(@as(u64, written), try fileSize(path));
+    }
+    {
+        aof.mutex.lock();
+        defer aof.mutex.unlock();
+        try std.testing.expect(aof.queue.free_count <= 4);
+    }
+
+    // Written is not durable.
+    try std.testing.expectEqual(@as(u64, 100 * expected), aof.pendingBytes());
+    try aof.flush();
+    try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
+    try std.testing.expectEqual(@as(u64, 100 * expected), try fileSize(path));
+    try std.testing.expectEqual(aof.size(), try fileSize(path));
 }
 
 // Blocks the database worker so the test can prove every-second flushing uses that queue.
@@ -899,7 +944,7 @@ test "no strategy neither appends nor replays commands" {
     try aof.append("ignored");
     try replay(&aof);
     try std.testing.expectEqual(@as(u64, existing_command.len), try fileSize(path));
-    try std.testing.expectEqual(@as(usize, 0), aof.buffer.items.len);
+    try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
     try std.testing.expectEqual(@as(i64, 0), fixture.memory.?.size());
 }
 
@@ -1009,7 +1054,7 @@ test "rewrites during non-idempotent mutations preserve the exact state" {
         var tail: RandomWriter = .{ .context = context, .seed = 99, .operations = 200 };
         try tail.write();
         try aof.flush();
-        try std.testing.expectEqual(@as(u64, aof.size.load(.seq_cst)), try fileSize(path));
+        try std.testing.expectEqual(aof.size(), try fileSize(path));
 
         var restored = try Memory.init(fixture.allocator, fixture.config, &fixture.snapshot.?);
         defer restored.deinit();

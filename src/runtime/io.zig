@@ -19,13 +19,13 @@ pub const Worker = struct {
     /// Starts the worker, waits for initialization, then invokes `function`.
     /// The callback receives the worker's I/O interface; startup errors are
     /// returned, while the callback runs until it returns.
-    pub fn start(self: *Worker, io: std.Io, allocator: std.mem.Allocator, stack_pool_capacity: usize, stack_size: usize, comptime function: anytype, args: anytype) !void {
+    pub fn start(self: *Worker, io: std.Io, allocator: std.mem.Allocator, stack_pool_capacity: usize, stack_size: usize, busy_poll_ns: u64, comptime function: anytype, args: anytype) !void {
         std.debug.assert(self.thread == null);
         self.* = .{};
         const Entry = struct {
             /// Initializes the worker backend, binds its thread-local interface,
             /// and runs the requested callback on this thread.
-            fn run(worker: *Worker, parent_io: std.Io, alloc: std.mem.Allocator, capacity: usize, configured_stack_size: usize, arguments: @TypeOf(args)) void {
+            fn run(worker: *Worker, parent_io: std.Io, alloc: std.mem.Allocator, capacity: usize, configured_stack_size: usize, configured_busy_poll_ns: u64, arguments: @TypeOf(args)) void {
                 worker.backend.init(alloc) catch |err| {
                     worker.init_error = err;
                     worker.ready.set(parent_io);
@@ -33,6 +33,7 @@ pub const Worker = struct {
                 };
                 defer worker.backend.deinit();
 
+                worker.backend.busy_poll_ns = configured_busy_poll_ns;
                 worker.backend.setStackPoolCapacity(capacity);
                 worker.backend.setStackPoolSize(configured_stack_size) catch |err| {
                     worker.init_error = err;
@@ -57,6 +58,7 @@ pub const Worker = struct {
             allocator,
             stack_pool_capacity,
             stack_size,
+            busy_poll_ns,
             args,
         });
 

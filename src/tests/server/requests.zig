@@ -224,6 +224,81 @@ test "GET gives the same reply in every encoding and split" {
     }
 }
 
+test "SET has the same effect in every encoding and split" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const memory = &fixture.memory.?;
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+    var processor = try Processor.init(std.testing.allocator, fixture.context());
+    defer processor.deinit();
+
+    const input = "*3\r\n$3\r\nSET\r\n$5\r\nplain\r\n$4\r\na\x03\r\n\r\n\x03" ++
+        "*3\r\n$3\r\nset\r\n$05\r\nother\r\n$5\r\nvalue\r\n\x03" ++
+        "*3\r\n$3\r\nSET\r\n$4\r\nlast\r\n$0\r\n\r\n\x03";
+    const reply = "+OK\r\n\x03";
+    for (0..input.len) |split| {
+        memory.flush();
+        // A plain SET must also remove the expiry of the value it replaces.
+        try memory.fabric.putExpiring("plain", .{ .str = "abcd" }, std.math.maxInt(i64));
+        try connection.accumulator.appendSlice(input[0..split]);
+        _ = connection.hasPendingFrame();
+        processor.deframe(&connection);
+        try connection.accumulator.appendSlice(input[split..]);
+        processor.deframe(&connection);
+        try std.testing.expectEqualStrings(reply ++ reply ++ reply, connection.tx_accumulator.items);
+        try std.testing.expect(!connection.hasUnread());
+        connection.tx_accumulator.clearRetainingCapacity();
+
+        try std.testing.expectEqualStrings("a\x03\r\n", (try memory.get("plain")).str);
+        try std.testing.expectEqualStrings("value", (try memory.get("other")).str);
+        try std.testing.expectEqualStrings("", (try memory.get("last")).str);
+        try std.testing.expectEqual(@as(i64, -1), memory.ttl("plain"));
+    }
+}
+
+test "a plain SET reports errors like any other SET" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+    try fixture.create_memory();
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+
+    const Journal = struct {
+        fn append(_: *anyopaque, _: []const u8) anyerror!void {
+            return error.JournalFailed;
+        }
+    };
+    var unused: u8 = 0;
+    const plain = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n\x03";
+    const other = "*3\r\n$3\r\nset\r\n$3\r\nkey\r\n$5\r\nvalue\r\n\x03";
+    const Case = enum { small_response, journal_failure, stopped };
+    for (std.enums.values(Case)) |case| {
+        var replies: [2][]u8 = undefined;
+        for ([_][]const u8{ plain, other }, &replies) |request, *reply| {
+            var context = fixture.context();
+            context.running.store(case != .stopped, .release);
+            fixture.config.network.max_response_bytes = if (case == .small_response) 5 else 0;
+            if (case != .small_response) context.resources.aof = .{ .ptr = &unused, .append_bytes = Journal.append };
+            var processor = try Processor.init(std.testing.allocator, context);
+            defer processor.deinit();
+
+            try connection.accumulator.appendSlice(request);
+            processor.deframe(&connection);
+            // The journal failure stops the server.
+            try std.testing.expectEqual(case == .small_response, context.running.load(.acquire));
+            reply.* = try std.testing.allocator.dupe(u8, connection.tx_accumulator.items);
+            connection.tx_accumulator.clearRetainingCapacity();
+        }
+        defer for (replies) |reply| std.testing.allocator.free(reply);
+        try std.testing.expect(replies[0][0] == '-');
+        try std.testing.expectEqualStrings(replies[1], replies[0]);
+    }
+}
+
 test "requests are journaled as received and replayed to the same state" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();

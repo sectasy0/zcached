@@ -37,6 +37,12 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `.auto` flushes in the background instead of delaying the client that reached the threshold.
 - Single and pipelined commands are faster, most of all short ones and writes with the
   AOF enabled.
+- Pipelined `SET` commands with string values are faster, because they are no longer
+  scanned and parsed separately.
+- `.io.busy_poll_us` lets workers poll for requests before they sleep. This lowers the
+  latency of single requests at the cost of CPU time, and is disabled by default.
+- `.network.accept_backlog` defaults to 1024 instead of 128, so that a few hundred clients
+  can connect at once without delays.
 - `GET` sends values of 16 KiB and more without copying them into a reply buffer, which
   is faster with pipelining and takes less memory. TLS and Windows still copy them.
 - Keys take less memory: about 80 bytes instead of 250 to 320 for a 10-byte key with a
@@ -44,6 +50,10 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   huge pages are enabled for all programs.
 - With the AOF enabled, mutations of different shards no longer wait for each other, and
   the longest delay of a write during an AOF rewrite is shorter.
+- Writes with the AOF enabled are up to about twice as fast with pipelining, because
+  records are appended without a lock. With `.everysec`, they no longer collect in memory
+  for up to a second. `.aof.buffer_size` is now the size of one chunk of records and
+  defaults to 256 KiB; `.aof.buffer_max_size` defaults to 1 MiB.
 - AOF rewrites finish under constant load with `.always`. Before, the journal could keep
   growing until the load paused.
 - Replies and client requests no longer wait for the peer's delayed TCP acknowledgements,

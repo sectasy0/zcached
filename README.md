@@ -366,9 +366,10 @@ access checks are a stateless function.
 The runtime manages worker threads and backend lifetimes. Network tasks receive
 `std.Io` explicitly, and accepted streams retain it for plaintext/TLS operations.
 
-AOF's `everysec` flush is a recurring task on the database's background queue,
-not a dedicated flush thread. Due recurring work runs before the ready FIFO;
-shutdown cancels the recurring task and flushes the remaining buffer.
+AOF's `everysec` flush is a recurring task on the database's background queue. A
+separate thread writes full chunks of records between the flushes. Due recurring work
+runs before the ready FIFO; shutdown cancels the recurring task and flushes the
+remaining records.
 Network payload logs are disabled by default. If `.log_network_payloads` enables
 them, they are written in batches; shutdown writes the remaining records.
 

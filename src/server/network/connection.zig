@@ -233,11 +233,12 @@ pub fn discardInput(self: *Self) void {
 
 /// Reports whether at least one complete request frame remains unread.
 pub fn hasPendingFrame(self: *Self) bool {
-    if (frame.plainGet(self.accumulator.items[self.receive_start..]) != null) {
+    const unread = self.accumulator.items[self.receive_start..];
+    if (frame.plainGet(unread) != null or frame.plainSet(unread) != null) {
         return true;
     }
 
-    return self.scanner.scan(self.accumulator.items[self.receive_start..]) != null;
+    return self.scanner.scan(unread) != null;
 }
 
 /// Returns the next complete frame without its delimiter and marks it consumed.
@@ -259,6 +260,28 @@ pub fn takePlainGet(self: *Self) ?[]const u8 {
     self.receive_start += get.length;
     self.scanner = .{};
     return get.key;
+}
+
+/// A plain SET and the frame it came from, without the delimiter.
+pub const PlainSet = struct {
+    key: []const u8,
+    value: []const u8,
+    encoded: []const u8,
+};
+
+/// Like `takePlainGet`, for a plain SET.
+pub fn takePlainSet(self: *Self) ?PlainSet {
+    const unread = self.accumulator.items[self.receive_start..];
+    const set = frame.plainSet(unread) orelse {
+        return null;
+    };
+    self.receive_start += set.length;
+    self.scanner = .{};
+    return .{
+        .key = set.key,
+        .value = set.value,
+        .encoded = unread[0 .. set.length - 1],
+    };
 }
 
 /// Empties the receive buffer once every buffered byte has been consumed.

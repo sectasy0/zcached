@@ -25,8 +25,10 @@ test "config default values ipv4" {
     try std.testing.expect(config.address.eql(address));
     try std.testing.expectEqual(config.max_clients, 512);
     try std.testing.expectEqual(config.workers, 4);
+    try std.testing.expectEqual(@as(u31, 1024), config.network.accept_backlog);
     try std.testing.expectEqual(@as(usize, 2), config.io.fiber_stack_pool_capacity);
     try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), config.io.fiber_stack_size);
+    try std.testing.expectEqual(@as(u32, 0), config.io.busy_poll_us);
     try std.testing.expectEqual(@as(usize, 512 * 1024), config.memory.allocator_pool_size);
     try std.testing.expectEqual(@as(usize, 128 * 1024), config.memory.pool_growth_chunk);
     try std.testing.expectEqual(@as(f64, 0.25), config.memory.pool_shrink_threshold);
@@ -110,6 +112,7 @@ test "config loads maintenance, daemon, log and network extensions" {
     defer file.deinit();
     try file.create(std.testing.allocator,
         \\.{
+        \\    .io = .{ .busy_poll_us = 50 },
         \\    .network = .{ .write_timeout_ms = 2500, .accept_backlog = 256 },
         \\    .maintenance = .{ .expired_key_purge_interval_ms = 250, .shutdown_timeout_ms = 8000, .save_on_shutdown = false, .flush_aof_on_shutdown = false },
         \\    .daemon = .{ .enabled = true, .pid_path = "./tmp/zcached.pid", .working_directory = "./tmp" },
@@ -122,6 +125,7 @@ test "config loads maintenance, daemon, log and network extensions" {
 
     try std.testing.expectEqual(@as(u32, 2500), config.network.write_timeout_ms);
     try std.testing.expectEqual(@as(u31, 256), config.network.accept_backlog);
+    try std.testing.expectEqual(@as(u32, 50), config.io.busy_poll_us);
     try std.testing.expectEqual(@as(u32, 250), config.maintenance.expired_key_purge_interval_ms);
     try std.testing.expectEqual(@as(u32, 8000), config.maintenance.shutdown_timeout_ms);
     try std.testing.expect(!config.maintenance.save_on_shutdown);
@@ -253,6 +257,7 @@ test "config rejects invalid operational settings" {
     for ([_]struct { source: []const u8, failure: anyerror }{
         .{ .source = ".{ .network = .{ .request_timeout_ms = -1 } }", .failure = error.ParseZon },
         .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = -1 } }", .failure = error.ParseZon },
+        .{ .source = ".{ .io = .{ .busy_poll_us = -1 } }", .failure = error.ParseZon },
         .{ .source = ".{ .network = .{ .idle_timeout_ms = 4294967296 } }", .failure = error.ParseZon },
         .{ .source = ".{ .snapshot = .{ .path = \"\" } }", .failure = error.InvalidSnapshotPath },
         .{ .source = ".{ .auth = .{ .path = \"\" } }", .failure = error.InvalidAuthPath },

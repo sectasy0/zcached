@@ -60,29 +60,44 @@ pub fn deframe(self: *Processor, connection: *Connection) void {
 fn deframeUncommitted(self: *Processor, connection: *Connection) void {
     const watermark = self.context.config.network.max_pending_response_bytes;
     const max_commands = self.context.config.network.max_pipeline_commands;
-    // GET is the most frequent command. It needs no parsed values unless the request
-    // must be authorized or logged.
-    const plain_gets = !self.context.config.auth.enabled and !self.context.config.log_network_payloads;
+    // GET and SET are the most frequent commands. They need no parsed values unless the
+    // request must be authorized or logged.
+    const plain_requests = !self.context.config.auth.enabled and !self.context.config.log_network_payloads;
     var processed: usize = 0;
 
     while ((watermark == 0 or connection.pendingOutput() < watermark) and
         (max_commands == 0 or processed < max_commands))
     {
-        if (plain_gets) if (connection.takePlainGet()) |key| {
-            self.cmd_handler.unreported.commands += 1;
-            self.processGet(connection, key);
-            processed += 1;
-            continue;
-        };
+        if (plain_requests) {
+            if (connection.takePlainGet()) |key| {
+                self.cmd_handler.unreported.commands += 1;
+                self.processGet(connection, key);
+                processed += 1;
+                continue;
+            }
+
+            if (connection.takePlainSet()) |set| {
+                self.cmd_handler.unreported.commands += 1;
+                self.processPlainSet(connection, set);
+                processed += 1;
+                continue;
+            }
+        }
         if (connection.hasForeignInput()) {
             self.sendError(connection, error.Unprocessable);
             connection.discardInput();
             connection.closing = true;
             return;
         }
-        self.processUncommitted(connection, connection.takeFrame() orelse break);
+
+        self.processUncommitted(
+            connection,
+            connection.takeFrame() orelse break,
+        );
+
         processed += 1;
     }
+
     connection.releaseConsumed();
 }
 
@@ -285,6 +300,24 @@ fn processGet(self: *Processor, connection: *Connection, key: []const u8) void {
             logger.logEventParts(.Response, &.{ reply[0..split], insertion.shared.text, reply[split..] });
         }
     }
+}
+
+/// Executes a SET that was not parsed. Gives the same reply as `processUncommitted`.
+fn processPlainSet(self: *Processor, connection: *Connection, set: Connection.PlainSet) void {
+    self.cmd_handler.setUncommitted(set.key, set.value, set.encoded) catch |err| {
+        self.failCommand(connection, err);
+        return;
+    };
+
+    const reply = "+OK\r\n" ++ [_]u8{consts.EXT_CHAR};
+    const max_response = self.context.config.network.max_response_bytes;
+    if (max_response != 0 and reply.len > max_response) {
+        self.sendError(connection, error.ResponseTooLarge);
+        return;
+    }
+    connection.tx_accumulator.appendSlice(reply) catch |err| {
+        self.sendError(connection, err);
+    };
 }
 
 /// Sends the error of a command that was dispatched.

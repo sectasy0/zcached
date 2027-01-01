@@ -35,6 +35,9 @@ main_fiber: Fiber,
 scheduler_context: Io.fiber.Context,
 /// Guarded scheduler stack and storage for the scheduler's launch closure.
 scheduler_stack: []align(16) u8,
+/// How long the scheduler polls for events before it sleeps. Only the owner thread may
+/// change it.
+busy_poll_ns: u64 = 0,
 /// Coalesces wake-pipe writes while one notification is already pending.
 wake_pending: std.atomic.Value(bool) = .init(false),
 /// Completed fiber awaiting scheduler bookkeeping and possible reclamation.

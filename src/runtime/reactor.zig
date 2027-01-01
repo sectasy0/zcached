@@ -556,6 +556,27 @@ fn finish(self: *Reactor, token: Token) ?Key {
     return .{ .fd = token.fd, .interest = token.interest };
 }
 
+/// Like `wait`, but polls for up to `busy_ns` before the thread sleeps. Waking a sleeping
+/// thread takes longer than serving a small request. A thread that polls occupies a CPU.
+pub fn waitBusy(self: *Reactor, events: []Key, timeout_ns: ?u64, busy_ns: u64) !usize {
+    if (busy_ns == 0 or timeout_ns == 0) return self.wait(events, timeout_ns);
+
+    const now = if (builtin.os.tag == .windows) Overlapped.monotonic else monotonic;
+    const start = try now();
+    while (true) {
+        const count = try self.wait(events, 0);
+        if (count != 0 or events.len == 0) return count;
+
+        const elapsed = try now() -| start;
+        if (timeout_ns) |timeout| {
+            if (elapsed >= timeout) return 0;
+        }
+        if (elapsed >= busy_ns) {
+            return self.wait(events, if (timeout_ns) |timeout| timeout - elapsed else null);
+        }
+    }
+}
+
 /// Waits for up to the supplied capacity of one-shot events.
 /// A zero timeout polls, `null` waits indefinitely, and empty output returns
 /// immediately. Events, including EOF/ERR, are consumed only when emitted;

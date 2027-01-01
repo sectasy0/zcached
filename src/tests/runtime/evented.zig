@@ -431,12 +431,13 @@ test "evented stack pool uses configurable guarded stack sizes" {
     try std.testing.expectError(error.InvalidFiberStackSize, backend.setStackPoolSize(std.heap.pageSize() + 1));
 }
 
-test "worker applies its configured fiber stack pool capacity" {
+test "worker applies its configuration" {
     const Worker = @import("runtime_io").Worker;
     const State = struct {
         worker: *Worker,
         capacity: usize = undefined,
         cached: usize = undefined,
+        busy_poll_ns: u64 = undefined,
         failure: ?anyerror = null,
 
         fn run(io_arg: Io, state: *@This()) void {
@@ -455,19 +456,21 @@ test "worker applies its configured fiber stack pool capacity" {
             try group.await(io_arg);
             state.capacity = state.worker.backend.scheduler.stack_pool.capacity;
             state.cached = state.worker.backend.scheduler.stack_pool.cached_count;
+            state.busy_poll_ns = state.worker.backend.busy_poll_ns;
         }
     };
-    for ([_]struct { capacity: usize, cached: usize }{
-        .{ .capacity = 0, .cached = 0 },
-        .{ .capacity = 5, .cached = 3 },
+    for ([_]struct { capacity: usize, cached: usize, busy_poll_ns: u64 }{
+        .{ .capacity = 0, .cached = 0, .busy_poll_ns = 0 },
+        .{ .capacity = 5, .cached = 3, .busy_poll_ns = 50_000 },
     }) |case| {
         var worker: Worker = .{};
         var state: State = .{ .worker = &worker };
-        try worker.start(std.testing.io, std.testing.allocator, case.capacity, 4 * 1024 * 1024, State.run, .{&state});
+        try worker.start(std.testing.io, std.testing.allocator, case.capacity, 4 * 1024 * 1024, case.busy_poll_ns, State.run, .{&state});
         worker.join();
         if (state.failure) |err| return err;
         try std.testing.expectEqual(case.capacity, state.capacity);
         try std.testing.expectEqual(case.cached, state.cached);
+        try std.testing.expectEqual(case.busy_poll_ns, state.busy_poll_ns);
     }
 }
 

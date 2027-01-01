@@ -418,7 +418,12 @@ record leaves live memory unchanged.
 
 `.always` and `.auto` flushes run in a dedicated commit thread. With `.always`, a
 connection waits for it once per pipeline batch, before the replies are sent.
-`.everysec` flushes run through `Agent`. A rewrite runs in a dedicated thread.
+`.everysec` flushes run through `Agent`, while the commit thread writes full chunks
+without syncing them. A rewrite runs in a dedicated thread.
+
+Records wait in [storage/journal_queue.zig](../src/server/storage/journal_queue.zig).
+Appends reserve space atomically and copy their record without a lock. The mutex is
+needed only to replace a full chunk.
 
 ## `Agent`
 

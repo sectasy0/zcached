@@ -80,6 +80,29 @@ pub const Handler = struct {
         return result;
     }
 
+    /// Executes `SET key value` like `processUncommitted`, but without a parsed command.
+    /// `encoded` is the request that contains the key and the value.
+    pub fn setUncommitted(self: *Handler, key: []const u8, value: []const u8, encoded: []const u8) !void {
+        if (!self.acceptsMutations()) return error.ServerShuttingDown;
+
+        self.journaled = false;
+        try self.context.resources.memory.fabric.putExpiringJournaled(
+            key,
+            .{ .str = value },
+            0,
+            self.record(encoded, null),
+        );
+        if (self.journaled) self.uncommitted = true;
+    }
+
+    /// Whether commands that may append to the journal can run. A journal failure or a
+    /// shutdown stops them.
+    fn acceptsMutations(self: *const Handler) bool {
+        return self.replaying or
+            self.context.resources.aof == null or
+            self.context.running.load(.acquire);
+    }
+
     /// Waits until the records of all commands processed so far are as durable as the
     /// configuration requires. No storage lock is held here, so one sync serves many
     /// clients. A failure stops the server.
@@ -123,8 +146,7 @@ pub const Handler = struct {
             self.pending_record = self.prepared_pending;
         }
 
-        const ordered = self.context.resources.aof != null and !self.replaying and spec.ordered;
-        if (ordered and !self.context.running.load(.acquire)) {
+        if (spec.ordered and !self.acceptsMutations()) {
             return .{ .err = error.ServerShuttingDown };
         }
 

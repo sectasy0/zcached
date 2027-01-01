@@ -43,6 +43,16 @@ plus a guard page, may retain resident memory, and retains commit charge on
 Windows. `.io.fiber_stack_size` controls the fiber stack size in bytes (default
 4 MiB); it must be page-aligned.
 
+`.io.busy_poll_us` (default 0, which disables it) makes a worker poll for requests for
+that many microseconds before its thread sleeps. Waking a sleeping thread often takes
+longer than serving a small request, so 20 to 50 can lower the latency of clients that
+send one request at a time. Workers then occupy their CPUs even under moderate load,
+and nothing is gained if they are busy anyway, or if requests arrive less often than
+the configured time. The effect was large on Linux and hardly measurable on macOS. It
+is not certain to lower the P99 latency. Use fewer `.workers` than there are CPUs, and
+measure with your own traffic. Fewer workers alone can also lower the latency of a few
+dozen clients, because each worker sleeps less often.
+
 Byte-size configuration fields accept either an integer or a quoted value with a
 binary unit, for example `"4KiB"`, `"64 MiB"`, or `"1GiB"`. Supported units are
 `B`, `KiB`, `MiB`, `GiB`, and `TiB`.

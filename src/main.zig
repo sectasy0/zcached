@@ -453,7 +453,7 @@ fn restoreFromJournal(journal: *AOF, persister: *snapshot.Handler, memory: *Memo
                 return err;
             },
         };
-        if (memory.size() != 0 and journal.size.load(.seq_cst) != 0)
+        if (memory.size() != 0 and journal.size() != 0)
             logger.warn("# legacy AOF and snapshot may replay mutations more than once; verify restored data", .{});
     }
 

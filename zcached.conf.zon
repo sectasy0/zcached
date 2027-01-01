@@ -8,8 +8,9 @@
         .request_timeout_ms = 0,
         // Maximum time for one complete response write; 0 disables the deadline.
         .write_timeout_ms = 0,
-        // Kernel pending-connection queue length.
-        .accept_backlog = 128,
+        // Connections the kernel queues until the server accepts them. Clients beyond that
+        // are delayed by a second or more. The OS limits it (Linux: net.core.somaxconn).
+        .accept_backlog = 1024,
         // Process at most this many commands before flushing; 0 disables the count boundary.
         .max_pipeline_commands = 256,
         // Flush pipelined responses at this threshold; 0 disables size-based batching.
@@ -21,13 +22,16 @@
     .max_clients = 1024,
     // Number of concurrent accept tasks
     .workers = 4,
-    // I/O configuration for fiber stacks, don't modify unless you know what you're doing
+    // I/O runtime configuration, don't modify unless you know what you're doing
     .io = .{
         // Completed fiber stacks retained per runtime; 0 disables the pool.
         // Each stack reserves 4 MiB plus a guard page.
         .fiber_stack_pool_capacity = 6,
         // Stack size in bytes; must be page-aligned.
         .fiber_stack_size = "4MiB",
+        // Microseconds that a worker polls for requests before its thread sleeps; 0 disables it.
+        // Values of 20 to 50 lower the latency of single requests but use much more CPU time.
+        .busy_poll_us = 0,
     },
     .maintenance = .{
         // Interval in milliseconds between expired-key purge passes.
@@ -121,8 +125,10 @@
         .rewrite_percentage = 100,
         // Minimum AOF size before a rewrite can be triggered
         .rewrite_min_size = "64MiB",
-        .buffer_size = "8KiB",
-        .buffer_max_size = "64KiB",
+        // Records wait in chunks of this size; smaller ones can slow down writes
+        .buffer_size = "256KiB",
+        // Memory for written chunks that is kept for new records
+        .buffer_max_size = "1MiB",
         .auto_flush_threshold = "4KiB",
         .rewrite_buffer_size = "64KiB",
         .rewrite_buffer_max_size = "256KiB",

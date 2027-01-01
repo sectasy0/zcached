@@ -161,6 +161,7 @@ pub fn run(self: *Server, io: std.Io) !void {
             self.allocator,
             self.context.config.io.fiber_stack_pool_capacity,
             self.context.config.io.fiber_stack_size,
+            @as(u64, self.context.config.io.busy_poll_us) * std.time.ns_per_us,
             runWorker,
             .{ self, &queues[worker_index] },
         ) catch |err| {

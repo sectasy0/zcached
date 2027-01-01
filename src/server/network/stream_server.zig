@@ -24,7 +24,7 @@ listener: ?std.Io.net.Server = null,
 /// Settings controlling socket listen behavior and optional TLS.
 pub const Options = struct {
     /// Kernel queue length for pending TCP accepts.
-    kernel_backlog: u31 = 128,
+    kernel_backlog: u31 = 1024,
     /// Whether the operating system may reuse the listening address.
     reuse_address: bool = false,
     /// TLS credentials and verification settings used when TLS is enabled.

@@ -60,7 +60,7 @@ flowchart TD
     Processor["Connection buffers + Processor"]
     DB["Command handler -> Memory -> Fabric -> locked shards"]
     AOF["AOF append in connection task"]
-    Queue["Agent queue: recurring everysec flush"]
+    Queue["Agent queue: recurring everysec sync"]
     Backend["Evented std.Io: fibers + native reactor"]
     Main -->|"control std.Io"| Server
     Server -->|"control std.Io"| Transport
@@ -276,8 +276,9 @@ their requested size in that limit.
 
 This is a **network-evented, synchronous-filesystem hybrid**, not an
 asynchronous disk engine or a complete implementation of every `std.Io`
-network facility. AOF `everysec` remains on the Agent queue; `always` and `auto`
-flush in a commit thread, so waiting for the disk does not block the reactor.
+network facility. AOF `everysec` syncs on the Agent queue, and a commit thread writes
+full chunks between the syncs; `always` and `auto` flush in the commit thread. Waiting
+for the disk therefore does not block the reactor.
 
 Each spawned fiber and the scheduler reserve a 4 MiB virtual stack plus one
 guard page. Fiber stacks are acquired and released through a backend-local
@@ -394,7 +395,9 @@ response: +PONG\r\n\x03
    keeps reading without discarding accumulated bytes. The scanner in
    [protocol/frame.zig](../../src/protocol/frame.zig) keeps its position between reads.
 3. `Processor.deframe` takes complete frames from the accumulator and processes them
-   in order. Each frame is a borrowed slice, excluding `0x03`.
+   in order. Each frame is a borrowed slice, excluding `0x03`. `GET key` and
+   `SET key value` in the form that clients send are recognized in one pass and skip
+   the scanner and the parser, unless authentication or payload logging is enabled.
 4. Responses for those frames accumulate in the same transmit array.
 5. A fully consumed receive array is cleared without freeing capacity. A
    trailing partial frame stays in place behind an unread offset. It is moved
@@ -471,7 +474,7 @@ In particular, this is **not** an end-to-end zero-copy design.
 | TLS receive | Ciphertext is read into a 16 KiB local buffer, copied into an input memory BIO, then decrypted into the caller's buffer. | Additional TLS staging/BIO storage; see the TLS diagram. |
 | TLS transmission | OpenSSL encodes records into an output BIO; `BIO_read` copies them into a 16 KiB local buffer before socket writes. | Additional record staging; not direct fd-based TLS. |
 | Request/response logging | The connection task escapes at most the first 4 KiB of a payload into a buffer of its thread, also from a referenced value, and copies the record to the log queue. The queue never refers to stored values. | No allocation per record, no full payload copy, and no lock: tasks only compete for the atomic reservation of queue space. |
-| Mutation AOF append | The shared encoder appends command elements directly to the mutex-protected AOF buffer. | No temporary descriptor array or encoded-command staging buffer; `.no` skips encoding entirely. |
+| Mutation AOF append | The record is copied once, into space that was reserved atomically in the current chunk of the journal queue. Records that differ from the request are encoded first. | No lock shared by all mutations, except to replace a full chunk; `.no` skips encoding entirely. |
 
 Protocol strings must not outlive the receive frame unless copied into a
 different owner. For example, `SET` performs its database copy before
@@ -562,12 +565,13 @@ production client security policy.
 | `workers` | Number of OS worker threads, each with its own reactor and a bounded connection inbox; default 4. |
 | `io.fiber_stack_pool_capacity` | Maximum free fiber stack blocks retained by each main or worker backend pool; default 2, 0 disables pooling. |
 | `io.fiber_stack_size` | Page-aligned guarded stack size for newly allocated fibers; default 4 MiB. |
+| `io.busy_poll_us` | Microseconds that a worker's scheduler polls its reactor before the thread sleeps; default 0. The main backend always sleeps at once. |
 
 Byte-size options accept raw integers or quoted binary-unit strings (`B`, `KiB`,
 `MiB`, `GiB`, `TiB`), with optional whitespace between the number and unit.
 | `max_clients` | Global active-connection permits owned by the main acceptor; default 512. Idle connections, queued sockets, and unfinished handshakes retain permits. |
 | Aggregate admitted connections | At most `max_clients` accepted sockets globally, including worker-inbox entries, pending TLS handshakes, and active connections. The main acceptor distributes round-robin. |
-| Listen backlog | Requested `StreamServer.Options.kernel_backlog` defaults to 128; the OS may apply its own limits. It is not the number of active application tasks. |
+| Listen backlog | `network.accept_backlog`, default 1024; the OS may apply its own limits. It is not the number of active application tasks. |
 | Read chunk | Starts at `client_buffer` (default 4 KiB, at most 16 MiB), doubles after full reads up to 64 KiB (a larger `client_buffer` is used as is), and is retained for later reads. Both connection buffers start at the same size. |
 | `max_request_size` | Caps unread receive bytes before committing a read; default 10 MiB. Consumed prefixes do not count. Several pipelined frames can count against it together. |
 | `max_pipeline_commands` | Stops a processing batch after 256 commands by default and lets the server flush replies before continuing with the remaining pipeline. |
@@ -679,9 +683,11 @@ The following points are important when interpreting the architecture:
    storage, and the staging Fabric is installed only after the complete replay
    succeeds. A malformed journal leaves the pre-replay memory unchanged.
 4. **`everysec` is a scheduling policy, not a durability deadline.**
-   A periodic flush error also clears the running flag. Pending AOF bytes are
-   retained until write and sync succeed; successful flushes call the native
-   sync operation. AOF rewrite still uses its separate thread.
+   A periodic flush error also clears the running flag. Records are retained until
+   they are written, and repeated if that fails; successful flushes call the native
+   sync operation. Full chunks are written before the sync and not retained for it, so
+   a failed sync stops the server and forces a final snapshot. AOF rewrite still uses
+   its separate thread.
 5. **Logging is on the data path.** Every complete request and successful
    encoded response is escaped into the log queue if payload logging is on. The
    logger thread writes roughly 64 KiB batches, or smaller ones after
