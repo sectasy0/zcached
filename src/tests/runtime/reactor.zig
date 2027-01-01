@@ -127,6 +127,62 @@ test "a registration can be canceled before wait submits it" {
     try std.testing.expectEqual(key, events[0]);
 }
 
+test "a registration canceled before submission may have a closed descriptor" {
+    var reactor = try init(std.testing.allocator);
+    defer reactor.deinit();
+
+    const closed = try testPipe();
+    defer _ = std.c.close(closed[1]);
+
+    const open = try testPipe();
+    defer _ = std.c.close(open[0]);
+    defer _ = std.c.close(open[1]);
+
+    const canceled: Key = .{ .fd = closed[0], .interest = .read };
+    try reactor.arm(canceled);
+    try reactor.disarm(canceled);
+    _ = std.c.close(closed[0]);
+
+    var events: [2]Key = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
+    try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, std.time.ns_per_ms));
+
+    // Other registrations still work.
+    const key: Key = .{ .fd = open[0], .interest = .read };
+    try reactor.arm(key);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(open[1], "x", 1));
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try std.testing.expectEqual(key, events[0]);
+}
+
+test "a closed descriptor is reported as ready and does not fail the wait" {
+    var reactor = try init(std.testing.allocator);
+    defer reactor.deinit();
+
+    const closed = try testPipe();
+    defer _ = std.c.close(closed[1]);
+
+    const open = try testPipe();
+    defer _ = std.c.close(open[0]);
+    defer _ = std.c.close(open[1]);
+
+    const refused: Key = .{ .fd = closed[0], .interest = .read };
+    try reactor.arm(refused);
+    _ = std.c.close(closed[0]);
+
+    // The operation that waits for the key reports the error of its descriptor.
+    var events: [2]Key = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try std.testing.expectEqual(refused, events[0]);
+    try std.testing.expectEqual(@as(usize, 0), try reactor.wait(&events, 0));
+
+    const key: Key = .{ .fd = open[0], .interest = .read };
+    try reactor.arm(key);
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(open[1], "x", 1));
+    try std.testing.expectEqual(@as(usize, 1), try reactor.wait(&events, std.time.ns_per_s));
+    try std.testing.expectEqual(key, events[0]);
+}
+
 test "a busy wait reports events while it polls and after it, and honors its timeout" {
     var reactor = try init(std.testing.allocator);
     defer reactor.deinit();

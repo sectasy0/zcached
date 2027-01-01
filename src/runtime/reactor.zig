@@ -448,6 +448,9 @@ backlog: std.ArrayListUnmanaged(Token) = .empty,
 /// Generation of the last registration. A stale completion could only be taken for a
 /// current one if it stayed queued while this counter wrapped around.
 generation: u32 = 0,
+
+/// Last error of a poll that was logged, as reported by io_uring.
+last_poll_failure: i32 = 0,
 pending_changes: PendingChanges = if (builtin.os.tag == .macos) .{} else {},
 overlapped: Overlapped = undefined,
 
@@ -869,7 +872,7 @@ fn drain(self: *Reactor, events: []Key) !usize {
         const room = @min(events.len - total, cqes.len);
         const count = try self.copyCompletions(cqes[0..room]);
         for (cqes[0..count]) |cqe| {
-            const token = try self.classify(cqe) orelse continue;
+            const token = self.classify(cqe) orelse continue;
             events[total] = self.finish(token) orelse continue;
             total += 1;
         }
@@ -889,7 +892,7 @@ fn setAside(self: *Reactor) !usize {
 
         const count = try self.copyCompletions(&cqes);
         for (cqes[0..count]) |cqe| {
-            if (try self.classify(cqe)) |token| {
+            if (self.classify(cqe)) |token| {
                 self.backlog.appendAssumeCapacity(token);
             }
         }
@@ -910,29 +913,25 @@ fn copyCompletions(self: *Reactor, cqes: []linux.io_uring_cqe) !usize {
 
 /// Returns the registration whose readiness `cqe` reports, or null for the result of
 /// a cancellation and for a registration that has already ended.
-fn classify(self: *const Reactor, cqe: linux.io_uring_cqe) !?Token {
-    if (cqe.user_data == 0) {
-        // A poll may win its race with cancellation (ENOENT/EALREADY).
-        if (cqe.res == 0 or cqe.res == -@as(i32, @backingInt(linux.E.NOENT)) or
-            cqe.res == -@as(i32, @backingInt(linux.E.ALREADY)))
-        {
-            return null;
-        }
-
-        std.log.err("reactor poll_remove completion: {d}", .{cqe.res});
-
-        return error.PollRemoveFailed;
-    }
+///
+/// An ended registration may fail in any way: if it was canceled before the kernel saw
+/// it, its descriptor may be closed by now. A failed current registration counts as
+/// ready, so that the operation that waits for it reports the error of its descriptor.
+fn classify(self: *Reactor, cqe: linux.io_uring_cqe) ?Token {
+    // A poll that could not be removed has ended, or will report to an ended registration.
+    if (cqe.user_data == 0) return null;
 
     const token: Token = @bitCast(cqe.user_data);
-    const current = self.isCurrent(token);
-    const expected: linux.E = if (current) .BADF else .CANCELED;
-    if (cqe.res < 0 and cqe.res != -@as(i32, @backingInt(expected))) {
-        std.log.err("reactor poll completion for descriptor {d}: {d}", .{ token.fd, cqe.res });
-        return error.PollFailed;
+    if (!self.isCurrent(token)) return null;
+
+    // Waiting again may repeat the error at once, so only a change is logged.
+    const failure = @min(cqe.res, 0);
+    if (failure != 0 and failure != self.last_poll_failure) {
+        std.log.warn("reactor poll failed for descriptor {d}: {d}", .{ token.fd, failure });
+        self.last_poll_failure = failure;
     }
 
-    return if (current) token else null;
+    return token;
 }
 
 /// Enters io_uring once to submit queued SQEs and wait for a completion.
