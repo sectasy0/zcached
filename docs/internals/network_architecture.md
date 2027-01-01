@@ -596,7 +596,8 @@ inbox, handshake, processing, and close. A queued socket consumes both inbox
 capacity and one global active-client permit.
 
 A slow reader blocks that connection's `writeAll`; its permit remains occupied
-and the task does not read more requests until its pending response is sent.
+and the task does not read more requests until its pending response is sent
+or `.network.write_timeout_ms` (30 seconds by default) closes the connection.
 Other connections have independent tasks, but share backend capacity, CPU,
 allocation resources, and storage locks. Therefore isolation is practical,
 not an unconditional latency guarantee.

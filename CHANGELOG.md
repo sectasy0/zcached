@@ -89,6 +89,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 
 ### Changed
 
+- `.network.write_timeout_ms` defaults to 30 seconds instead of no limit, so clients
+  that do not read their replies are disconnected. `0` restores the old behavior.
 - The server rejects unknown command-line options and a missing `--config-path`
   file, and daemon mode uses `.daemon.working_directory`, reports startup failures
   to the launching command, and locks its PID file.

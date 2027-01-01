@@ -584,19 +584,8 @@ test "Server answers another protocol once and closes the connection" {
     try expectResponseTimeout(io, client, "-UNPROCESSABLE\r\n\x03" ++ pong, 2000);
 }
 
-test "Server applies the authentication deadline to clients that do not read replies" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-
-    var running: RunningServer = undefined;
-    try running.init();
-
-    const io = running.backend.io();
-    running.fixture.logger.level = .Error;
-    running.fixture.config.auth.enabled = true;
-    running.fixture.config.auth.timeout_ms = 2000;
-    try running.start(io);
-    defer running.deinit(io);
-
+/// Sends requests without reading the replies until the server closes the connection.
+fn sendWithoutReading(running: *RunningServer, io: std.Io) !void {
     // Accepted sockets inherit the small buffer, so few replies block the server.
     const size = std.mem.toBytes(@as(c_int, 4096));
     try std.posix.setsockopt(
@@ -640,10 +629,47 @@ test "Server applies the authentication deadline to clients that do not read rep
     }
 
     try std.testing.expectEqual(@as(usize, 1), metrics.connections_closed.load(.monotonic));
+}
+
+test "Server applies the authentication deadline to clients that do not read replies" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var running: RunningServer = undefined;
+    try running.init();
+
+    const io = running.backend.io();
+    running.fixture.logger.level = .Error;
+    running.fixture.config.auth.enabled = true;
+    running.fixture.config.auth.timeout_ms = 2000;
+    try running.start(io);
+    defer running.deinit(io);
+
+    try sendWithoutReading(&running, io);
 
     // The deadline ended a write, not a read.
+    const metrics = &running.fixture.metrics;
     try std.testing.expectEqual(@as(usize, 1), metrics.write_errors_total.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 1), metrics.auth_timeouts_total.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), metrics.read_timeouts_total.load(.monotonic));
+}
+
+test "Server disconnects clients that do not read replies after the write timeout" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var running: RunningServer = undefined;
+    try running.init();
+
+    const io = running.backend.io();
+    running.fixture.logger.level = .Error;
+    running.fixture.config.network.write_timeout_ms = 200;
+    try running.start(io);
+    defer running.deinit(io);
+
+    try sendWithoutReading(&running, io);
+
+    const metrics = &running.fixture.metrics;
+    try std.testing.expectEqual(@as(usize, 1), metrics.write_errors_total.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 0), metrics.auth_timeouts_total.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), metrics.read_timeouts_total.load(.monotonic));
 }
 

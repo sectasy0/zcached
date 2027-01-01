@@ -98,8 +98,10 @@ shared shard locks and must be released with `deinit()`, even on early exit.
 
 - `.network.idle_timeout_ms` limits the wait for incoming bytes (and for a TLS
   handshake). `.network.request_timeout_ms` limits how long an incomplete frame
-  can take to arrive, even if the client keeps sending fragments. `0` disables
-  either timeout.
+  can take to arrive, even if the client keeps sending fragments. Both are off
+  (`0`) by default.
+- `.network.write_timeout_ms` (30 seconds by default) disconnects a client that
+  does not receive its replies in time. `0` disables it.
 - `.auth.timeout_ms` limits the whole time from accepting a connection to a
   successful `AUTH`, including the TLS handshake and writes.
 - `.max_request_size` bounds unread request bytes per connection. It protects

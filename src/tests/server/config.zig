@@ -138,6 +138,28 @@ test "config loads per-shard allocator pool size" {
     try std.testing.expectEqual(@as(usize, 1024 * 1024), config.memory.allocator_pool_size);
 }
 
+test "config limits response writes unless the limit is disabled" {
+    try std.testing.expectEqual(@as(u32, 30_000), (Config.NetworkConfig{}).write_timeout_ms);
+
+    const cases = [_]struct { source: []const u8, expected: u32 }{
+        .{ .source = ".{}", .expected = 30_000 },
+        .{ .source = ".{ .network = .{ .idle_timeout_ms = 1 } }", .expected = 30_000 },
+        .{ .source = ".{ .network = .{ .write_timeout_ms = 0 } }", .expected = 0 },
+    };
+
+    for (cases) |case| {
+        var file = try ConfigFile.init(testPath(@src().line));
+        defer file.deinit();
+
+        try file.create(std.testing.allocator, case.source);
+
+        var config = try Config.load(std.testing.allocator, file.path, null);
+        defer config.deinit();
+
+        try std.testing.expectEqual(case.expected, config.network.write_timeout_ms);
+    }
+}
+
 test "config loads maintenance, daemon, log and network extensions" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();

@@ -10,7 +10,10 @@ const Logger = @import("logger.zig");
 pub const NetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
     request_timeout_ms: u32 = 0,
-    write_timeout_ms: u32 = 0,
+
+    /// Time to send one batch of replies. A client that does not read them would
+    /// otherwise keep its connection and their memory forever. Zero disables it.
+    write_timeout_ms: u32 = 30_000,
 
     /// Connections the kernel queues until the server accepts them.
     accept_backlog: u31 = 1024,
@@ -29,7 +32,7 @@ pub const NetworkConfig = struct {
 const RawNetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
     request_timeout_ms: u32 = 0,
-    write_timeout_ms: u32 = 0,
+    write_timeout_ms: u32 = (NetworkConfig{}).write_timeout_ms,
     accept_backlog: u31 = 1024,
     max_pipeline_commands: usize = 256,
     max_pending_response_bytes: std.zig.Zoir.Node.Index = .root,

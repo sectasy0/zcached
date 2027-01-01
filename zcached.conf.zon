@@ -6,8 +6,8 @@
         .idle_timeout_ms = 0,
         // Time to finish receiving a frame after its first bytes arrive.
         .request_timeout_ms = 0,
-        // Maximum time for one complete response write; 0 disables the deadline.
-        .write_timeout_ms = 0,
+        // Disconnect a client that does not receive its replies within this time; 0 never does.
+        .write_timeout_ms = 30000,
         // Connections the kernel queues until the server accepts them. Clients beyond that
         // are delayed by a second or more. The OS limits it (Linux: net.core.somaxconn).
         .accept_backlog = 1024,

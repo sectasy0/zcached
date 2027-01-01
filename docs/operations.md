@@ -37,7 +37,7 @@ logging, and daemon process metadata:
 
 ```zon
 .network = .{
-    .write_timeout_ms = 5000,
+    .write_timeout_ms = 30000,
     .accept_backlog = 1024,
 }
 
@@ -65,8 +65,12 @@ logging, and daemon process metadata:
 }
 ```
 
-`write_timeout_ms` limits complete socket response writes. A zero value disables
-the deadline.
+`write_timeout_ms` (default 30000) limits the time to send one batch of replies. A
+client that does not read them in that time is disconnected, because it would keep
+its connection and the memory of the replies. A batch has up to
+`.max_pending_response_bytes` plus one reply, 9 MiB by default, which takes 30
+seconds at 2.5 Mbit/s. Raise the limit for larger replies or slower networks; `0`
+disables it.
 
 `accept_backlog` (default 1024) is the number of new connections that the kernel
 queues until the server accepts them. If more clients connect at once, the attempts
@@ -401,6 +405,7 @@ worst-case pipeline depth:
 | `.network.max_pending_response_bytes` | Queued response-byte threshold for a batch flush. One permitted reply can take the batch beyond the threshold. |
 | `.network.max_response_bytes` | Maximum encoded size of one response. Oversized replies return `RESPONSE_TOO_LARGE` without first serializing the stored value. |
 | `.network.request_timeout_ms` | Deadline to finish an incomplete frame. |
+| `.network.write_timeout_ms` | Deadline to send one batch of replies, 30 seconds by default. |
 | `.network.idle_timeout_ms` | Deadline for incoming bytes and TLS handshake progress. |
 | `.max_clients` | Global connection permits owned by the main acceptor. |
 | `.workers` | Number of OS worker/reactor threads. |
@@ -429,7 +434,7 @@ The following behavior is the operational contract:
 | Unread input reaches `.max_request_size` | The connection is closed without guessing a response boundary. | Already processed pipeline replies were flushed in earlier batches; the unsafe unread tail is discarded with the connection. |
 | One response exceeds `.max_response_bytes` | That command returns `RESPONSE_TOO_LARGE`. | The stored value is not serialized into the response buffer. Later complete pipeline frames continue normally. |
 | A pipeline reaches a response-byte or command-count boundary | Completed responses are flushed before the next batch. | Mutations in the flushed batch are complete; unread pipeline frames remain owned by the connection and are processed after the flush. |
-| The peer is slow to read | The connection stops processing more pipeline input while `writeAll` is blocked. | No additional response bytes are generated for that connection during the blocked write. Other connection tasks remain independent. |
+| The peer is slow to read | The connection stops processing more pipeline input while `writeAll` is blocked. | No additional response bytes are generated for that connection during the blocked write. Other connection tasks remain independent. After `.network.write_timeout_ms` the connection is closed. |
 
 Clients must correlate one response with each command in pipeline order. Limits
 do not silently drop complete commands: a complete command either returns a
