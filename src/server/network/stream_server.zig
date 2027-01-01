@@ -37,6 +37,7 @@ pub fn init(io: std.Io, options: Options) !StreamServer {
     if (comptime build_options.tls_enabled) {
         if (options.tls.enabled) {
             try options.tls.validate();
+
             result.tls_ctx = try secure.Context.init(
                 options.tls.key_path orelse return error.InvalidTLSConfig,
                 options.tls.cert_path orelse return error.InvalidTLSConfig,
@@ -47,6 +48,7 @@ pub fn init(io: std.Io, options: Options) !StreamServer {
     } else if (options.tls.enabled) {
         return error.TLSNotAvailable;
     }
+
     return result;
 }
 
@@ -62,10 +64,12 @@ pub fn deinit(self: *StreamServer) void {
 /// Binds the requested address and records the actual address selected by the OS.
 pub fn listen(self: *StreamServer, address: Address) !void {
     if (self.listener != null) return error.AlreadyListening;
+
     self.listener = try address.ip.listen(self.io, .{
         .kernel_backlog = self.options.kernel_backlog,
         .reuse_address = self.options.reuse_address,
     });
+
     self.listen_address = Address.fromIp(self.listener.?.socket.address);
 }
 
@@ -74,7 +78,13 @@ pub fn close(self: *StreamServer) void {
     if (self.listener) |*listener| {
         // A readiness wait in io_uring keeps the socket open after `close`, so the
         // port would still accept connections that nobody serves.
-        if (builtin.os.tag == .linux) _ = std.os.linux.shutdown(listener.socket.handle, std.os.linux.SHUT.RDWR);
+        if (builtin.os.tag == .linux) {
+            _ = std.os.linux.shutdown(
+                listener.socket.handle,
+                std.os.linux.SHUT.RDWR,
+            );
+        }
+
         listener.deinit(self.io);
         self.listener = null;
         self.listen_address = undefined;
@@ -93,6 +103,7 @@ pub const Connection = struct {
 pub fn accept(self: *StreamServer, io: std.Io) std.Io.net.Server.AcceptError!Connection {
     const listener = if (self.listener) |*listener| listener else return error.SocketNotListening;
     const socket = try listener.accept(io);
+
     return .{
         .stream = .{ .io = io, .socket = socket },
         .address = Address.fromIp(socket.socket.address).unmapped(),
@@ -105,6 +116,7 @@ pub fn upgrade(self: *StreamServer, stream: *Stream, timeout: std.Io.Timeout) !v
         if (self.tls_ctx) |*ctx| {
             if (stream.closed) return error.StreamClosed;
             if (stream.ctx != null) return error.TLSAlreadyInitialized;
+
             stream.ctx = try ctx.upgrade(stream.io, stream.socket, timeout);
         }
     }

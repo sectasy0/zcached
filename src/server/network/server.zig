@@ -70,9 +70,11 @@ const WorkerInbound = struct {
         const tail = self.tail.load(.acquire);
         const next = if (head + 1 == self.capacity) 0 else head + 1;
         if (next == tail) return false;
+
         self.storage[head] = connection;
         self.head.store(next, .release);
         self.available.post(io);
+
         return true;
     }
 
@@ -80,21 +82,34 @@ const WorkerInbound = struct {
         const tail = self.tail.load(.acquire);
         const head = self.head.load(.acquire);
         if (tail == head) return null;
+
         const result = self.storage[tail];
-        self.tail.store(if (tail + 1 == self.capacity) 0 else tail + 1, .release);
+        self.tail.store(
+            if (tail + 1 == self.capacity) 0 else tail + 1,
+            .release,
+        );
         return result;
     }
 };
 
 /// Validates worker limits and initializes the TCP/TLS transport.
 pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server {
-    if (context.config.workers == 0 or context.config.max_clients == 0) return error.InvalidWorkerConfig;
-
-    if (context.config.tls.enabled and build_options.tls_enabled) {
-        context.resources.logger.info("# zcached is running with TLS enabled", .{});
+    if (context.config.workers == 0 or context.config.max_clients == 0) {
+        return error.InvalidWorkerConfig;
     }
 
-    descriptors.reserve(context.resources.logger, context.config.max_clients, context.config.workers);
+    if (context.config.tls.enabled and build_options.tls_enabled) {
+        context.resources.logger.info(
+            "# zcached is running with TLS enabled",
+            .{},
+        );
+    }
+
+    descriptors.reserve(
+        context.resources.logger,
+        context.config.max_clients,
+        context.config.workers,
+    );
 
     return .{
         .transport = try StreamServer.init(io, .{
@@ -110,10 +125,13 @@ pub fn init(allocator: std.mem.Allocator, io: std.Io, context: Context) !Server 
 
 /// Starts the listener and worker runtimes, then joins started workers on shutdown.
 pub fn run(self: *Server, io: std.Io) !void {
-    self.context.resources.logger.info("# starting zcached server on tcp://{f} | workers={}", .{
-        self.context.config.address,
-        self.context.config.workers,
-    });
+    self.context.resources.logger.info(
+        "# starting zcached server on tcp://{f} | workers={}",
+        .{
+            self.context.config.address,
+            self.context.config.workers,
+        },
+    );
     self.listen(io) catch |err| {
         // Shutdown was requested before the port became free.
         if (err == error.Canceled) return;
@@ -124,30 +142,54 @@ pub fn run(self: *Server, io: std.Io) !void {
         return err;
     };
 
-    const workers = self.allocator.alloc(runtime_io.Worker, self.context.config.workers) catch |err| {
-        self.context.resources.logger.err("# failed to allocate server workers: {any}", .{err});
+    const workers = self.allocator.alloc(
+        runtime_io.Worker,
+        self.context.config.workers,
+    ) catch |err| {
+        self.context.resources.logger.err(
+            "# failed to allocate server workers: {any}",
+            .{err},
+        );
         return error.OutOfMemory;
     };
     defer self.allocator.free(workers);
+
     const queues = self.allocator.alloc(WorkerInbound, workers.len) catch |err| {
-        self.context.resources.logger.err("# failed to allocate worker inboxes: {any}", .{err});
+        self.context.resources.logger.err(
+            "# failed to allocate worker inboxes: {any}",
+            .{err},
+        );
         return error.OutOfMemory;
     };
     defer self.allocator.free(queues);
+
     var initialized: usize = 0;
     defer for (queues[0..initialized]) |*queue| queue.deinit();
-    const queue_capacity = std.math.divCeil(usize, self.context.config.max_clients, workers.len) catch unreachable;
+
+    const queue_capacity = std.math.divCeil(
+        usize,
+        self.context.config.max_clients,
+        workers.len,
+    ) catch unreachable;
+
     for (queues) |*queue| {
         const capacity = std.math.add(usize, queue_capacity, 1) catch {
-            self.context.resources.logger.err("# worker inbox capacity overflow", .{});
+            self.context.resources.logger.err(
+                "# worker inbox capacity overflow",
+                .{},
+            );
             return error.CapacityOverflow;
         };
         queue.* = WorkerInbound.init(self.allocator, capacity) catch |err| {
-            self.context.resources.logger.err("# failed to initialize worker inbox: {any}", .{err});
+            self.context.resources.logger.err(
+                "# failed to initialize worker inbox: {any}",
+                .{err},
+            );
             return err;
         };
         initialized += 1;
     }
+
     var started: usize = 0;
     defer {
         self.context.running.store(false, .seq_cst);
@@ -186,8 +228,14 @@ pub fn run(self: *Server, io: std.Io) !void {
 
     self.acceptAndDispatch(io, queues);
     if (self.on_stopping) |hook| hook.call(hook.context);
-    for (queues) |*queue| queue.available.post(io);
-    for (workers[0..started]) |*worker| worker.join();
+    for (queues) |*queue| {
+        queue.available.post(io);
+    }
+
+    for (workers[0..started]) |*worker| {
+        worker.join();
+    }
+
     started = 0;
     for (queues) |*queue| {
         while (queue.pop()) |connection| {
@@ -197,7 +245,10 @@ pub fn run(self: *Server, io: std.Io) !void {
         }
     }
 
-    self.context.resources.logger.info("# zcached shutting down; stopping network workers", .{});
+    self.context.resources.logger.info(
+        "# zcached shutting down; stopping network workers",
+        .{},
+    );
     if (self.failed.load(.acquire)) return error.WorkerFailed;
 }
 
@@ -208,16 +259,25 @@ fn listen(self: *Server, io: std.Io) !void {
     var waiting = false;
     while (true) {
         self.transport.listen(address) catch |err| {
-            if (err != error.AddressInUse or std.Io.Clock.awake.now(io).nanoseconds >= give_up) return err;
+            if (err != error.AddressInUse or std.Io.Clock.awake.now(io).nanoseconds >= give_up) {
+                return err;
+            }
+
             if (!waiting) self.context.resources.logger.warn(
                 "# tcp://{f} is in use; waiting up to {d} ms for it",
                 .{ address, port_release_ms },
             );
+
             waiting = true;
+
             try io.sleep(.fromMilliseconds(port_retry_ms), .awake);
-            if (!self.context.running.load(.seq_cst)) return error.Canceled;
+            if (!self.context.running.load(.seq_cst)) {
+                return error.Canceled;
+            }
+
             continue;
         };
+
         return;
     }
 }
@@ -226,17 +286,29 @@ fn listen(self: *Server, io: std.Io) !void {
 fn runWorker(io: std.Io, self: *Server, inbound: *WorkerInbound) void {
     var listener: std.Io.Group = .init;
     defer listener.cancel(io);
-    listener.concurrent(io, consumeConnections, .{ self, io, inbound }) catch |err| {
-        self.context.resources.logger.err("# failed to start worker consumer: {any}", .{err});
+
+    listener.concurrent(
+        io,
+        consumeConnections,
+        .{ self, io, inbound },
+    ) catch |err| {
+        self.context.resources.logger.err(
+            "# failed to start worker consumer: {any}",
+            .{err},
+        );
         self.context.running.store(false, .seq_cst);
         self.failed.store(true, .release);
         return;
     };
     while (self.context.running.load(.seq_cst)) {
         io.sleep(.fromMilliseconds(100), .awake) catch |err| {
-            self.context.resources.logger.err("# worker supervisor sleep failed: {any}", .{err});
+            self.context.resources.logger.err(
+                "# worker supervisor sleep failed: {any}",
+                .{err},
+            );
             self.context.running.store(false, .seq_cst);
             self.failed.store(true, .release);
+
             return;
         };
     }
@@ -247,7 +319,10 @@ fn acceptAndDispatch(self: *Server, io: std.Io, queues: []WorkerInbound) void {
     var next_worker: usize = 0;
     var backoff_ms: i64 = min_backoff_ms;
     while (self.context.running.load(.seq_cst)) {
-        self.admission.waitTimeout(io, deadline(io, 100)) catch |err| switch (err) {
+        self.admission.waitTimeout(
+            io,
+            deadline(io, 100),
+        ) catch |err| switch (err) {
             error.Canceled => return,
             // Every permit is in use; look for a shutdown request again.
             error.Timeout => continue,
@@ -292,7 +367,10 @@ fn acceptAndDispatch(self: *Server, io: std.Io, queues: []WorkerInbound) void {
             var stream = connection.stream;
             stream.close();
             self.admission.post(io);
-            self.context.resources.logger.warn("# accepted connection dropped: all worker inboxes are full", .{});
+            self.context.resources.logger.warn(
+                "# accepted connection dropped: all worker inboxes are full",
+                .{},
+            );
         }
     }
 }
@@ -313,9 +391,12 @@ fn acceptNext(transport: *StreamServer, io: std.Io) !?StreamServer.Connection {
             stream.close();
         }
     } else |_| {};
+
     try select.concurrent(.accepted, StreamServer.accept, .{ transport, io });
     try select.concurrent(.tick, std.Io.sleep, .{ io, .fromMilliseconds(100), .awake });
+
     const first = try select.await();
+
     return collectAccept(&select, first);
 }
 
@@ -382,7 +463,11 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
         return;
     };
 
-    var connection = Connection.init(self.allocator, accepted, config.client_buffer) catch |err| {
+    var connection = Connection.init(
+        self.allocator,
+        accepted,
+        config.client_buffer,
+    ) catch |err| {
         logger.err("# failed to initialize connection: {any}", .{err});
         return;
     };

@@ -140,12 +140,13 @@ test "Server sends large values while they are replaced and clients disconnect" 
     const reader = try server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
     defer reader.close(io);
     const leaver = try server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
-    for ([_]std.Io.net.Stream{ reader, leaver }) |client| {
-        var writer = client.writer(io, &.{});
-        try writer.interface.writeAll(get ++ get);
-    }
+    var output = reader.writer(io, &.{});
+    try output.interface.writeAll(get);
+    var leaver_output = leaver.writer(io, &.{});
+    try leaver_output.interface.writeAll(get ++ get);
 
-    // Neither client reads yet, so the first reply to each waits for the socket.
+    // Neither client reads yet, so the first reply to each waits for the socket, except
+    // on Windows, where the system may take over a reply of any size at once.
     var header: [10]u8 = undefined;
     var buffer: [64 * 1024]u8 = undefined;
     var input = reader.reader(io, &.{});
@@ -155,6 +156,10 @@ test "Server sends large values while they are replaced and clients disconnect" 
     @memset(text, 'b');
     try memory.put("key", .{ .str = text });
     leaver.close(io);
+
+    // Sent only now, because the server may have finished the first reply already and
+    // would then answer this request with the old value.
+    try output.interface.writeAll(get);
 
     for ("ab", 0..) |expected, index| {
         if (index != 0) try input.interface.readSliceAll(&header);

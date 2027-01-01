@@ -70,5 +70,10 @@ pub fn writeSlicesTimed(io: std.Io, socket: std.Io.net.Stream, slices: []const [
 /// Repeats partial writes until every byte is sent or a socket error occurs.
 pub fn writeAll(io: std.Io, socket: std.Io.net.Stream, bytes: []const u8, timeout: std.Io.Timeout) Error!void {
     var written: usize = 0;
-    while (written < bytes.len) written += try writeTimed(io, socket, bytes[written..], timeout);
+    while (written < bytes.len) written += try writeTimed(
+        io,
+        socket,
+        bytes[written..],
+        timeout,
+    );
 }
