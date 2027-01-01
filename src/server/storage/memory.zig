@@ -62,11 +62,6 @@ pub fn purgeExpired(self: *Memory) void {
     self.fabric.purgeExpired();
 }
 
-/// Returns a borrowed value; do not retain it across concurrent mutations.
-pub fn get(self: *Memory, key: []const u8) !types.ZType {
-    return self.fabric.get(key);
-}
-
 /// Returns an owned copy; free it with types.ztype_free using allocator.
 pub fn getCopy(self: *Memory, key: []const u8, allocator: std.mem.Allocator) !types.ZType {
     return self.fabric.getCopy(key, allocator);
@@ -140,11 +135,6 @@ pub fn lastSave(self: *const Memory) i64 {
 
 pub fn isSaveInProgress(self: *Memory) bool {
     return self.persister.isSaveInProgress();
-}
-
-/// The returned list owns its buffer, but borrows the stored key bytes.
-pub fn keys(self: *Memory) !types.ZType.Array {
-    return self.fabric.keys(self.allocator);
 }
 
 /// Returns an owned list of owned keys. Free each key with types.ztype_free

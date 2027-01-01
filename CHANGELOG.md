@@ -82,6 +82,10 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `ZCACHED_RESULT_WRONG_THREAD` instead of hanging, and the C library leaves the
   host's signal handlers alone. Network timeouts no longer make each request
   slower with every idle connection.
+- Linux: a connection closed right after its wait was canceled no longer stops the
+  server.
+- Clients: `max_response_bytes` also applies while a long pipeline is being sent,
+  and a failed reply ends the blocked write at once.
 
 ### Changed
 

@@ -297,6 +297,20 @@ pub fn build(b: *std.Build) void {
 
     capi_tests.root_module.linkLibrary(client_static);
 
+    const capi_memory_tests = b.addTest(.{
+        .name = "zcached-capi-memory-tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/client/capi_memory.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "capi", .module = client_headers },
+                .{ .name = "capi_implementation", .module = client_static.root_module },
+            },
+        }),
+    });
+
     const client_integration = b.addExecutable(.{
         .name = "zcached-client-integration",
         .root_module = b.createModule(.{
@@ -515,9 +529,14 @@ pub fn build(b: *std.Build) void {
     run_capi_tests.addArtifactArg(capi_tests);
     run_capi_tests.stdio = .inherit;
 
+    const run_capi_memory_tests = std.Build.Step.Run.create(b, "run zcached-capi-memory-tests");
+    run_capi_memory_tests.addArtifactArg(capi_memory_tests);
+    run_capi_memory_tests.stdio = .inherit;
+
     const client_test_step = b.step("test-client", "Run Zig and C client API tests");
     client_test_step.dependOn(&run_client_tests.step);
     client_test_step.dependOn(&run_capi_tests.step);
+    client_test_step.dependOn(&run_capi_memory_tests.step);
 
     const test_step = b.step(
         "test",
@@ -528,6 +547,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_cli_tests.step);
     test_step.dependOn(&run_client_tests.step);
     test_step.dependOn(&run_capi_tests.step);
+    test_step.dependOn(&run_capi_memory_tests.step);
     b.step("test-io", "Run native I/O backend tests").dependOn(&run_io_tests.step);
 
     const compile_windows_tests = b.step("test-windows", "Compile Windows server and client tests");
@@ -538,6 +558,7 @@ pub fn build(b: *std.Build) void {
         compile_windows_tests.dependOn(&io_tests.step);
         compile_windows_tests.dependOn(&client_tests.step);
         compile_windows_tests.dependOn(&capi_tests.step);
+        compile_windows_tests.dependOn(&capi_memory_tests.step);
         compile_windows_tests.dependOn(&cli_tests.step);
         compile_windows_tests.dependOn(&e2e.step);
         compile_windows_tests.dependOn(&client_integration.step);

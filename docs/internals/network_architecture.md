@@ -672,9 +672,8 @@ The following points are important when interpreting the architecture:
 2. **Network reads use snapshots.** `GET` encodes the value under the storage read
    lock or takes a reference that keeps it unchanged. `MGET` copies values and `KEYS`
    copies keys under that lock before encoding. `SIZEOF` inspects
-   the value while locked. Low-level `Memory.get`/`keys` remain borrowed APIs
-   for callers that control storage lifetime; they are not used for network
-   response payloads. Multi-key reads are not transactional snapshots.
+   the value while locked. The storage never returns a borrowed value after
+   releasing its lock. Multi-key reads are not transactional snapshots.
 3. **There is no transaction spanning database mutation and AOF append.**
    Commands mutate memory and then append their persistence representation.
    Any append failure clears the global running flag, so the process stops

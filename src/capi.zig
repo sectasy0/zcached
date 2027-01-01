@@ -4,7 +4,8 @@ const std = @import("std");
 const client = @import("client");
 const Evented = @import("runtime_io").Evented;
 
-const allocator = std.heap.c_allocator;
+/// Only tests replace it, to make allocations fail and to find leaks.
+pub var allocator = std.heap.c_allocator;
 
 const CValue = struct {
     value: client.Value,
@@ -683,12 +684,12 @@ pub export fn zcached_pipeline_execute(handle: ?*zcached_pipeline) zcached_resul
         return report(pipeline.owner, err);
     defer allocator.free(responses);
 
+    var copied: usize = 0;
+    defer for (responses[copied..]) |*response| response.deinit();
+
     pipeline.results.ensureTotalCapacity(responses.len) catch |err| {
         return report(pipeline.owner, err);
     };
-
-    var copied: usize = 0;
-    defer if (copied < responses.len) for (responses[copied..]) |*response| response.deinit();
 
     for (responses) |*response| {
         const status = switch (response.reply) {

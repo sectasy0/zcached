@@ -117,38 +117,48 @@ pub const Response = struct {
 /// socket buffers of every supported system.
 const unattended_bytes = 16 * 1024;
 
-/// Request bytes sent between two looks at the received replies.
+/// Request bytes encoded and sent at a time.
 const batch_bytes = 64 * 1024;
 
-/// Receives raw bytes until it is canceled or the stream ends.
+/// Receives and decodes replies until all have arrived, it is canceled, or the stream
+/// ends. Decoding right away applies the limit for a reply even while sending is blocked.
 const Receiver = struct {
-    io: std.Io,
+    client: *Client,
     socket: std.Io.net.Stream,
+    responses: []Response,
+    complete: *usize,
+
+    /// Protects the TLS session, which the sender uses as well. Everything else that
+    /// receiving changes in the client belongs to this task until it has ended.
     mutex: std.Io.Mutex = .init,
 
-    /// Received bytes that the client has not taken yet, protected by `mutex`.
-    bytes: std.array_list.Managed(u8),
-
     fn run(self: *Receiver) anyerror!void {
-        var buffer: [16 * 1024]u8 = undefined;
-        while (true) {
-            const count = try readPlain(self.io, self.socket, &buffer, .none);
-            if (count == 0) return;
+        self.receive() catch |err| {
+            // The sender may be blocked and must notice that the connection has failed.
+            if (err != error.Canceled) {
+                self.socket.shutdown(self.client.io, .both) catch {};
+            }
 
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-
-            try self.bytes.appendSlice(buffer[0..count]);
-        }
+            return err;
+        };
     }
 
-    /// Replaces the contents of `output` with the bytes received since the last call.
-    fn take(self: *Receiver, output: *std.array_list.Managed(u8)) void {
-        output.clearRetainingCapacity();
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+    fn receive(self: *Receiver) !void {
+        const io = self.client.io;
+        var buffer: [16 * 1024]u8 = undefined;
+        while (self.complete.* < self.responses.len) {
+            const count = try readPlain(io, self.socket, &buffer, .none);
+            if (count == 0) return;
 
-        std.mem.swap(std.array_list.Managed(u8), &self.bytes, output);
+            {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+
+                try self.client.accept(buffer[0..count]);
+            }
+
+            try self.client.takeResponses(self.responses, self.complete);
+        }
     }
 };
 
@@ -301,8 +311,7 @@ pub const Client = struct {
     }
 
     /// Sends `outgoing` and the remaining requests while a concurrent task receives.
-    /// The task only moves raw bytes: the TLS session and the decoder stay with the
-    /// caller, which picks the bytes up after every batch it has sent.
+    /// Replies that have not arrived by then are left to the caller.
     fn sendWhileReceiving(
         self: *Client,
         remaining: []const Request,
@@ -310,57 +319,62 @@ pub const Client = struct {
         responses: []Response,
         complete: *usize,
     ) !void {
-        const socket = self.socket orelse return error.ConnectionClosed;
         var receiver: Receiver = .{
-            .io = self.io,
-            .socket = socket,
-            .bytes = .init(self.allocator),
+            .client = self,
+            .socket = self.socket orelse return error.ConnectionClosed,
+            .responses = responses,
+            .complete = complete,
         };
-        defer receiver.bytes.deinit();
 
         // Without concurrency, a pipeline that fills the socket buffers ends in a write timeout.
         var task: ?std.Io.Future(anyerror!void) = self.io.concurrent(
             Receiver.run,
             .{&receiver},
         ) catch null;
-        defer if (task) |*running| running.cancel(self.io) catch {};
 
-        var received = std.array_list.Managed(u8).init(self.allocator);
-        defer received.deinit();
+        const sent = self.sendBatches(&receiver, remaining, outgoing);
+        const received = if (task) |*running| running.cancel(self.io) else {};
 
+        // Sending fails as a consequence if receiving has failed.
+        if (complete.* < responses.len) {
+            received catch |err| if (err != error.Canceled) return err;
+        }
+
+        return sent;
+    }
+
+    fn sendBatches(
+        self: *Client,
+        receiver: *Receiver,
+        remaining: []const Request,
+        outgoing: *std.array_list.Managed(u8),
+    ) !void {
         var records = std.array_list.Managed(u8).init(self.allocator);
         defer records.deinit();
 
         var encoded: usize = 0;
         while (outgoing.items.len != 0) {
-            const deadline = timeout(self.io, self.options.write_timeout_ms);
             if (self.tls_context) |*context| {
                 records.clearRetainingCapacity();
+
+                receiver.mutex.lockUncancelable(self.io);
+                defer receiver.mutex.unlock(self.io);
+
                 try context.seal(outgoing.items, &records);
-                try writePlain(self.io, socket, records.items, deadline);
-            } else {
-                try writePlain(self.io, socket, outgoing.items, deadline);
             }
 
-            receiver.take(&received);
-            try self.accept(received.items);
-            try self.takeResponses(responses, complete);
+            try writePlain(
+                self.io,
+                receiver.socket,
+                if (self.tls_context == null) outgoing.items else records.items,
+                timeout(self.io, self.options.write_timeout_ms),
+            );
 
             outgoing.clearRetainingCapacity();
 
             while (encoded < remaining.len and outgoing.items.len < batch_bytes) : (encoded += 1) {
                 try appendRequest(outgoing, remaining[encoded]);
             }
-        }
-
-        const outcome = if (task) |*running| running.cancel(self.io) else {};
-        task = null;
-        receiver.take(&received);
-        try self.accept(received.items);
-        try self.takeResponses(responses, complete);
-
-        if (complete.* < responses.len) {
-            outcome catch |err| if (err != error.Canceled) return err;
         }
     }
 

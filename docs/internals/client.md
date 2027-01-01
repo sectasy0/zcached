@@ -32,8 +32,9 @@ returns the responses in request order. If the encoded requests exceed 16 KiB,
 it receives replies while it is still sending, because the server stops reading
 while its replies are not received. The length of a pipeline is therefore not
 limited by socket buffers, only by memory for the requests and responses.
-Receiving uses a concurrent task that moves raw bytes; the calling task alone
-uses the TLS session and decodes. An I/O backend without concurrency sends
+Receiving uses a concurrent task that decodes the replies as they arrive, so
+`max_response_bytes` also limits a server that sends without reading. An I/O
+backend without concurrency sends
 everything first, and an oversized pipeline then ends in a write timeout.
 `write_timeout_ms` applies to each batch sent (64 KiB, or one larger request).
 
@@ -148,7 +149,10 @@ returned by `zcached_get`, `zcached_execute`, or constructors are caller-owned
 and released with `zcached_value_free`.
 
 Pipeline result values are borrowed from the pipeline and remain valid until
-the next execute or `zcached_pipeline_free`. `zcached_last_error` is overwritten
+the next execute or `zcached_pipeline_free`. A pipeline refers to its client:
+after `zcached_close`, only its results may be read and `zcached_pipeline_free`
+called. `zcached_pipeline_add` and `zcached_pipeline_execute` would use freed
+memory. `zcached_last_error` is overwritten
 by the next operation on that client.
 
 A C client owns an evented I/O runtime that only runs on the thread that called

@@ -18,6 +18,20 @@ const snapshot = @import("../server/storage/snapshot.zig");
 const Memory = @import("../server/storage/memory.zig");
 const Metrics = @import("../server/metrics.zig");
 const Auth = @import("../server/auth.zig");
+const ZType = @import("../protocol/types.zig").ZType;
+
+/// Returns a stored value without copying it. It is valid until the key changes, so
+/// nothing else may use the storage meanwhile.
+pub fn storedValue(fabric: *Memory.Fabric, key: []const u8) !ZType {
+    var result: ZType = undefined;
+    try fabric.withValue(key, &result, keepValue);
+
+    return result;
+}
+
+fn keepValue(result: *ZType, value: ZType) !void {
+    result.* = value;
+}
 
 pub var running: std.atomic.Value(bool) = .init(true);
 

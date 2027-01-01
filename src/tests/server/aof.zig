@@ -7,6 +7,7 @@ const replay = @import("../../server/processing/replay.zig").replay;
 const Commands = @import("../../server/processing/commands.zig");
 const Memory = @import("../../server/storage/memory.zig");
 const ContextFixture = @import("../fixtures.zig").ContextFixture;
+const storedValue = @import("../fixtures.zig").storedValue;
 const ZType = @import("../../protocol/types.zig").ZType;
 
 fn appendAOFBytes(ptr: *anyopaque, bytes: []const u8) anyerror!void {
@@ -187,10 +188,18 @@ test "concurrent mutations replay in the same order as memory" {
     if (first.failure) |err| return err;
     if (second.failure) |err| return err;
 
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "key")).int,
+    );
+
     fixture.memory.?.flush();
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "key")).int,
+    );
 }
 
 test "automatic AOF rewrite does not replay buffered mutations twice" {
@@ -235,7 +244,11 @@ test "automatic AOF rewrite does not replay buffered mutations twice" {
     try std.testing.expect(aof.last_rewrite_size.load(.seq_cst) > 0);
     fixture.memory.?.flush();
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "count")).int,
+    );
 }
 
 test "AOF baseline makes replay independent of a newer snapshot" {
@@ -270,7 +283,11 @@ test "AOF baseline makes replay independent of a newer snapshot" {
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
     try fixture.memory.?.put("count", .{ .int = 9 });
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "count")).int,
+    );
 }
 
 test "failed AOF baseline creation leaves the original journal intact" {
@@ -318,7 +335,12 @@ test "failed AOF baseline creation leaves the original journal intact" {
     try std.testing.expectEqual(@as(u64, original.len), try fileSize(path));
     try std.testing.expectEqual(original.len, try journal.readAll(&actual));
     try std.testing.expectEqualStrings(original, &actual);
-    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("key")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 1),
+        (try storedValue(&fixture.memory.?.fabric, "key")).int,
+    );
+
     try aof.ensureBaseline();
     try std.testing.expect(try aof.hasBaseline());
 }
@@ -366,7 +388,7 @@ test "AOF records GSET only when it replaces a missing or expired key" {
 
     memory.flush();
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try memory.get(key.str)).int);
+    try std.testing.expectEqual(@as(i64, 2), (try storedValue(&memory.fabric, key.str)).int);
     try std.testing.expectEqual(@as(i64, -1), memory.ttl(key.str));
 }
 
@@ -479,13 +501,13 @@ test "AOF preserves absolute TTLs through replay and compaction" {
         }
 
         try replay(&aof);
-        try std.testing.expectError(error.NotFound, memory.get("destination"));
-        try std.testing.expectError(error.NotFound, memory.get("old"));
+        try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "destination"));
+        try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "old"));
         try std.testing.expectEqual(@as(i64, -1), memory.ttl("persisted"));
         try std.testing.expectEqual(deadline, try keyDeadline(&fixture, "live"));
         try std.testing.expectEqual(deadline, try keyDeadline(&fixture, "copied"));
         try std.testing.expectEqual(timed_deadline, try keyDeadline(&fixture, "timed"));
-        try std.testing.expectEqual(@as(i64, 12), (try memory.get("copied")).int);
+        try std.testing.expectEqual(@as(i64, 12), (try storedValue(&memory.fabric, "copied")).int);
     }
 }
 
@@ -572,10 +594,10 @@ test "AOF replays GETEX expiry, persistence and immediate deletion" {
 
     memory.flush();
     try replay(&aof);
-    try std.testing.expectEqualStrings("value", (try memory.get("live")).str);
+    try std.testing.expectEqualStrings("value", (try storedValue(&memory.fabric, "live")).str);
     try std.testing.expectEqual(deadline, try keyDeadline(&fixture, "live"));
     try std.testing.expectEqual(@as(i64, -1), memory.ttl("kept"));
-    try std.testing.expectError(error.NotFound, memory.get("deleted"));
+    try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "deleted"));
 }
 
 test "AOF replays historical snapshot keys and does not drop writes at the memory limit" {
@@ -630,8 +652,8 @@ test "AOF replays historical snapshot keys and does not drop writes at the memor
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "survivor" }, .{ .int = 3 } });
     try replay(&aof);
 
-    try std.testing.expectError(error.NotFound, memory.get("dest"));
-    try std.testing.expectEqual(@as(i64, 3), (try memory.get("survivor")).int);
+    try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "dest"));
+    try std.testing.expectEqual(@as(i64, 3), (try storedValue(&memory.fabric, "survivor")).int);
     memory.fabric.limit = memory.fabric.memoryUsed();
     try std.testing.expectError(error.MemoryLimitExceeded, memory.put("new", .{ .int = 4 }));
 }
@@ -677,7 +699,10 @@ test "AOF rewrite snapshots every shard and replays into a different shard count
     for (0..128) |index| {
         var buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&buffer, "rewrite-key-{d}", .{index});
-        try std.testing.expectEqual(@as(i64, @intCast(index)), (try fixture.memory.?.get(key)).int);
+        try std.testing.expectEqual(
+            @as(i64, @intCast(index)),
+            (try storedValue(&fixture.memory.?.fabric, key)).int,
+        );
     }
 }
 
@@ -760,13 +785,33 @@ test "AOF stores successful mutations and replays them from configured path" {
     try aof.flush();
     try replay(&aof);
 
-    try std.testing.expectEqualStrings("original-value", (try fixture.memory.?.get("renamed")).str);
-    try std.testing.expectEqualStrings("first", (try fixture.memory.?.get("alpha")).str);
-    try std.testing.expectEqualStrings("first", (try fixture.memory.?.get("copied")).str);
-    try std.testing.expectEqual(@as(i64, 40), (try fixture.memory.?.get("counter")).int);
-    try std.testing.expectEqualStrings("hello world", (try fixture.memory.?.get("message")).str);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("original"));
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("beta"));
+    try std.testing.expectEqualStrings(
+        "original-value",
+        (try storedValue(&fixture.memory.?.fabric, "renamed")).str,
+    );
+
+    try std.testing.expectEqualStrings(
+        "first",
+        (try storedValue(&fixture.memory.?.fabric, "alpha")).str,
+    );
+
+    try std.testing.expectEqualStrings(
+        "first",
+        (try storedValue(&fixture.memory.?.fabric, "copied")).str,
+    );
+
+    try std.testing.expectEqual(
+        @as(i64, 40),
+        (try storedValue(&fixture.memory.?.fabric, "counter")).int,
+    );
+
+    try std.testing.expectEqualStrings(
+        "hello world",
+        (try storedValue(&fixture.memory.?.fabric, "message")).str,
+    );
+
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "original"));
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "beta"));
 
     try processCommand(&handler, fixture.allocator, &.{.{ .str = "FLUSH" }});
     fixture.memory.?.flush();
@@ -1089,8 +1134,13 @@ test "AOF replay rejects malformed complete records without touching the journal
 
     // A damaged journal is evidence for recovery; replay must not modify it.
     try std.testing.expectEqual(@as(u64, complete_records.len + torn.len), try fileSize(path));
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("good"));
-    try std.testing.expectEqual(@as(i64, 9), (try fixture.memory.?.get("baseline")).int);
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "good"));
+
+    try std.testing.expectEqual(
+        @as(i64, 9),
+        (try storedValue(&fixture.memory.?.fabric, "baseline")).int,
+    );
+
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "after" }, .{ .int = 2 } });
     fixture.memory.?.flush();
     try std.testing.expectError(error.InvalidFile, replay(&aof));
@@ -1119,7 +1169,11 @@ test "AOF recovery removes a wholly incomplete journal" {
     try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
     try aof.appendCommand(&.{ .{ .str = "SET" }, .{ .str = "after" }, .{ .int = 3 } });
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 3), (try fixture.memory.?.get("after")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 3),
+        (try storedValue(&fixture.memory.?.fabric, "after")).int,
+    );
 }
 
 test "AOF retries a partially written batch after disk space is exhausted" {
@@ -1169,7 +1223,11 @@ test "AOF retries a partially written batch after disk space is exhausted" {
     try aof.flush();
     try std.testing.expectEqual(@as(u64, 0), bufferedBytes(&aof));
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "count")).int,
+    );
 }
 
 test "AOF retries without duplicating a batch when syncing reports disk full" {
@@ -1209,7 +1267,11 @@ test "AOF retries without duplicating a batch when syncing reports disk full" {
     try std.testing.expect((try fileSize(path)) > original_size);
     try aof.flush();
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "count")).int,
+    );
 }
 
 // Ensures deinitialization cancels scheduled flushes before the handler's memory is freed.
@@ -1302,7 +1364,7 @@ fn expectSameState(expected: *Memory, actual: *Memory) !void {
     defer iterator.deinit();
 
     while (iterator.next()) |entry| {
-        const value = actual.get(entry.key) catch |err| {
+        const value = storedValue(&actual.fabric, entry.key) catch |err| {
             std.debug.print("missing key {s}\n", .{entry.key});
             return err;
         };
@@ -1530,9 +1592,18 @@ test "mutations continue while a rewrite is waiting to write shards" {
     try std.testing.expect(try aof.hasBaseline());
     fixture.memory.?.flush();
     try replay(&aof);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("count")).int);
-    try std.testing.expectEqualStrings("value+", (try fixture.memory.?.get("new")).str);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("old"));
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "count")).int,
+    );
+
+    try std.testing.expectEqualStrings(
+        "value+",
+        (try storedValue(&fixture.memory.?.fabric, "new")).str,
+    );
+
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "old"));
 }
 
 test "a rewrite finishes while flushes follow each other without a pause" {
@@ -1684,7 +1755,12 @@ test "AOF recovery follows lengths through payloads containing the delimiter" {
         defer aof.deinit();
 
         try replay(&aof);
-        try std.testing.expectEqualStrings(payload, (try fixture.memory.?.get("k")).str);
+
+        try std.testing.expectEqualStrings(
+            payload,
+            (try storedValue(&fixture.memory.?.fabric, "k")).str,
+        );
+
         try std.testing.expectEqual(@as(u64, record.len), try fileSize(path));
         try std.testing.expectEqual(@as(u64, torn.len), try fileSize(torn_path));
     }
@@ -1802,9 +1878,9 @@ test "commands that found an expired value replay to the acknowledged state" {
 
     try replay(&aof);
     try expectSameState(live, &restored);
-    try std.testing.expectEqual(@as(i64, 2), (try restored.get("incr")).int);
-    try std.testing.expectEqual(@as(i64, -1), (try restored.get("decr")).int);
-    try std.testing.expectEqualStrings("6", (try restored.get("live")).str);
+    try std.testing.expectEqual(@as(i64, 2), (try storedValue(&restored.fabric, "incr")).int);
+    try std.testing.expectEqual(@as(i64, -1), (try storedValue(&restored.fabric, "decr")).int);
+    try std.testing.expectEqualStrings("6", (try storedValue(&restored.fabric, "live")).str);
 }
 
 test "everysec flushes periodically and when stopping" {

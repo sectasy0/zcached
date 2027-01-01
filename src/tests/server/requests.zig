@@ -9,6 +9,7 @@ const Auth = @import("../../server/auth.zig");
 
 const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
+const storedValue = fixtures.storedValue;
 const Logger = @import("../../server/logger.zig");
 
 const Processor = @import("../../server/processing/requests.zig");
@@ -38,14 +39,14 @@ test "should deframe" {
     processor.deframe(&connection);
 
     try std.testing.expectEqual(0, connection.accumulator.items.len);
-    try std.testing.expectEqual(43, (try fixture.memory.?.get("test1")).int);
-    try std.testing.expectEqual(44, (try fixture.memory.?.get("test2")).int);
+    try std.testing.expectEqual(43, (try storedValue(&fixture.memory.?.fabric, "test1")).int);
+    try std.testing.expectEqual(44, (try storedValue(&fixture.memory.?.fabric, "test2")).int);
 
     connection.accumulator.clearRetainingCapacity();
 
     _ = fixture.memory.?.delete("test1");
 
-    try std.testing.expectEqual(error.NotFound, fixture.memory.?.get("test1"));
+    try std.testing.expectEqual(error.NotFound, storedValue(&fixture.memory.?.fabric, "test1"));
 
     // partial request
     const partial_request = @constCast("*3\r\n$3\r\nSET\r\n$5\r");
@@ -53,7 +54,7 @@ test "should deframe" {
     try connection.accumulator.appendSlice(partial_request);
     processor.deframe(&connection);
 
-    try std.testing.expectEqual(43, (try fixture.memory.?.get("test1")).int);
+    try std.testing.expectEqual(43, (try storedValue(&fixture.memory.?.fabric, "test1")).int);
     try std.testing.expectEqual(request1.len, connection.receive_start);
 
     try std.testing.expectEqualStrings(
@@ -70,7 +71,7 @@ test "should deframe" {
     try connection.accumulator.appendSlice("\ntest8\r\n:44\r\n\x03");
     processor.deframe(&connection);
 
-    try std.testing.expectEqual(44, (try fixture.memory.?.get("test8")).int);
+    try std.testing.expectEqual(44, (try storedValue(&fixture.memory.?.fabric, "test8")).int);
 
     try std.testing.expectEqual(0, connection.accumulator.items.len);
     try std.testing.expectEqual(@as(usize, 0), connection.receive_start);
@@ -96,11 +97,16 @@ test "deframe defers pipelined commands until pending replies have drained" {
     processor.deframe(&connection);
     try std.testing.expectEqualStrings("+PONG\r\n\x03", connection.tx_accumulator.items);
     try std.testing.expectEqual(first.len, connection.receive_start);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("key"));
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "key"));
 
     connection.tx_accumulator.clearRetainingCapacity();
     processor.deframe(&connection);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "key")).int,
+    );
+
     try std.testing.expectEqual(@as(usize, 0), connection.accumulator.items.len);
 }
 
@@ -125,11 +131,16 @@ test "deframe batches pipelines by command count" {
     processor.deframe(&connection);
     try std.testing.expectEqualStrings("+PONG\r\n\x03", connection.tx_accumulator.items);
     try std.testing.expectEqual(first.len, connection.receive_start);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("key"));
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "key"));
 
     connection.tx_accumulator.clearRetainingCapacity();
     processor.deframe(&connection);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("key")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "key")).int,
+    );
+
     try std.testing.expectEqual(@as(usize, 0), connection.accumulator.items.len);
 }
 
@@ -317,9 +328,13 @@ test "SET has the same effect in every encoding and split" {
         try std.testing.expect(!connection.hasUnread());
         connection.tx_accumulator.clearRetainingCapacity();
 
-        try std.testing.expectEqualStrings("a\x03\r\n", (try memory.get("plain")).str);
-        try std.testing.expectEqualStrings("value", (try memory.get("other")).str);
-        try std.testing.expectEqualStrings("", (try memory.get("last")).str);
+        try std.testing.expectEqualStrings(
+            "a\x03\r\n",
+            (try storedValue(&memory.fabric, "plain")).str,
+        );
+
+        try std.testing.expectEqualStrings("value", (try storedValue(&memory.fabric, "other")).str);
+        try std.testing.expectEqualStrings("", (try storedValue(&memory.fabric, "last")).str);
         try std.testing.expectEqual(@as(i64, -1), memory.ttl("plain"));
     }
 }
@@ -570,8 +585,12 @@ test "memory limit returns a stable protocol error without changing data" {
         fixture.metrics.memory_limit_rejections_total.load(.monotonic),
     );
 
-    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("existing")).int);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("blocked"));
+    try std.testing.expectEqual(
+        @as(i64, 1),
+        (try storedValue(&fixture.memory.?.fabric, "existing")).int,
+    );
+
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "blocked"));
 }
 
 test "ASAVE returns immediately and serializes background saves" {
@@ -739,7 +758,10 @@ test "AUTH authenticates pipelines and enforces command and key scopes" {
         connection.tx_accumulator.items,
     );
 
-    try std.testing.expectEqual(@as(i64, 7), (try fixture.memory.?.get("app:key")).int);
+    try std.testing.expectEqual(
+        @as(i64, 7),
+        (try storedValue(&fixture.memory.?.fabric, "app:key")).int,
+    );
 }
 
 test "AUTH preflights every key in a multi-key command" {
@@ -806,8 +828,8 @@ test "AUTH preflights every key in a multi-key command" {
     );
 
     try std.testing.expectEqualStrings("-NO_PERMISSION\r\n\x03", connection.tx_accumulator.items);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("app:a"));
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("other:b"));
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "app:a"));
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "other:b"));
     connection.tx_accumulator.clearRetainingCapacity();
 
     try fixture.memory.?.put("app:read", .{ .str = "value" });
@@ -1221,7 +1243,7 @@ test "bytes after the command value reject the whole frame" {
         "-UNPROCESSABLE\r\n\x03",
     );
 
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("key"));
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "key"));
 }
 
 /// Encodes an empty array wrapped in `depth - 1` single-element arrays.

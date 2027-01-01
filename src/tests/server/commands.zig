@@ -3,6 +3,7 @@ const helper = @import("../helper.zig");
 
 const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
+const storedValue = fixtures.storedValue;
 
 const ZType = @import("../../protocol/types.zig").ZType;
 const types = @import("../../protocol/types.zig");
@@ -258,7 +259,11 @@ test "AOF commit failure stops server after memory mutation" {
     );
 
     try std.testing.expectEqual(error.ServerShuttingDown, rejected.err);
-    try std.testing.expectEqualStrings("value", (try fixture.memory.?.get("key")).str);
+
+    try std.testing.expectEqualStrings(
+        "value",
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
+    );
 }
 
 test "records are journaled while the mutated shards are locked" {
@@ -431,7 +436,7 @@ test "GSET returns the inserted value and does not overwrite on a hit" {
     try std.testing.expect(result == .ok);
     defer handler.free(&command, &result);
 
-    try std.testing.expectEqualStrings("first", (try memory.get("key")).str);
+    try std.testing.expectEqualStrings("first", (try storedValue(&memory.fabric, "key")).str);
     try std.testing.expect(memory.delete("key"));
     try std.testing.expectEqualStrings("first", result.ok.str);
 
@@ -599,7 +604,7 @@ test "GETEX returns strings and atomically updates or removes expiry" {
         defer types.ztype_free(&result.ok, fixture.allocator);
 
         try std.testing.expectEqualStrings("value", result.ok.str);
-        try std.testing.expectError(error.NotFound, memory.get("key"));
+        try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "key"));
         try std.testing.expectEqual(initial_memory_used, memory.memoryUsed());
     }
 
@@ -645,7 +650,7 @@ test "GETEX rejects invalid expiry, syntax and non-string values without changin
         try std.testing.expectEqual(error.InvalidCommand, (try runCommand(&handler, args)).err);
     }
 
-    try std.testing.expectEqualStrings("value", (try memory.get("key")).str);
+    try std.testing.expectEqualStrings("value", (try storedValue(&memory.fabric, "key")).str);
     try std.testing.expect(memory.ttl("key") > 50);
 
     try memory.putExpiring("key", .{ .bool = true }, Memory.unixMillis() + 60_000);
@@ -686,7 +691,11 @@ test "invalid expiry cannot overwrite an existing value" {
         (try runCommand(&handler, &.{ .{ .str = "PEXPIREAT" }, key, .{ .int = 1 } })).err,
     );
 
-    try std.testing.expectEqualStrings("old", (try fixture.memory.?.get("key")).str);
+    try std.testing.expectEqualStrings(
+        "old",
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
+    );
+
     try std.testing.expectEqual(@as(i64, -1), fixture.memory.?.ttl("key"));
 }
 
@@ -709,7 +718,11 @@ test "should handle SET command" {
     const result = cmd_handler.process(&command_set);
 
     try std.testing.expectEqual(result.ok, ZType{ .sstr = "OK" });
-    try std.testing.expectEqualStrings((try fixture.memory.?.get("key")).str, "value");
+
+    try std.testing.expectEqualStrings(
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
+        "value",
+    );
 }
 
 // Checks SET rejects a missing value.
@@ -815,7 +828,7 @@ test "should handle DELETE command" {
 
     const result = cmd_handler.process(&command_set);
     try std.testing.expectEqual(result, commands.Handler.Result{ .ok = .{ .sstr = "OK" } });
-    try std.testing.expectEqual(fixture.memory.?.get("key"), error.NotFound);
+    try std.testing.expectEqual(storedValue(&fixture.memory.?.fabric, "key"), error.NotFound);
 }
 
 // Checks DELETE reports NotFound for an absent key.
@@ -970,7 +983,7 @@ test "should handle MSET command" {
     try std.testing.expectEqual(result.ok, ZType{ .sstr = "OK" });
 
     try std.testing.expectEqualStrings(
-        (try fixture.memory.?.get("key")).str,
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
         command_set.items[2].str,
     );
 }
@@ -1052,8 +1065,16 @@ test "MSETNX atomically inserts all pairs or none" {
     });
 
     try std.testing.expectEqual(@as(i64, 1), inserted.ok.int);
-    try std.testing.expectEqualStrings("one", (try fixture.memory.?.get("first")).str);
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("second")).int);
+
+    try std.testing.expectEqualStrings(
+        "one",
+        (try storedValue(&fixture.memory.?.fabric, "first")).str,
+    );
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "second")).int,
+    );
 
     const rejected = try runCommand(&handler, &.{
         .{ .str = "MSETNX" },
@@ -1064,8 +1085,12 @@ test "MSETNX atomically inserts all pairs or none" {
     });
 
     try std.testing.expectEqual(@as(i64, 0), rejected.ok.int);
-    try std.testing.expectError(error.NotFound, fixture.memory.?.get("third"));
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("second")).int);
+    try std.testing.expectError(error.NotFound, storedValue(&fixture.memory.?.fabric, "third"));
+
+    try std.testing.expectEqual(
+        @as(i64, 2),
+        (try storedValue(&fixture.memory.?.fabric, "second")).int,
+    );
 
     try std.testing.expectEqual(
         error.InvalidArgs,
@@ -1104,7 +1129,10 @@ test "INCR and DECR support integers and encoded integer strings" {
         .{ .str = "encoded" },
     })).ok.int);
 
-    try std.testing.expectEqualStrings("42", (try fixture.memory.?.get("encoded")).str);
+    try std.testing.expectEqualStrings(
+        "42",
+        (try storedValue(&fixture.memory.?.fabric, "encoded")).str,
+    );
 
     try fixture.memory.?.put("not-integer", .{ .str = "nope" });
 
@@ -1144,7 +1172,11 @@ test "APPEND creates strings, extends values, and preserves expiry" {
         .{ .str = " world" },
     })).ok.int);
 
-    try std.testing.expectEqualStrings("hello world", (try fixture.memory.?.get("key")).str);
+    try std.testing.expectEqualStrings(
+        "hello world",
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
+    );
+
     try std.testing.expect(fixture.memory.?.ttl("key") > 0);
 
     try fixture.memory.?.put("number", .{ .int = 1 });
@@ -1432,7 +1464,11 @@ test "should handle RENAME command" {
     const result = cmd_handler.process(&command_set);
 
     try helper.expectEqualZTypes(result.ok, .{ .sstr = "OK" });
-    try helper.expectEqualZTypes(try fixture.memory.?.get("key2"), .{ .bool = true });
+
+    try helper.expectEqualZTypes(
+        try storedValue(&fixture.memory.?.fabric, "key2"),
+        .{ .bool = true },
+    );
 }
 
 // Checks RENAME reports NotFound when the source key is absent.
@@ -1519,7 +1555,11 @@ test "should handle COPY command" {
 
     const result = cmd_handler.process(&command_set);
     try helper.expectEqualZTypes(result.ok, .{ .str = "OK" });
-    try helper.expectEqualZTypes(try fixture.memory.?.get("testcopy"), .{ .int = 10 });
+
+    try helper.expectEqualZTypes(
+        try storedValue(&fixture.memory.?.fabric, "testcopy"),
+        .{ .int = 10 },
+    );
 }
 
 // Checks COPY with REPLACE overwrites an existing destination.
@@ -1544,7 +1584,7 @@ test "should handle COPY command with REPLACE param" {
 
     const result = cmd_handler.process(&command_set);
     try helper.expectEqualZTypes(result.ok, .{ .str = "OK" });
-    try helper.expectEqualZTypes(try fixture.memory.?.get("test2"), .{ .int = 1 });
+    try helper.expectEqualZTypes(try storedValue(&fixture.memory.?.fabric, "test2"), .{ .int = 1 });
 }
 
 // Checks COPY rejects a request missing its destination.
@@ -1615,9 +1655,9 @@ test "COPY rejects anything but REPLACE as its third argument" {
         );
     }
 
-    try std.testing.expectEqual(@as(i64, 2), (try fixture.memory.?.get("to")).int);
+    try std.testing.expectEqual(@as(i64, 2), (try storedValue(&fixture.memory.?.fabric, "to")).int);
     _ = (try runCommand(&handler, &(copy ++ .{ZType{ .str = "replace" }}))).ok;
-    try std.testing.expectEqual(@as(i64, 1), (try fixture.memory.?.get("to")).int);
+    try std.testing.expectEqual(@as(i64, 1), (try storedValue(&fixture.memory.?.fabric, "to")).int);
 }
 
 // Checks COPY without REPLACE rejects an existing destination.

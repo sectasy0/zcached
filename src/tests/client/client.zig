@@ -504,6 +504,61 @@ fn expectLargePipeline(io: Io) !void {
     try server.await(io);
 }
 
+/// Sends one endless reply and never reads a request.
+fn sendEndlessReply(io: Io, stream: Io.net.Stream) !void {
+    var writer = stream.writer(io, &.{});
+    try writer.interface.writeAll("$1000000000\r\n");
+
+    const part: [16 * 1024]u8 = @splat('v');
+    while (true) {
+        try writer.interface.writeAll(&part);
+    }
+}
+
+fn expectLimitWhileSending(io: Io) !void {
+    var listener = try listen(io);
+    defer listener.deinit(io);
+
+    var pair = try connectPair(io, &listener);
+    defer pair.client.deinit();
+    defer pair.peer.close(io);
+
+    // Only the failed reply can end the blocked write.
+    pair.client.options.write_timeout_ms = 0;
+    pair.client.options.max_response_bytes = 256 * 1024;
+
+    // One request exceeds what the socket buffers hold, so its write never completes.
+    const value = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
+    defer std.testing.allocator.free(value);
+
+    @memset(value, 'v');
+
+    const requests: [2]zcached.Request = @splat(.{
+        .command = "SET",
+        .arguments = &.{ .{ .str = "key" }, .{ .str = value } },
+    });
+
+    var server = try io.concurrent(sendEndlessReply, .{ io, pair.peer });
+    defer server.cancel(io) catch {};
+
+    try std.testing.expectError(error.ResponseTooLarge, pair.client.pipeline(&requests));
+    try std.testing.expect(pair.client.socket == null);
+}
+
+test "the reply limit applies while a pipeline cannot be sent on the evented loop" {
+    var backend: Evented = undefined;
+    try backend.init(std.testing.allocator);
+    defer backend.deinit();
+
+    try expectLimitWhileSending(backend.io());
+}
+
+test "the reply limit applies while a pipeline cannot be sent on threads" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    try expectLimitWhileSending(std.testing.io);
+}
+
 test "a pipeline larger than the socket buffers completes on the evented loop" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);

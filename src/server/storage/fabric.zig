@@ -707,14 +707,6 @@ pub fn purgeExpired(self: *Fabric) void {
     }
 }
 
-pub fn get(self: *Fabric, key: []const u8) !types.ZType {
-    const shard = self.shardFor(key);
-    shard.lock.lockShared();
-    defer shard.lock.unlockShared();
-
-    return (self.liveEntry(shard, key) orelse return error.NotFound).value;
-}
-
 pub fn getCopy(self: *Fabric, key: []const u8, allocator: std.mem.Allocator) !types.ZType {
     const shard = self.shardFor(key);
     shard.lock.lockShared();
@@ -963,20 +955,6 @@ pub fn size(self: *Fabric) usize {
     defer iter.deinit();
 
     return iter.count();
-}
-
-pub fn keys(self: *Fabric, allocator: std.mem.Allocator) !types.ZType.Array {
-    var iter = self.iterator();
-    defer iter.deinit();
-
-    var result = try types.ZType.Array.initCapacity(allocator, iter.count());
-    errdefer result.deinit();
-
-    while (iter.next()) |entry| {
-        result.appendAssumeCapacity(.{ .str = entry.key });
-    }
-
-    return result;
 }
 
 pub fn keysCopy(self: *Fabric, allocator: std.mem.Allocator) !types.ZType.Array {

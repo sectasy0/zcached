@@ -363,8 +363,7 @@ pub fn deinit(self: *Memory) void
 
 ### Borrowing rules
 
-- `get` and `keys` return borrowed storage data. Do not retain it across a
-  mutation or lock release.
+- No method returns borrowed storage data after releasing the lock.
 - `getCopy`, `keysCopy`, and snapshot iterators return or expose data according
   to their documented ownership.
 - `withValue` holds the shard read lock only for the callback duration.

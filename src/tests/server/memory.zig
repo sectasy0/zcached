@@ -2,6 +2,7 @@ const std = @import("std");
 
 const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
+const storedValue = fixtures.storedValue;
 const Fabric = @import("../../server/storage/fabric.zig");
 
 const types = @import("../../protocol/types.zig");
@@ -62,7 +63,7 @@ test "fabric routes to independently owned heaps and aggregates all shards" {
     try std.testing.expect(fabric.memoryUsed() < used);
 
     for (keys.items) |key| {
-        try std.testing.expectError(error.NotFound, fabric.get(key.str));
+        try std.testing.expectError(error.NotFound, storedValue(&fabric, key.str));
     }
 }
 
@@ -249,16 +250,17 @@ test "fabric copy and rename preserve ownership within and across shards" {
         try fabric.copy(source, destination, true);
 
         try std.testing.expect(
-            (try fabric.get(
+            (try storedValue(
+                &fabric,
                 source,
-            )).array.items.ptr != (try fabric.get(destination)).array.items.ptr,
+            )).array.items.ptr != (try storedValue(&fabric, destination)).array.items.ptr,
         );
 
         try fabric.rename(source, source);
         try fabric.copy(source, source, true);
         try std.testing.expectError(error.BusyKey, fabric.copy(source, source, false));
         try fabric.rename(source, destination);
-        try std.testing.expectError(error.NotFound, fabric.get(source));
+        try std.testing.expectError(error.NotFound, storedValue(&fabric, source));
         try std.testing.expectEqual(@as(usize, 1), fabric.size());
 
         var copied = try fabric.getCopy(destination, std.testing.allocator);
@@ -325,13 +327,19 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
     try fabric.putExpiring(dest, .{ .str = "expired" }, now - 1);
     try fabric.putExpiring("expired", .{ .str = "extra storage" }, now - 1);
     try std.testing.expectEqual(@as(usize, 1), fabric.size());
-    try std.testing.expectError(error.NotFound, fabric.get(dest));
+    try std.testing.expectError(error.NotFound, storedValue(&fabric, dest));
     try std.testing.expectError(error.NotFound, fabric.getCopy(dest, allocator));
     try std.testing.expectError(error.NotFound, fabric.valueSize(dest));
     try std.testing.expectError(error.NotFound, fabric.rename(dest, "absent"));
 
-    var keys = try fabric.keys(allocator);
-    defer keys.deinit();
+    var keys = try fabric.keysCopy(allocator);
+    defer {
+        for (keys.items) |*key| {
+            types.ztype_free(key, allocator);
+        }
+
+        keys.deinit();
+    }
 
     try std.testing.expectEqual(@as(usize, 1), keys.items.len);
     try std.testing.expectEqualStrings(source, keys.items[0].str);
@@ -343,7 +351,7 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
     // Replace a logically absent value even before the next purge.
     try fabric.putExpiring(dest, .{ .str = "expired" }, now - 1);
     try fabric.copy(source, dest, false);
-    try std.testing.expectEqualStrings("live", (try fabric.get(dest)).str);
+    try std.testing.expectEqualStrings("live", (try storedValue(&fabric, dest)).str);
 
     const entry = fabric.shards[2].map.get(dest).?;
     try std.testing.expectEqual(now + 60_000, entry.expired_at);
@@ -354,6 +362,43 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
         entry.expired_at,
         fabric.shards[ren_shard].map.get("renamed").?.expired_at,
     );
+}
+
+test "values and keys that were read stay valid after the storage changes" {
+    const allocator = std.testing.allocator;
+    var fabric = try Fabric.init(allocator, .{ .shard_count = 1 });
+    defer fabric.deinit();
+
+    // Long enough to be stored in an allocation of its own.
+    const original: [256]u8 = @splat('a');
+    const replacement: [256]u8 = @splat('b');
+    try fabric.put("key", .{ .str = &original });
+
+    var value = try fabric.getCopy("key", allocator);
+    defer types.ztype_free(&value, allocator);
+
+    var keys = try fabric.keysCopy(allocator);
+    defer {
+        for (keys.items) |*key| {
+            types.ztype_free(key, allocator);
+        }
+
+        keys.deinit();
+    }
+
+    try fabric.put("key", .{ .str = &replacement });
+    try std.testing.expect(fabric.delete("key"));
+
+    try std.testing.expectEqualStrings(&original, value.str);
+    try std.testing.expectEqualStrings("key", keys.items[0].str);
+}
+
+test "the storage has no reads that return borrowed values" {
+    // Such a value could be freed by another connection as soon as the lock is released.
+    inline for (.{ Fabric, @import("../../server/storage/memory.zig") }) |Storage| {
+        try std.testing.expect(!@hasDecl(Storage, "get"));
+        try std.testing.expect(!@hasDecl(Storage, "keys"));
+    }
 }
 
 test "fabric frees previously initialized shards when reserving another shard fails" {
@@ -391,13 +436,13 @@ fn allocationFailureScenario(allocator: std.mem.Allocator, move: bool, same_shar
         fabric.copy(source, destination, true);
 
     result catch |err| {
-        try std.testing.expectEqualStrings(&payload, (try fabric.get(source)).str);
-        try std.testing.expectEqual(@as(i64, 42), (try fabric.get(destination)).int);
+        try std.testing.expectEqualStrings(&payload, (try storedValue(&fabric, source)).str);
+        try std.testing.expectEqual(@as(i64, 42), (try storedValue(&fabric, destination)).int);
 
         return err;
     };
 
-    try std.testing.expectEqualStrings(&payload, (try fabric.get(destination)).str);
+    try std.testing.expectEqualStrings(&payload, (try storedValue(&fabric, destination)).str);
 }
 
 test "fabric cleans up allocation failures without losing transfer data" {
@@ -481,8 +526,8 @@ test "opposite cross-shard copies coordinate concurrent shard allocators" {
     }
 
     try std.testing.expectEqual(@as(usize, 2), fabric.size());
-    try helper.expectEqualZTypes(.{ .array = array }, try fabric.get(left));
-    try helper.expectEqualZTypes(.{ .array = array }, try fabric.get(right));
+    try helper.expectEqualZTypes(.{ .array = array }, try storedValue(&fabric, left));
+    try helper.expectEqualZTypes(.{ .array = array }, try storedValue(&fabric, right));
 }
 
 test "should get existing and not get non-existing key" {
@@ -493,18 +538,36 @@ test "should get existing and not get non-existing key" {
 
     try helper.setup_storage(&fixture.memory.?);
 
-    try std.testing.expectEqual(fixture.memory.?.get("foo"), types.ZType{ .int = 42 });
-    try std.testing.expectEqual(fixture.memory.?.get("foo2"), types.ZType{ .float = 123.45 });
-    try std.testing.expectEqual(fixture.memory.?.get("foo3"), types.ZType{ .bool = true });
-    try std.testing.expectEqual(fixture.memory.?.get("foo4"), types.ZType{ .null = {} });
+    try std.testing.expectEqual(
+        storedValue(&fixture.memory.?.fabric, "foo"),
+        types.ZType{ .int = 42 },
+    );
+
+    try std.testing.expectEqual(
+        storedValue(&fixture.memory.?.fabric, "foo2"),
+        types.ZType{ .float = 123.45 },
+    );
+
+    try std.testing.expectEqual(
+        storedValue(&fixture.memory.?.fabric, "foo3"),
+        types.ZType{ .bool = true },
+    );
+
+    try std.testing.expectEqual(
+        storedValue(&fixture.memory.?.fabric, "foo4"),
+        types.ZType{ .null = {} },
+    );
 
     // we have to compare values cause it's not same place in memory
     try std.testing.expectEqualStrings(
-        (try fixture.memory.?.get("foo5")).sstr,
+        (try storedValue(&fixture.memory.?.fabric, "foo5")).sstr,
         helper.SIMPLE_STRING,
     );
 
-    try std.testing.expectEqualStrings((try fixture.memory.?.get("bar")).str, helper.STRING);
+    try std.testing.expectEqualStrings(
+        (try storedValue(&fixture.memory.?.fabric, "bar")).str,
+        helper.STRING,
+    );
 
     // array
     var array = try helper.setup_array(fixture.allocator);
@@ -512,7 +575,7 @@ test "should get existing and not get non-existing key" {
 
     try fixture.memory.?.put("foo6", .{ .array = array });
 
-    const getted = try fixture.memory.?.get("foo6");
+    const getted = try storedValue(&fixture.memory.?.fabric, "foo6");
     try helper.expectEqualZTypes(getted, .{ .array = array });
 
     // map
@@ -521,10 +584,10 @@ test "should get existing and not get non-existing key" {
 
     try fixture.memory.?.put("foo7", .{ .map = map });
 
-    const getted_map = try fixture.memory.?.get("foo7");
+    const getted_map = try storedValue(&fixture.memory.?.fabric, "foo7");
     try helper.expectEqualZTypes(getted_map, .{ .map = map });
 
-    try std.testing.expectEqual(fixture.memory.?.get("baz"), error.NotFound);
+    try std.testing.expectEqual(storedValue(&fixture.memory.?.fabric, "baz"), error.NotFound);
 }
 
 test "should delete existing key" {
@@ -540,8 +603,12 @@ test "should delete existing key" {
     try fixture.memory.?.put("bar", value);
 
     try std.testing.expectEqual(fixture.memory.?.delete("foo"), true);
-    try std.testing.expectEqual(fixture.memory.?.get("foo"), error.NotFound);
-    try std.testing.expectEqualStrings((try fixture.memory.?.get("bar")).str, value.str);
+    try std.testing.expectEqual(storedValue(&fixture.memory.?.fabric, "foo"), error.NotFound);
+
+    try std.testing.expectEqualStrings(
+        (try storedValue(&fixture.memory.?.fabric, "bar")).str,
+        value.str,
+    );
 }
 
 test "should not delete non-existing key" {
@@ -567,8 +634,8 @@ test "should flush storage" {
 
     fixture.memory.?.flush();
 
-    try std.testing.expectEqual(fixture.memory.?.get("foo"), error.NotFound);
-    try std.testing.expectEqual(fixture.memory.?.get("bar"), error.NotFound);
+    try std.testing.expectEqual(storedValue(&fixture.memory.?.fabric, "foo"), error.NotFound);
+    try std.testing.expectEqual(storedValue(&fixture.memory.?.fabric, "bar"), error.NotFound);
 }
 
 test "should not store error" {
@@ -618,7 +685,7 @@ test "memory limit rejects a single allocation that would exceed the remaining c
         memory.put("oversized", .{ .str = "this value cannot fit" }),
     );
 
-    try std.testing.expectError(error.NotFound, memory.get("oversized"));
+    try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "oversized"));
     try std.testing.expect(memory.memoryUsed() <= memory.fabric.limit);
 }
 
@@ -687,14 +754,18 @@ test "same-length string overwrite reuses stored allocation" {
 
     try fixture.memory.?.put("key", .{ .str = "old" });
 
-    const stored = (try fixture.memory.?.get("key")).str.ptr;
+    const stored = (try storedValue(&fixture.memory.?.fabric, "key")).str.ptr;
     const bytes_before = fixture.memory.?.fabric.memoryUsed();
 
     try fixture.memory.?.put("key", .{ .str = "new" });
 
-    try std.testing.expectEqual(stored, (try fixture.memory.?.get("key")).str.ptr);
+    try std.testing.expectEqual(stored, (try storedValue(&fixture.memory.?.fabric, "key")).str.ptr);
     try std.testing.expectEqual(bytes_before, fixture.memory.?.fabric.memoryUsed());
-    try std.testing.expectEqualStrings("new", (try fixture.memory.?.get("key")).str);
+
+    try std.testing.expectEqualStrings(
+        "new",
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
+    );
 }
 
 test "same-length simple string overwrite reuses stored allocation" {
@@ -706,14 +777,22 @@ test "same-length simple string overwrite reuses stored allocation" {
 
     try fixture.memory.?.put("key", .{ .sstr = "old" });
 
-    const stored = (try fixture.memory.?.get("key")).sstr.ptr;
+    const stored = (try storedValue(&fixture.memory.?.fabric, "key")).sstr.ptr;
     const bytes_before = fixture.memory.?.fabric.memoryUsed();
 
     try fixture.memory.?.put("key", .{ .sstr = "new" });
 
-    try std.testing.expectEqual(stored, (try fixture.memory.?.get("key")).sstr.ptr);
+    try std.testing.expectEqual(
+        stored,
+        (try storedValue(&fixture.memory.?.fabric, "key")).sstr.ptr,
+    );
+
     try std.testing.expectEqual(bytes_before, fixture.memory.?.fabric.memoryUsed());
-    try std.testing.expectEqualStrings("new", (try fixture.memory.?.get("key")).sstr);
+
+    try std.testing.expectEqualStrings(
+        "new",
+        (try storedValue(&fixture.memory.?.fabric, "key")).sstr,
+    );
 }
 
 test "unlimited storage supports mutations through shard allocators" {
@@ -728,7 +807,12 @@ test "unlimited storage supports mutations through shard allocators" {
     try fixture.memory.?.put("key", .{ .str = "value" });
     try fixture.memory.?.copy("key", "copy", false);
     try fixture.memory.?.rename("copy", "longer-key");
-    try std.testing.expectEqualStrings("value", (try fixture.memory.?.get("longer-key")).str);
+
+    try std.testing.expectEqualStrings(
+        "value",
+        (try storedValue(&fixture.memory.?.fabric, "longer-key")).str,
+    );
+
     try std.testing.expect(fixture.memory.?.delete("key"));
     fixture.memory.?.flush();
 
@@ -813,7 +897,7 @@ test "map stays correct and compact under churn" {
         for (index - window + 1..index + 1) |present| {
             try std.testing.expectEqual(
                 @as(i64, @intCast(present)),
-                (try fabric.get(try std.fmt.bufPrint(&buffer, "key{d}", .{present}))).int,
+                (try storedValue(&fabric, try std.fmt.bufPrint(&buffer, "key{d}", .{present}))).int,
             );
         }
     }

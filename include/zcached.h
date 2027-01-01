@@ -241,6 +241,11 @@ bool zcached_value_map_at(const zcached_value *value, size_t index,
 bool zcached_value_set_at(const zcached_value *value, size_t index,
                           zcached_value **output);
 
+/*
+ * A pipeline refers to its client. After zcached_close, only its results may be
+ * read and zcached_pipeline_free called; zcached_pipeline_add and
+ * zcached_pipeline_execute would use freed memory.
+ */
 zcached_pipeline *zcached_pipeline_create(zcached_client *client);
 zcached_result zcached_pipeline_add(zcached_pipeline *pipeline,
                                     const zcached_request *request);

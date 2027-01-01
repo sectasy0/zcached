@@ -4,6 +4,7 @@ const runtime_io = @import("runtime_io");
 
 const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
+const storedValue = fixtures.storedValue;
 const Memory = @import("../../server/storage/memory.zig");
 const types = @import("../../protocol/types.zig");
 const Handler = @import("../../server/storage/snapshot.zig");
@@ -179,7 +180,7 @@ test "scheduled snapshots use configured directory and prune only older snapshot
     try std.testing.expectEqual(last_save, newest);
     memory.flush();
     try persister.load(&memory.fabric);
-    try std.testing.expectEqual(@as(i64, 12), (try memory.get("scheduled")).int);
+    try std.testing.expectEqual(@as(i64, 12), (try storedValue(&memory.fabric, "scheduled")).int);
 }
 
 test "a save after a clock rollback replaces and outranks files from the future" {
@@ -232,7 +233,7 @@ test "a save after a clock rollback replaces and outranks files from the future"
 
     memory.flush();
     try persister.load(&memory.fabric);
-    try std.testing.expectEqual(@as(i64, 9), (try memory.get("retained")).int);
+    try std.testing.expectEqual(@as(i64, 9), (try storedValue(&memory.fabric, "retained")).int);
     try std.testing.expect(persister.last_save.load(.monotonic) < 9000000000);
 }
 
@@ -283,7 +284,10 @@ test "snapshot round trip restores every shard with a different shard count" {
     for (0..128) |index| {
         var buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&buffer, "snapshot-key-{d}", .{index});
-        try std.testing.expectEqual(@as(i64, @intCast(index)), (try fixture.memory.?.get(key)).int);
+        try std.testing.expectEqual(
+            @as(i64, @intCast(index)),
+            (try storedValue(&fixture.memory.?.fabric, key)).int,
+        );
     }
 }
 
@@ -445,7 +449,11 @@ test "snapshot loader falls back after a newer corrupted snapshot" {
     try new_file.writeAll("zcpf%1\r\n$3\r\nbad\r\n");
 
     try fixture.snapshot.?.load(&fixture.memory.?.fabric);
-    try std.testing.expectEqual(@as(i64, 7), (try fixture.memory.?.get("old")).int);
+
+    try std.testing.expectEqual(
+        @as(i64, 7),
+        (try storedValue(&fixture.memory.?.fabric, "old")).int,
+    );
 }
 
 test "snapshot disk full preserves the last completed snapshot" {
@@ -493,16 +501,16 @@ test "snapshot disk full preserves the last completed snapshot" {
         try std.testing.expectEqual(last_save, memory.persister.last_save.load(.monotonic));
         memory.flush();
         try fixture.snapshot.?.load(&memory.fabric);
-        try std.testing.expectEqual(@as(i64, 7), (try memory.get("before")).int);
-        try std.testing.expectError(error.NotFound, memory.get("after"));
+        try std.testing.expectEqual(@as(i64, 7), (try storedValue(&memory.fabric, "before")).int);
+        try std.testing.expectError(error.NotFound, storedValue(&memory.fabric, "after"));
     }
 
     try memory.put("after", .{ .int = 8 });
     _ = try fixture.snapshot.?.save(&memory.fabric);
     memory.flush();
     try fixture.snapshot.?.load(&memory.fabric);
-    try std.testing.expectEqual(@as(i64, 7), (try memory.get("before")).int);
-    try std.testing.expectEqual(@as(i64, 8), (try memory.get("after")).int);
+    try std.testing.expectEqual(@as(i64, 7), (try storedValue(&memory.fabric, "before")).int);
+    try std.testing.expectEqual(@as(i64, 8), (try storedValue(&memory.fabric, "after")).int);
 }
 
 // Verifies saving writes a snapshot and reports its serialized length.
@@ -601,11 +609,14 @@ test "a snapshot taken during writes is one consistent instant" {
             try fixture.snapshot.?.load(&restored.fabric);
             try std.testing.expectEqual(@as(i64, 2032), restored.size());
 
-            const expected = (try restored.get("pair0")).int;
+            const expected = (try storedValue(&restored.fabric, "pair0")).int;
             for (0..32) |index| {
                 try std.testing.expectEqual(
                     expected,
-                    (try restored.get(try std.fmt.bufPrint(&name, "pair{d}", .{index}))).int,
+                    (try storedValue(
+                        &restored.fabric,
+                        try std.fmt.bufPrint(&name, "pair{d}", .{index}),
+                    )).int,
                 );
             }
         }
@@ -741,7 +752,7 @@ test "stored values nested deeper than network input allows are restored" {
     memory.flush();
     try persister.load(&memory.fabric);
 
-    var restored = try memory.get("deep");
+    var restored = try storedValue(&memory.fabric, "deep");
     for (0..depth) |_| {
         restored = restored.array.items[0];
     }
