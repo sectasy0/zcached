@@ -1,4 +1,5 @@
 //! Stream wrapper providing uniform plain-socket and optional TLS I/O.
+
 const std = @import("std");
 const build_options = @import("build_options");
 const secure = @import("secure.zig");
@@ -9,6 +10,7 @@ pub const Stream = StreamT(build_options.tls_enabled);
 
 /// Errors possible while reading through a plain or TLS stream.
 pub const ReadError = secure.Error || error{StreamClosed};
+
 /// Errors possible while writing through a plain or TLS stream.
 pub const WriteError = ReadError;
 
@@ -20,21 +22,30 @@ pub fn StreamT(comptime tls_enabled: bool) type {
 
         /// Underlying connected socket; closed by `close`.
         socket: std.Io.net.Stream,
+
         /// I/O backend used for socket operations.
         io: std.Io,
+
         /// Optional TLS session, present only in TLS-enabled specializations.
         ctx: ?if (tls_enabled) secure.StreamContext else void = null,
+
         /// Prevents repeated close operations and rejects subsequent reads/writes.
         closed: bool = false,
 
         /// Closes TLS state and the socket once; no TLS close-notify is sent.
         pub fn close(self: *Self) void {
             if (self.closed) return;
+
             self.closed = true;
+
             if (tls_enabled) {
-                if (self.ctx) |*ctx| ctx.deinit();
+                if (self.ctx) |*ctx| {
+                    ctx.deinit();
+                }
+
                 self.ctx = null;
             }
+
             self.socket.close(self.io);
         }
 
@@ -46,9 +57,11 @@ pub fn StreamT(comptime tls_enabled: bool) type {
         pub fn readTimed(self: *Self, buffer: []u8, timeout: std.Io.Timeout) ReadError!usize {
             if (self.closed) return error.StreamClosed;
             if (buffer.len == 0) return 0;
+
             if (tls_enabled) {
                 if (self.ctx) |*ctx| return ctx.read(self.socket, buffer, timeout);
             }
+
             return socket_io.read(self.io, self.socket, buffer, timeout);
         }
 
@@ -57,12 +70,18 @@ pub fn StreamT(comptime tls_enabled: bool) type {
             return self.writeTimed(bytes, .none);
         }
 
-        pub fn writeTimed(self: *Self, bytes: []const u8, timeout: std.Io.Timeout) WriteError!usize {
+        pub fn writeTimed(
+            self: *Self,
+            bytes: []const u8,
+            timeout: std.Io.Timeout,
+        ) WriteError!usize {
             if (self.closed) return error.StreamClosed;
             if (bytes.len == 0) return 0;
+
             if (tls_enabled) {
                 if (self.ctx) |*ctx| return ctx.writeTimed(self.socket, bytes, timeout);
             }
+
             return socket_io.writeTimed(self.io, self.socket, bytes, timeout);
         }
 
@@ -73,7 +92,11 @@ pub fn StreamT(comptime tls_enabled: bool) type {
 
         /// Like `writeTimed` for bytes in several places, at least one of which is not
         /// empty. The stream must not be encrypted.
-        pub fn writeSlicesTimed(self: *Self, slices: []const []const u8, timeout: std.Io.Timeout) WriteError!usize {
+        pub fn writeSlicesTimed(
+            self: *Self,
+            slices: []const []const u8,
+            timeout: std.Io.Timeout,
+        ) WriteError!usize {
             std.debug.assert(!self.isEncrypted());
             if (self.closed) return error.StreamClosed;
 
@@ -97,22 +120,32 @@ pub fn StreamT(comptime tls_enabled: bool) type {
         pub const Reader = struct {
             /// Stream borrowed for the adapter's lifetime.
             stream: *Self,
+
             /// Standard-library reader interface and its caller-provided buffering.
             interface: std.Io.Reader,
+
             /// Original stream error when the interface reports `ReadFailed`.
             err: ?ReadError = null,
 
             /// Fills the writer from the stream, translating EOF and errors to Reader errors.
-            fn readImpl(interface: *std.Io.Reader, writer: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            fn readImpl(
+                interface: *std.Io.Reader,
+                writer: *std.Io.Writer,
+                limit: std.Io.Limit,
+            ) std.Io.Reader.StreamError!usize {
                 const self: *Reader = @alignCast(@fieldParentPtr("interface", interface));
                 const destination = limit.slice(try writer.writableSliceGreedy(1));
                 if (destination.len == 0) return 0;
+
                 const count = self.stream.read(destination) catch |err| {
                     self.err = err;
                     return error.ReadFailed;
                 };
+
                 if (count == 0) return error.EndOfStream;
+
                 writer.advance(count);
+
                 return count;
             }
         };

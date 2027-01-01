@@ -1,3 +1,5 @@
+//! Ready queue, timers, and waiters of the fibers of one evented backend.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
@@ -22,7 +24,11 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
         current: *Fiber = undefined,
         wake_pipe: if (builtin.os.tag == .windows) void else [2]posix.fd_t,
 
-        pub fn init(self: *Self, main_fiber: *Fiber, wake_pipe: if (builtin.os.tag == .windows) void else [2]posix.fd_t) void {
+        pub fn init(
+            self: *Self,
+            main_fiber: *Fiber,
+            wake_pipe: if (builtin.os.tag == .windows) void else [2]posix.fd_t,
+        ) void {
             self.* = .{ .current = main_fiber, .wake_pipe = wake_pipe };
         }
 
@@ -66,33 +72,56 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
 
         pub fn enqueue(self: *Self, fiber: *Fiber) void {
             if (fiber.queued or fiber.done) return;
+
             fiber.parked = false;
             fiber.queued = true;
             fiber.ready_next = null;
-            if (self.ready_tail) |tail| tail.ready_next = fiber else self.ready_head = fiber;
+            if (self.ready_tail) |tail| {
+                tail.ready_next = fiber;
+            } else {
+                self.ready_head = fiber;
+            }
+
             self.ready_tail = fiber;
         }
 
         pub fn unlink(self: *Self, fiber: *Fiber) void {
             var link = &self.fibers;
-            while (link.* != fiber) link = &link.*.?.next;
+            while (link.* != fiber) {
+                link = &link.*.?.next;
+            }
+
             link.* = fiber.next;
         }
 
         pub fn destroy(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber) void {
-            if (fiber.stack) |stack| self.releaseStack(stack);
+            if (fiber.stack) |stack| {
+                self.releaseStack(stack);
+            }
+
             allocator.free(fiber.arguments.?);
             allocator.free(fiber.result.?);
             allocator.destroy(fiber);
         }
 
-        pub fn addSocketWaiter(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber, key: Key) void {
-            self.socket_waiters.ensureUnusedCapacity(allocator, 1) catch @panic("socket waiter registration failed");
+        pub fn addSocketWaiter(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            fiber: *Fiber,
+            key: Key,
+        ) void {
+            self.socket_waiters.ensureUnusedCapacity(
+                allocator,
+                1,
+            ) catch @panic("socket waiter registration failed");
+
             fiber.socket_wait_next = null;
             if (self.socket_waiters.getPtr(key)) |waiters| {
                 waiters.tail.socket_wait_next = fiber;
                 waiters.tail = fiber;
-            } else self.socket_waiters.putAssumeCapacity(key, .{ .head = fiber, .tail = fiber });
+            } else {
+                self.socket_waiters.putAssumeCapacity(key, .{ .head = fiber, .tail = fiber });
+            }
         }
 
         pub fn removeSocketWaiter(self: *Self, fiber: *Fiber, key: Key) void {
@@ -104,14 +133,26 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
                     previous = current;
                     continue;
                 }
+
                 if (waiters.head == fiber and waiters.tail == fiber) {
                     _ = self.socket_waiters.remove(key);
                     fiber.socket_wait_next = null;
+
                     return;
                 }
-                if (previous) |prior| prior.socket_wait_next = fiber.socket_wait_next else waiters.head = fiber.socket_wait_next.?;
-                if (waiters.tail == fiber) waiters.tail = previous.?;
+
+                if (previous) |prior| {
+                    prior.socket_wait_next = fiber.socket_wait_next;
+                } else {
+                    waiters.head = fiber.socket_wait_next.?;
+                }
+
+                if (waiters.tail == fiber) {
+                    waiters.tail = previous.?;
+                }
+
                 fiber.socket_wait_next = null;
+
                 return;
             }
         }
@@ -127,13 +168,24 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             }
         }
 
-        pub fn addFutureWaiter(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber, future: *Fiber) void {
-            self.future_waiters.ensureUnusedCapacity(allocator, 1) catch @panic("future waiter registration failed");
+        pub fn addFutureWaiter(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            fiber: *Fiber,
+            future: *Fiber,
+        ) void {
+            self.future_waiters.ensureUnusedCapacity(
+                allocator,
+                1,
+            ) catch @panic("future waiter registration failed");
+
             fiber.future_wait_next = null;
             if (self.future_waiters.getPtr(future)) |waiters| {
                 waiters.tail.future_wait_next = fiber;
                 waiters.tail = fiber;
-            } else self.future_waiters.putAssumeCapacity(future, .{ .head = fiber, .tail = fiber });
+            } else {
+                self.future_waiters.putAssumeCapacity(future, .{ .head = fiber, .tail = fiber });
+            }
         }
 
         pub fn removeFutureWaiter(self: *Self, fiber: *Fiber, future: *Fiber) void {
@@ -150,13 +202,24 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             }
         }
 
-        pub fn addGroupWaiter(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber, group: *Io.Group) void {
-            self.group_waiters.ensureUnusedCapacity(allocator, 1) catch @panic("group waiter registration failed");
+        pub fn addGroupWaiter(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            fiber: *Fiber,
+            group: *Io.Group,
+        ) void {
+            self.group_waiters.ensureUnusedCapacity(
+                allocator,
+                1,
+            ) catch @panic("group waiter registration failed");
+
             fiber.group_wait_next = null;
             if (self.group_waiters.getPtr(group)) |waiters| {
                 waiters.tail.group_wait_next = fiber;
                 waiters.tail = fiber;
-            } else self.group_waiters.putAssumeCapacity(group, .{ .head = fiber, .tail = fiber });
+            } else {
+                self.group_waiters.putAssumeCapacity(group, .{ .head = fiber, .tail = fiber });
+            }
         }
 
         pub fn removeGroupWaiter(self: *Self, fiber: *Fiber, group: *Io.Group) void {
@@ -173,13 +236,20 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             }
         }
 
-        pub fn addGroupMember(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber, group: *Io.Group) !void {
+        pub fn addGroupMember(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            fiber: *Fiber,
+            group: *Io.Group,
+        ) !void {
             try self.group_members.ensureUnusedCapacity(allocator, 1);
             fiber.group_member_next = null;
             if (self.group_members.getPtr(group)) |members| {
                 members.tail.group_member_next = fiber;
                 members.tail = fiber;
-            } else self.group_members.putAssumeCapacity(group, .{ .head = fiber, .tail = fiber });
+            } else {
+                self.group_members.putAssumeCapacity(group, .{ .head = fiber, .tail = fiber });
+            }
         }
 
         pub fn removeGroupMember(self: *Self, fiber: *Fiber, group: *Io.Group) void {
@@ -198,6 +268,7 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             comptime next_field: []const u8,
         ) void {
             _ = self;
+
             const waiters = map.getPtr(key) orelse return;
             var previous: ?*Fiber = null;
             var candidate: ?*Fiber = waiters.head;
@@ -206,17 +277,30 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
                     previous = current;
                     continue;
                 }
+
                 if (waiters.head == fiber and waiters.tail == fiber) {
                     _ = map.remove(key);
                     @field(fiber, next_field) = null;
+
                     return;
                 }
-                if (previous) |prior| @field(prior, next_field) = @field(fiber, next_field) else waiters.head = @field(fiber, next_field).?;
-                if (waiters.tail == fiber) waiters.tail = previous.?;
+
+                if (previous) |prior| {
+                    @field(prior, next_field) = @field(fiber, next_field);
+                } else {
+                    waiters.head = @field(fiber, next_field).?;
+                }
+
+                if (waiters.tail == fiber) {
+                    waiters.tail = previous.?;
+                }
+
                 @field(fiber, next_field) = null;
+
                 return;
             }
         }
+
         fn before(left: *Fiber, right: *Fiber) bool {
             return left.deadline.?.raw.nanoseconds < right.deadline.?.raw.nanoseconds;
         }
@@ -226,6 +310,7 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             while (index != 0) {
                 const parent = (index - 1) / 2;
                 if (!before(self.deadlines.items[index], self.deadlines.items[parent])) break;
+
                 std.mem.swap(*Fiber, &self.deadlines.items[index], &self.deadlines.items[parent]);
                 self.deadlines.items[index].deadline_index = index;
                 self.deadlines.items[parent].deadline_index = parent;
@@ -239,9 +324,21 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
                 var smallest = index;
                 const left = index * 2 + 1;
                 const right = left + 1;
-                if (left < self.deadlines.items.len and before(self.deadlines.items[left], self.deadlines.items[smallest])) smallest = left;
-                if (right < self.deadlines.items.len and before(self.deadlines.items[right], self.deadlines.items[smallest])) smallest = right;
+
+                if (left < self.deadlines.items.len and
+                    before(self.deadlines.items[left], self.deadlines.items[smallest]))
+                {
+                    smallest = left;
+                }
+
+                if (right < self.deadlines.items.len and
+                    before(self.deadlines.items[right], self.deadlines.items[smallest]))
+                {
+                    smallest = right;
+                }
+
                 if (smallest == index) return;
+
                 std.mem.swap(*Fiber, &self.deadlines.items[index], &self.deadlines.items[smallest]);
                 self.deadlines.items[index].deadline_index = index;
                 self.deadlines.items[smallest].deadline_index = smallest;
@@ -251,7 +348,12 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
 
         pub fn addDeadline(self: *Self, allocator: std.mem.Allocator, fiber: *Fiber) void {
             std.debug.assert(fiber.deadline_index == null);
-            self.deadlines.ensureUnusedCapacity(allocator, 1) catch @panic("deadline registration failed");
+
+            self.deadlines.ensureUnusedCapacity(
+                allocator,
+                1,
+            ) catch @panic("deadline registration failed");
+
             fiber.deadline_index = self.deadlines.items.len;
             self.deadlines.appendAssumeCapacity(fiber);
             self.siftUp(fiber.deadline_index.?);
@@ -263,17 +365,23 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
             std.debug.assert(removed == fiber);
             fiber.deadline_index = null;
             if (index == self.deadlines.items.len) return;
+
             self.deadlines.items[index].deadline_index = index;
-            if (index != 0 and before(self.deadlines.items[index], self.deadlines.items[(index - 1) / 2]))
-                self.siftUp(index)
-            else
+
+            if (index != 0 and
+                before(self.deadlines.items[index], self.deadlines.items[(index - 1) / 2]))
+            {
+                self.siftUp(index);
+            } else {
                 self.siftDown(index);
+            }
         }
 
         /// Makes fibers with a passed deadline ready. Returns the nanoseconds until the
         /// next deadline, or null without one.
         pub fn wakeExpired(self: *Self, io: Io) ?u64 {
             if (self.deadlines.items.len == 0) return null;
+
             var clock = self.deadlines.items[0].deadline.?.clock;
             var now = clock.now(io);
             while (self.deadlines.items.len != 0) {
@@ -283,11 +391,14 @@ pub fn State(comptime Fiber: type, comptime Key: type) type {
                     clock = deadline.clock;
                     now = clock.now(io);
                 }
+
                 const remaining = now.durationTo(deadline.raw).nanoseconds;
                 if (remaining > 0) return @intCast(@min(remaining, std.math.maxInt(u64)));
+
                 self.removeDeadline(fiber);
                 self.enqueue(fiber);
             }
+
             return null;
         }
     };
@@ -322,10 +433,19 @@ pub fn parkSocket(self: anytype, key: Reactor.Key, timeout: Io.Timeout) anyerror
 
 /// Marks the active fiber as parked, so that a wakeup, its deadline, or cancellation
 /// can enqueue it. The caller holds the backend mutex and then switches to the scheduler.
-pub fn beginPark(self: anytype, fiber: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool) void {
+pub fn beginPark(
+    self: anytype,
+    fiber: anytype,
+    wait: anytype,
+    timeout: Io.Timeout,
+    cancelable: bool,
+) void {
     fiber.wait = wait;
     fiber.deadline = timeout.toTimestamp(self.blocking.io());
-    if (fiber.deadline != null) self.scheduler.addDeadline(self.allocator, fiber);
+    if (fiber.deadline != null) {
+        self.scheduler.addDeadline(self.allocator, fiber);
+    }
+
     fiber.cancelable = cancelable;
     fiber.parked = true;
 }
@@ -346,17 +466,31 @@ pub fn expired(self: anytype, deadline: Io.Timeout) bool {
     };
 }
 
-pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool, comptime socket_wait: bool) if (socket_wait) anyerror!void else Io.Cancelable!void {
+pub fn park(
+    self: anytype,
+    wait: anytype,
+    timeout: Io.Timeout,
+    cancelable: bool,
+    comptime socket_wait: bool,
+) if (socket_wait) anyerror!void else Io.Cancelable!void {
     const fiber = self.active().?;
-    if (cancelable) try checkCancel(self);
+
+    if (cancelable) {
+        try checkCancel(self);
+    }
+
     self.mutex.lock();
+
     if (cancelable and fiber.cancel_requested and fiber.protection == .unblocked) {
         fiber.cancel_requested = false;
         self.mutex.unlock();
+
         return error.Canceled;
     }
+
     if (wait == .socket) {
         self.scheduler.addSocketWaiter(self.allocator, fiber, wait.socket);
+
         self.reactor.arm(wait.socket) catch |err| {
             self.scheduler.removeSocketWaiter(fiber, wait.socket);
             self.mutex.unlock();
@@ -365,33 +499,45 @@ pub fn park(self: anytype, wait: anytype, timeout: Io.Timeout, cancelable: bool,
             unreachable;
         };
     }
+
     beginPark(self, fiber, wait, timeout, cancelable);
     self.mutex.unlock();
     self.switchToScheduler();
     self.mutex.lock();
+
     // Readiness has already ended the registration and cleared the wait.
     const registered = fiber.wait == .socket;
     endPark(self, fiber);
+
     if (wait == .socket and registered) {
         self.scheduler.removeSocketWaiter(fiber, wait.socket);
-        if (!self.scheduler.socket_waiters.contains(wait.socket)) self.reactor.disarm(wait.socket) catch |err| {
-            std.log.err("socket readiness cancellation failed: {s}", .{@errorName(err)});
-            @panic("socket readiness cancellation failed");
-        };
+
+        if (!self.scheduler.socket_waiters.contains(wait.socket)) {
+            self.reactor.disarm(wait.socket) catch |err| {
+                std.log.err("socket readiness cancellation failed: {s}", .{@errorName(err)});
+                @panic("socket readiness cancellation failed");
+            };
+        }
     }
+
     self.mutex.unlock();
-    if (cancelable) try checkCancel(self);
+
+    if (cancelable) {
+        try checkCancel(self);
+    }
 }
 
 pub fn run(self: anytype) noreturn {
     var ready_runs: usize = 0;
     while (true) {
         self.mutex.lock();
+
         if (self.finished) |fiber| {
             self.finished = null;
             self.scheduler.releaseStack(fiber.stack.?);
             fiber.stack = null;
             fiber.done = true;
+
             if (fiber.group) |group| {
                 group.state -= 2;
                 if (group.state < 2) {
@@ -399,21 +545,35 @@ pub fn run(self: anytype) noreturn {
                     group.token.store(null, .release);
                 }
             }
+
             self.scheduler.wakeFuture(fiber);
+
             if (fiber.group) |group| {
                 self.scheduler.removeGroupMember(fiber, group);
-                if (group.token.load(.acquire) == null) self.scheduler.wakeGroup(group);
+
+                if (group.token.load(.acquire) == null) {
+                    self.scheduler.wakeGroup(group);
+                }
             }
-            if (self.main_fiber.parked and self.main_fiber.wait == .future and self.main_fiber.wait.future == fiber)
+
+            if (self.main_fiber.parked and
+                self.main_fiber.wait == .future and
+                self.main_fiber.wait.future == fiber)
+            {
                 enqueue(self, &self.main_fiber);
+            }
+
             self.condition.broadcast();
+
             if (fiber.group != null) {
                 self.scheduler.unlink(fiber);
                 self.scheduler.destroy(self.allocator, fiber);
             }
         }
+
         if (self.scheduler.ready_head == null or ready_runs >= 32) {
             ready_runs = 0;
+
             const remaining = self.scheduler.wakeExpired(self.blocking.io());
             const timeout = if (self.scheduler.ready_head != null) 0 else remaining;
             self.mutex.unlock();
@@ -423,16 +583,22 @@ pub fn run(self: anytype) noreturn {
                 std.log.err("reactor wait failed: {s}", .{@errorName(err)});
                 @panic("reactor wait failed");
             };
+
             self.mutex.lock();
+
             for (events[0..count]) |key| {
                 if (!self.consumeWake(key)) {
                     self.scheduler.wakeSocket(key);
                 }
             }
         }
+
         if (self.scheduler.ready_head) |fiber| {
             self.scheduler.ready_head = fiber.ready_next;
-            if (self.scheduler.ready_head == null) self.scheduler.ready_tail = null;
+            if (self.scheduler.ready_head == null) {
+                self.scheduler.ready_tail = null;
+            }
+
             fiber.ready_next = null;
             fiber.queued = false;
             self.scheduler.current = fiber;
@@ -440,6 +606,8 @@ pub fn run(self: anytype) noreturn {
             ready_runs += 1;
             self.mutex.unlock();
             self.switchToFiber(fiber);
-        } else self.mutex.unlock();
+        } else {
+            self.mutex.unlock();
+        }
     }
 }

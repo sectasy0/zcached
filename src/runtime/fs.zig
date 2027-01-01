@@ -1,6 +1,7 @@
 //! File and directory conveniences bound to the runtime's current I/O interface.
 //! Handles own their underlying resources and must be closed; operations return
 //! platform errors unless their signatures are infallible.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const runtime_io = @import("runtime_io");
@@ -15,9 +16,16 @@ pub const path = Io.Dir.path;
 
 /// Permissions for files holding stored data: accessible only to the owner.
 /// Windows files inherit the access rules of their directory.
-pub const private_file: Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600);
+pub const private_file: Io.File.Permissions = if (builtin.os.tag == .windows)
+    .default_file
+else
+    .fromMode(0o600);
+
 /// Permissions for directories created for stored data.
-pub const private_dir: Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o700);
+pub const private_dir: Io.File.Permissions = if (builtin.os.tag == .windows)
+    .default_dir
+else
+    .fromMode(0o700);
 
 /// An open file handle whose operations use the current runtime I/O interface.
 pub const File = struct {
@@ -26,6 +34,7 @@ pub const File = struct {
 
     /// File kind values reported by the standard library.
     pub const Kind = Io.File.Kind;
+
     /// Advisory lock modes supported by the standard-library file API.
     pub const Lock = Io.File.Lock;
 
@@ -61,8 +70,10 @@ pub const File = struct {
         while (total < buffer.len) {
             const count = try self.read(buffer[total..][0..@min(buffer.len - total, max_transfer)]);
             if (count == 0) break;
+
             total += count;
         }
+
         return total;
     }
 
@@ -76,7 +87,10 @@ pub const File = struct {
         comptime sentinel: ?u8,
         comptime alignment: std.mem.Alignment,
         offset: usize,
-    ) !if (sentinel) |value| [:value]align(alignment.toByteUnits()) u8 else []align(alignment.toByteUnits()) u8 {
+    ) !if (sentinel) |value|
+        [:value]align(alignment.toByteUnits()) u8
+    else
+        []align(alignment.toByteUnits()) u8 {
         const io = runtime_io.get();
         const size = @min((try self.inner.stat(io)).size, max_bytes);
         const len: usize = @intCast(size);
@@ -87,6 +101,7 @@ pub const File = struct {
             buffer[read_count] = value;
             return buffer[0..read_count :value];
         }
+
         return buffer[0..read_count];
     }
 
@@ -164,10 +179,13 @@ pub const Dir = struct {
 
     /// One directory entry returned by iteration.
     pub const Entry = Io.Dir.Entry;
+
     /// Options for opening child directories.
     pub const OpenOptions = Io.Dir.OpenOptions;
+
     /// Options for opening existing files.
     pub const OpenFileOptions = Io.Dir.OpenFileOptions;
+
     /// Options for creating files.
     pub const CreateFileOptions = Io.Dir.CreateFileOptions;
 
@@ -265,10 +283,12 @@ pub const Dir = struct {
                     component = components.previous() orelse {
                         return err;
                     };
+
                     continue;
                 },
                 else => return err,
             };
+
             parent_exists = true;
             component = components.next() orelse return;
         }
@@ -339,13 +359,15 @@ pub fn syncParent(file_path: []const u8) !void {
     const dir = try cwd().openDir(path.dirname(file_path) orelse ".", .{ .iterate = true });
     defer dir.close();
 
-    while (true) switch (std.posix.errno(std.posix.system.fsync(dir.inner.handle))) {
-        // Some filesystems do not support syncing directories.
-        .SUCCESS, .INVAL => return,
-        .INTR => continue,
-        .IO => return error.InputOutput,
-        else => |err| return std.posix.unexpectedErrno(err),
-    };
+    while (true) {
+        switch (std.posix.errno(std.posix.system.fsync(dir.inner.handle))) {
+            // Some filesystems do not support syncing directories.
+            .SUCCESS, .INVAL => return,
+            .INTR => continue,
+            .IO => return error.InputOutput,
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
 }
 
 /// Takes an exclusive advisory lock by creating `lock_path` or opening it.
@@ -362,6 +384,7 @@ pub fn acquireLock(lock_path: []const u8) !File {
     if (!try file.tryLock(.exclusive)) {
         return error.AlreadyLocked;
     }
+
     return file;
 }
 
@@ -372,7 +395,11 @@ pub const DirectoryLock = struct {
     /// Waits up to `timeout_ms` for the lock on the directory of `file_path`.
     /// POSIX locks the directory itself, which leaves no lock file behind that
     /// another user could not open; Windows needs a file next to `file_path`.
-    pub fn acquire(allocator: std.mem.Allocator, file_path: []const u8, timeout_ms: i64) !DirectoryLock {
+    pub fn acquire(
+        allocator: std.mem.Allocator,
+        file_path: []const u8,
+        timeout_ms: i64,
+    ) !DirectoryLock {
         const deadline = runtime_io.awakeMilliseconds() + timeout_ms;
         while (true) {
             if (try tryAcquire(allocator, file_path)) |file| {
@@ -408,16 +435,24 @@ pub const DirectoryLock = struct {
         const dir = try cwd().openDir(path.dirname(file_path) orelse ".", .{ .iterate = true });
         errdefer dir.close();
 
-        while (true) switch (std.posix.errno(std.posix.system.flock(dir.inner.handle, std.posix.LOCK.EX | std.posix.LOCK.NB))) {
-            .SUCCESS => return .{ .inner = .{ .handle = dir.inner.handle, .flags = .{ .nonblocking = false } } },
-            .AGAIN => {
-                dir.close();
-                return null;
-            },
-            .INTR => continue,
-            // Network filesystems may support locks on files only.
-            else => return error.FileLocksUnsupported,
-        };
+        while (true) {
+            switch (std.posix.errno(std.posix.system.flock(
+                dir.inner.handle,
+                std.posix.LOCK.EX | std.posix.LOCK.NB,
+            ))) {
+                .SUCCESS => return .{ .inner = .{
+                    .handle = dir.inner.handle,
+                    .flags = .{ .nonblocking = false },
+                } },
+                .AGAIN => {
+                    dir.close();
+                    return null;
+                },
+                .INTR => continue,
+                // Network filesystems may support locks on files only.
+                else => return error.FileLocksUnsupported,
+            }
+        }
     }
 };
 

@@ -26,6 +26,7 @@ test "LinearFifo(u8, .Dynamic)" {
         while (i < 5) : (i += 1) {
             try fifo.write(&[_]u8{fifo.peekItem(i)});
         }
+
         try testing.expectEqual(@as(usize, 10), fifo.readableLength());
         try testing.expectEqualSlices(u8, "HELLOHELLO", fifo.readableSlice(0));
     }
@@ -37,6 +38,7 @@ test "LinearFifo(u8, .Dynamic)" {
         try testing.expectEqual(@as(u8, 'L'), fifo.readItem().?);
         try testing.expectEqual(@as(u8, 'O'), fifo.readItem().?);
     }
+
     try testing.expectEqual(@as(usize, 5), fifo.readableLength());
 
     {
@@ -56,18 +58,26 @@ test "LinearFifo(u8, .Dynamic)" {
     {
         const buf = try fifo.writableWithSize(12);
         try testing.expectEqual(@as(usize, 12), buf.len);
+
         var i: u8 = 0;
         while (i < 10) : (i += 1) {
             buf[i] = i + 'a';
         }
+
         fifo.update(10);
         try testing.expectEqualSlices(u8, "abcdefghij", fifo.readableSlice(0));
     }
 
     {
         try fifo.unget("prependedstring");
+
         var result: [30]u8 = undefined;
-        try testing.expectEqualSlices(u8, "prependedstringabcdefghij", result[0..fifo.read(&result)]);
+        try testing.expectEqualSlices(
+            u8,
+            "prependedstringabcdefghij",
+            result[0..fifo.read(&result)],
+        );
+
         try fifo.unget("b");
         try fifo.unget("a");
         try testing.expectEqualSlices(u8, "ab", result[0..fifo.read(&result)]);
@@ -77,6 +87,7 @@ test "LinearFifo(u8, .Dynamic)" {
 
     {
         try fifo.writer().print("{s}, {s}!", .{ "Hello", "World" });
+
         var result: [30]u8 = undefined;
         try testing.expectEqualSlices(u8, "Hello, World!", result[0..fifo.read(&result)]);
         try testing.expectEqual(@as(usize, 0), fifo.readableLength());
@@ -84,15 +95,36 @@ test "LinearFifo(u8, .Dynamic)" {
 
     {
         try fifo.writer().writeAll("This is a test");
+
         var result: [30]u8 = undefined;
-        try testing.expectEqualSlices(u8, "This", (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?);
-        try testing.expectEqualSlices(u8, "is", (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?);
-        try testing.expectEqualSlices(u8, "a", (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?);
-        try testing.expectEqualSlices(u8, "test", (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?);
+        try testing.expectEqualSlices(
+            u8,
+            "This",
+            (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?,
+        );
+
+        try testing.expectEqualSlices(
+            u8,
+            "is",
+            (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?,
+        );
+
+        try testing.expectEqualSlices(
+            u8,
+            "a",
+            (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?,
+        );
+
+        try testing.expectEqualSlices(
+            u8,
+            "test",
+            (try fifo.reader().readUntilDelimiterOrEof(&result, ' ')).?,
+        );
     }
 
     {
         try fifo.ensureTotalCapacity(1);
+
         var in_fbs = fixedBufferStream("pump test");
         var out_buf: [50]u8 = undefined;
         var out_fbs = fixedBufferStream(&out_buf);
@@ -103,7 +135,11 @@ test "LinearFifo(u8, .Dynamic)" {
 
 test "LinearFifo supports static, slice, and dynamic buffers" {
     inline for ([_]type{ u1, u8, u16, u64 }) |T| {
-        inline for ([_]LinearFifoBufferType{ LinearFifoBufferType{ .Static = 32 }, .Slice, .Dynamic }) |bt| {
+        inline for ([_]LinearFifoBufferType{
+            LinearFifoBufferType{ .Static = 32 },
+            .Slice,
+            .Dynamic,
+        }) |bt| {
             const FifoType = LinearFifo(T, bt);
             var buf: if (bt == .Slice) [32]T else void = undefined;
             var fifo = switch (bt) {

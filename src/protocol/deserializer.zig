@@ -27,6 +27,7 @@ pub const Deserializer = struct {
     pub fn process(self: *Deserializer, input: types.ZType) anyerror![]const u8 {
         var output = std.array_list.Managed(u8).init(self.arena.allocator());
         try write(&output, input);
+
         return output.items;
     }
 
@@ -45,29 +46,43 @@ pub const Deserializer = struct {
             .null => 3,
             .array => |array| blk: {
                 var total = try addLengths(&.{3 + decimalLength(array.items.len)});
-                for (array.items) |item| total = try std.math.add(usize, total, try encodedLen(item));
+                for (array.items) |item| {
+                    total = try std.math.add(usize, total, try encodedLen(item));
+                }
+
                 break :blk total;
             },
             .map => |map| blk: {
                 var total = try addLengths(&.{3 + decimalLength(map.count())});
                 var iterator = map.iterator();
                 while (iterator.next()) |entry| {
-                    total = try std.math.add(usize, total, try encodedLen(.{ .str = entry.key_ptr.* }));
+                    total = try std.math.add(
+                        usize,
+                        total,
+                        try encodedLen(.{ .str = entry.key_ptr.* }),
+                    );
+
                     total = try std.math.add(usize, total, try encodedLen(entry.value_ptr.*));
                 }
+
                 break :blk total;
             },
             .set => |set| blk: {
                 var total = try addLengths(&.{3 + decimalLength(set.count())});
                 var iterator = set.iterator();
-                while (iterator.next()) |entry|
+                while (iterator.next()) |entry| {
                     total = try std.math.add(usize, total, try encodedLen(entry.key_ptr.*));
+                }
+
                 break :blk total;
             },
             .uset => |set| blk: {
                 var total = try addLengths(&.{3 + decimalLength(set.count())});
                 var iterator = set.iterator();
-                while (iterator.next()) |entry| total = try std.math.add(usize, total, try encodedLen(entry.*));
+                while (iterator.next()) |entry| {
+                    total = try std.math.add(usize, total, try encodedLen(entry.*));
+                }
+
                 break :blk total;
             },
             else => error.UnsuportedType,
@@ -82,14 +97,20 @@ pub const Deserializer = struct {
 
     fn addLengths(lengths: []const usize) !usize {
         var total: usize = 0;
-        for (lengths) |length| total = try std.math.add(usize, total, length);
+        for (lengths) |length| {
+            total = try std.math.add(usize, total, length);
+        }
+
         return total;
     }
 
     fn decimalLength(value: usize) usize {
         var length: usize = 1;
         var current = value;
-        while (current >= 10) : (current /= 10) length += 1;
+        while (current >= 10) : (current /= 10) {
+            length += 1;
+        }
+
         return length;
     }
 
@@ -97,14 +118,23 @@ pub const Deserializer = struct {
         const length = @as(usize, @intFromBool(value < 0));
         var current: u64 = if (value < 0) @as(u64, @bitCast(-(value + 1))) + 1 else @intCast(value);
         var digits: usize = 1;
-        while (current >= 10) : (current /= 10) digits += 1;
+        while (current >= 10) : (current /= 10) {
+            digits += 1;
+        }
+
         return length + digits;
     }
 
     /// Writes an array header followed by each element's encoding.
-    pub fn writeArray(output: *std.array_list.Managed(u8), items: []const types.ZType) anyerror!void {
+    pub fn writeArray(
+        output: *std.array_list.Managed(u8),
+        items: []const types.ZType,
+    ) anyerror!void {
         try output.print("*{d}\r\n", .{items.len});
-        for (items) |item| try write(output, item);
+
+        for (items) |item| {
+            try write(output, item);
+        }
     }
 
     /// Appends the wire representation of a supported value to `output`.
@@ -123,6 +153,7 @@ pub const Deserializer = struct {
             },
             .sstr => |text| {
                 if (!fitsSimpleString(text)) return write(output, .{ .str = text });
+
                 try output.append('+');
                 try output.appendSlice(text);
                 try output.appendSlice("\r\n");
@@ -134,6 +165,7 @@ pub const Deserializer = struct {
             .array => |array| try writeArray(output, array.items),
             .map => |map| {
                 try output.print("%{d}\r\n", .{map.count()});
+
                 var iterator = map.iterator();
                 while (iterator.next()) |entry| {
                     try write(output, .{ .str = entry.key_ptr.* });
@@ -142,13 +174,19 @@ pub const Deserializer = struct {
             },
             .set => |set| {
                 try output.print("/{d}\r\n", .{set.count()});
+
                 var iterator = set.iterator();
-                while (iterator.next()) |entry| try write(output, entry.key_ptr.*);
+                while (iterator.next()) |entry| {
+                    try write(output, entry.key_ptr.*);
+                }
             },
             .uset => |set| {
                 try output.print("~{d}\r\n", .{set.count()});
+
                 var iterator = set.iterator();
-                while (iterator.next()) |entry| try write(output, entry.*);
+                while (iterator.next()) |entry| {
+                    try write(output, entry.*);
+                }
             },
             else => return error.UnsuportedType,
         }

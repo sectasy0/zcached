@@ -25,19 +25,24 @@ pub fn isMarker(byte: u8) bool {
 pub const Scanner = struct {
     /// Offset of the first byte that has not been accepted yet.
     pos: usize = 0,
+
     /// Offset from which the search for a line or frame end continues.
     search: usize = 0,
+
     /// Values still expected before the delimiter.
     remaining: usize = 1,
     state: State = .value,
+
     /// Set when the frame violates the encoding rules and ends at an arbitrary delimiter.
     malformed: bool = false,
 
     const State = enum {
         /// Expecting a value, or the delimiter once `remaining` is zero.
         value,
+
         /// The frame is not well formed; it ends at the next delimiter byte.
         malformed,
+
         /// `pos` is the offset of the delimiter.
         complete,
     };
@@ -45,29 +50,35 @@ pub const Scanner = struct {
     /// Returns the offset of the frame's delimiter, or null if more bytes are needed.
     /// Repeated calls after completion return the same offset.
     pub fn scan(self: *Scanner, bytes: []const u8) ?usize {
-        while (true) switch (self.state) {
-            .complete => return self.pos,
-            .malformed => {
-                const end = std.mem.indexOfScalarPos(u8, bytes, self.search, DELIMITER) orelse {
-                    self.search = bytes.len;
-                    return null;
-                };
-                self.pos = end;
-                self.state = .complete;
-            },
-            .value => {
-                if (self.pos >= bytes.len) return null;
-                if (self.remaining == 0) {
-                    if (bytes[self.pos] == DELIMITER) {
-                        self.state = .complete;
-                    } else {
-                        _ = self.reject(self.pos);
+        while (true) {
+            switch (self.state) {
+                .complete => return self.pos,
+                .malformed => {
+                    const end = std.mem.indexOfScalarPos(u8, bytes, self.search, DELIMITER) orelse {
+                        self.search = bytes.len;
+                        return null;
+                    };
+
+                    self.pos = end;
+                    self.state = .complete;
+                },
+                .value => {
+                    if (self.pos >= bytes.len) return null;
+
+                    if (self.remaining == 0) {
+                        if (bytes[self.pos] == DELIMITER) {
+                            self.state = .complete;
+                        } else {
+                            _ = self.reject(self.pos);
+                        }
+
+                        continue;
                     }
-                    continue;
-                }
-                if (!self.acceptValue(bytes)) return null;
-            },
-        };
+
+                    if (!self.acceptValue(bytes)) return null;
+                },
+            }
+        }
     }
 
     /// Consumes the next value header and any bulk payload.
@@ -83,50 +94,69 @@ pub const Scanner = struct {
         const start = self.pos + 1;
         const from = @max(self.search, start);
         const newline = std.mem.indexOfScalarPos(u8, bytes, from, '\n');
+
         // Only text lines may contain the delimiter byte. Elsewhere it proves
         // that the line is broken, so the sender gets an error immediately.
         if (!free_text) {
             const stop = newline orelse bytes.len;
-            if (std.mem.indexOfScalar(u8, bytes[@min(from, stop)..stop], DELIMITER)) |offset|
+            if (std.mem.indexOfScalar(u8, bytes[@min(from, stop)..stop], DELIMITER)) |offset| {
                 return self.reject(from + offset);
+            }
         }
+
         const line_end = newline orelse {
             self.search = bytes.len;
             return false;
         };
+
         if (line_end == start or bytes[line_end - 1] != '\r') return self.reject(line_end);
+
         const line = bytes[start .. line_end - 1];
         const next = line_end + 1;
 
         switch (marker) {
             '$' => {
                 const length = parseCount(line) orelse return self.reject(next);
-                const payload_end = std.math.add(usize, next, length) catch return self.reject(next);
+                const payload_end = std.math.add(
+                    usize,
+                    next,
+                    length,
+                ) catch return self.reject(next);
+
                 const end = std.math.add(usize, payload_end, 2) catch return self.reject(next);
-                if (bytes.len > payload_end and bytes[payload_end] != '\r')
+
+                if (bytes.len > payload_end and bytes[payload_end] != '\r') {
                     return self.reject(payload_end);
+                }
+
                 if (bytes.len < end) {
                     // Rescan this short header when more of the payload arrives.
                     self.search = line_end;
                     return false;
                 }
+
                 if (bytes[payload_end + 1] != '\n') return self.reject(payload_end);
+
                 self.advance(end);
             },
             '*', '~', '/', '%' => {
                 const count = parseCount(line) orelse return self.reject(next);
                 const children = std.math.mul(usize, count, if (marker == '%') 2 else 1) catch
                     return self.reject(next);
+
                 self.remaining = std.math.add(usize, self.remaining, children) catch
                     return self.reject(next);
+
                 self.advance(next);
             },
             '_' => {
                 if (line.len != 0) return self.reject(next);
+
                 self.advance(next);
             },
             else => self.advance(next),
         }
+
         return true;
     }
 
@@ -140,6 +170,7 @@ pub const Scanner = struct {
         self.state = .malformed;
         self.malformed = true;
         self.search = position;
+
         return true;
     }
 };
@@ -147,6 +178,7 @@ pub const Scanner = struct {
 /// A GET request in the form that clients send, found at the start of buffered input.
 pub const PlainGet = struct {
     key: []const u8,
+
     /// Bytes of the frame including its delimiter.
     length: usize,
 };
@@ -155,6 +187,7 @@ pub const PlainGet = struct {
 pub const PlainSet = struct {
     key: []const u8,
     value: []const u8,
+
     /// Bytes of the frame including its delimiter.
     length: usize,
 };
@@ -168,6 +201,7 @@ pub fn plainGet(bytes: []const u8) ?PlainGet {
     var pos: usize = prefix.len;
     const key = plainString(bytes, &pos) orelse return null;
     if (pos == bytes.len or bytes[pos] != DELIMITER) return null;
+
     return .{ .key = key, .length = pos + 1 };
 }
 
@@ -180,6 +214,7 @@ pub fn plainSet(bytes: []const u8) ?PlainSet {
     const key = plainString(bytes, &pos) orelse return null;
     const value = plainString(bytes, &pos) orelse return null;
     if (pos == bytes.len or bytes[pos] != DELIMITER) return null;
+
     return .{ .key = key, .value = value, .length = pos + 1 };
 }
 
@@ -195,8 +230,10 @@ inline fn plainString(bytes: []const u8, pos: *usize) ?[]const u8 {
     var length: usize = 0;
     while (digits_end < bytes.len and std.ascii.isDigit(bytes[digits_end])) : (digits_end += 1) {
         if (digits_end == digits + max_digits) return null;
+
         length = length * 10 + (bytes[digits_end] - '0');
     }
+
     if (digits_end == digits) return null;
 
     const line_break = "\r\n";
@@ -205,7 +242,9 @@ inline fn plainString(bytes: []const u8, pos: *usize) ?[]const u8 {
     if (bytes.len < end + line_break.len) return null;
     if (!std.mem.eql(u8, bytes[digits_end..][0..line_break.len], line_break)) return null;
     if (!std.mem.eql(u8, bytes[end..][0..line_break.len], line_break)) return null;
+
     pos.* = end + line_break.len;
+
     return bytes[start..end];
 }
 

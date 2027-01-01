@@ -14,16 +14,20 @@ pub fn expiresAtOnce(command: Command, args: []const ZType, now: i64) bool {
             var index: usize = 1;
             while (index + 1 < args.len) : (index += 1) {
                 if (args[index] != .str) continue;
+
                 const scale: i64 = if (std.ascii.eqlIgnoreCase(args[index].str, "EXAT"))
                     1000
                 else if (std.ascii.eqlIgnoreCase(args[index].str, "PXAT"))
                     1
                 else
                     continue;
+
                 const amount = parseExpiry(args[index + 1]) catch continue;
+
                 // GETEX rejects amounts that are not positive.
                 if (amount > 0 and amount *| scale <= now) return true;
             }
+
             return false;
         },
         else => return false,

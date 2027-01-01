@@ -1,4 +1,5 @@
 //! Buffered request and response I/O for one accepted client connection.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -15,11 +16,14 @@ const Fabric = @import("../storage/fabric.zig");
 
 /// Current connection type, used by methods returning or mutating this value.
 const Self = @This();
+
 /// Upper bound for the adaptive size of a single socket read.
 const max_read_chunk: usize = 64 * 1024;
+
 /// Capacity above which a buffer is released once the client goes quiet, unless
 /// `client_buffer` is larger.
 const max_quiet_capacity: usize = 128 * 1024;
+
 /// How long a client must be quiet. Busy clients keep their large buffers.
 const quiet_ms = 1000;
 
@@ -35,36 +39,48 @@ const Insertion = struct {
 
 /// Stream abstraction over the socket handle.
 stream: Stream,
+
 /// Remote address of the connected client.
 address: Address,
 
 /// Accumulator holding received bytes until the request processor consumes them.
 accumulator: std.array_list.Managed(u8),
+
 /// Index of the first unread byte; earlier bytes may remain until compaction is needed.
 receive_start: usize = 0,
+
 /// Boundary search for the frame beginning at `receive_start`.
 scanner: frame.Scanner = .{},
+
 /// Configured initial size of the buffers and of a single read.
 initial_buffer: usize,
+
 /// Current read size, increased after full reads up to `max_read_chunk`.
 read_chunk: usize,
+
 /// Bytes returned by the most recent socket read, including a rejected over-limit read.
 last_read_bytes: usize = 0,
+
 /// Accumulator containing response bytes awaiting transmission.
 tx_accumulator: std.array_list.Managed(u8),
+
 /// Stored strings that belong between those bytes, ordered by position.
 insertions: std.array_list.Managed(Insertion),
+
 /// Total length of the strings in `insertions`.
 inserted_bytes: usize = 0,
+
 /// The parts of the output in order, filled while writing. Has room for all insertions.
 slices: std.array_list.Managed([]const u8),
 auth: Auth.Session = .{},
+
 /// Set when the connection must be closed after its pending responses are sent.
 closing: bool = false,
 
 // --- Lifecycle ---
 
-/// Initializes per-connection buffers of `client_buffer` bytes; the accepted stream remains owned by the caller.
+/// Initializes per-connection buffers of `client_buffer` bytes; the accepted stream
+/// remains owned by the caller.
 pub fn init(
     allocator: std.mem.Allocator,
     incoming: server.Connection,
@@ -131,6 +147,7 @@ pub fn readPending(self: *Self, max_size: usize) !void {
 
 pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !void {
     self.last_read_bytes = 0;
+
     const pending_len = self.accumulator.items.len - self.receive_start;
     if (pending_len > max_size) return error.MessageTooLarge;
 
@@ -140,16 +157,20 @@ pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
     else
         self.read_chunk;
 
-    if (self.receive_start > 0 and self.accumulator.capacity - self.accumulator.items.len < read_capacity) {
+    if (self.receive_start > 0 and
+        self.accumulator.capacity - self.accumulator.items.len < read_capacity)
+    {
         @memmove(
             self.accumulator.items[0..pending_len],
             self.accumulator.items[self.receive_start..],
         );
+
         self.accumulator.shrinkRetainingCapacity(pending_len);
         self.receive_start = 0;
     }
 
     try self.accumulator.ensureUnusedCapacity(read_capacity);
+
     const old_len = self.accumulator.items.len;
     const read_buffer = self.accumulator.items.ptr[old_len .. old_len + read_capacity];
     const read_size = try self.stream.readTimed(read_buffer, timeout);
@@ -159,6 +180,7 @@ pub fn readPendingTimed(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
     if (read_size > remaining) return error.MessageTooLarge;
 
     self.accumulator.items.len += read_size;
+
     if (read_size == self.read_chunk) {
         self.read_chunk = @min(
             self.read_chunk * 2,
@@ -177,11 +199,16 @@ pub fn readPendingQuiet(self: *Self, max_size: usize, timeout: std.Io.Timeout) !
             timeout,
             socket.deadline(self.stream.io, quiet_ms),
         );
-        if (self.readPendingTimed(max_size, quiet)) |_| return else |err| {
+
+        if (self.readPendingTimed(max_size, quiet)) |_| {
+            return;
+        } else |err| {
             if (err != error.Timeout) return err;
+
             self.releaseExcessCapacity();
         }
     }
+
     return self.readPendingTimed(max_size, timeout);
 }
 
@@ -204,6 +231,7 @@ fn releaseExcessCapacity(self: *Self) void {
             self.accumulator.items[0..unread],
             self.accumulator.items[self.receive_start..],
         );
+
         self.receive_start = 0;
         self.accumulator.shrinkAndFree(unread);
     }
@@ -218,6 +246,7 @@ fn releaseExcessCapacity(self: *Self) void {
 /// line breaks and empty frames are ordinary malformed frames instead.
 pub fn hasForeignInput(self: *const Self) bool {
     if (!self.hasUnread()) return false;
+
     return switch (self.accumulator.items[self.receive_start]) {
         '\r', '\n', consts.EXT_CHAR => false,
         else => |byte| !frame.isMarker(byte),
@@ -248,6 +277,7 @@ pub fn takeFrame(self: *Self) ?[]u8 {
     const length = self.scanner.scan(unread) orelse return null;
     self.receive_start += length + 1;
     self.scanner = .{};
+
     return unread[0..length];
 }
 
@@ -257,8 +287,10 @@ pub fn takePlainGet(self: *Self) ?[]const u8 {
     const get = frame.plainGet(self.accumulator.items[self.receive_start..]) orelse {
         return null;
     };
+
     self.receive_start += get.length;
     self.scanner = .{};
+
     return get.key;
 }
 
@@ -275,8 +307,10 @@ pub fn takePlainSet(self: *Self) ?PlainSet {
     const set = frame.plainSet(unread) orelse {
         return null;
     };
+
     self.receive_start += set.length;
     self.scanner = .{};
+
     return .{
         .key = set.key,
         .value = set.value,
@@ -306,12 +340,15 @@ pub fn canInsert(self: *const Self) bool {
 /// Appends a stored string to the output and takes over its release, unless this fails.
 pub fn insert(self: *Self, shared: Fabric.Shared) !void {
     try self.insertions.ensureUnusedCapacity(1);
+
     // Writing must not fail for lack of memory.
     try self.slices.ensureTotalCapacity(2 * (self.insertions.items.len + 1) + 1);
+
     self.insertions.appendAssumeCapacity(.{
         .position = self.tx_accumulator.items.len,
         .shared = shared,
     });
+
     self.inserted_bytes += shared.text.len;
 }
 
@@ -331,6 +368,7 @@ pub fn truncateOutput(self: *Self, length: usize) void {
         self.inserted_bytes -= last.shared.text.len;
         last.shared.release();
     }
+
     self.tx_accumulator.shrinkRetainingCapacity(length);
 }
 
@@ -338,6 +376,7 @@ fn releaseInsertions(self: *Self) void {
     for (self.insertions.items) |insertion| {
         insertion.shared.release();
     }
+
     self.insertions.clearRetainingCapacity();
     self.inserted_bytes = 0;
 }
@@ -360,28 +399,33 @@ pub fn writePendingTimed(self: *Self, timeout: std.Io.Timeout) !void {
             );
         }
     }
+
     self.tx_accumulator.clearRetainingCapacity();
 }
 
 fn writeSlices(self: *Self, timeout: std.Io.Timeout) !void {
     self.slices.clearRetainingCapacity();
+
     var start: usize = 0;
     for (self.insertions.items) |insertion| {
         self.slices.appendAssumeCapacity(self.tx_accumulator.items[start..insertion.position]);
         self.slices.appendAssumeCapacity(insertion.shared.text);
         start = insertion.position;
     }
+
     self.slices.appendAssumeCapacity(self.tx_accumulator.items[start..]);
 
     var rest = self.slices.items;
     while (true) {
         prefetch(rest);
+
         var written = try self.stream.writeSlicesTimed(rest, timeout);
         while (written >= rest[0].len) {
             written -= rest[0].len;
             rest = rest[1..];
             if (rest.len == 0) return;
         }
+
         rest[0] = rest[0][written..];
     }
 }

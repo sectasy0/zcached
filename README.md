@@ -422,8 +422,12 @@ trusted source before trusting the individual archive hashes.
 - For supported commands, see the [commands.md](docs/internals/commands.md)
 - For snapshot and AOF format guarantees, see the
   [persistence format policy](docs/internals/persistence_formats.md).
+- For the mandatory code style and the checks before a pull request, see
+  [contributing.md](docs/contributing.md).
 - For network tasks, buffer ownership, copy paths, TLS, and shutdown behavior,
   see the [network architecture](docs/internals/network_architecture.md).
 
 ## Contributing
 Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
+
+The code style is mandatory. Read [contributing.md](docs/contributing.md) before you start.

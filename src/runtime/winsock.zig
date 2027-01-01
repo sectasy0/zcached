@@ -30,12 +30,39 @@ extern "ws2_32" fn WSACleanup() callconv(.winapi) c_int;
 extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
 extern "ws2_32" fn socket(family: c_int, kind: c_int, protocol: c_int) callconv(.winapi) SOCKET;
 extern "ws2_32" fn closesocket(value: SOCKET) callconv(.winapi) c_int;
-extern "ws2_32" fn ioctlsocket(value: SOCKET, command: c_ulong, argument: *c_ulong) callconv(.winapi) c_int;
-extern "ws2_32" fn bind(value: SOCKET, address: *const anyopaque, length: c_int) callconv(.winapi) c_int;
+
+extern "ws2_32" fn ioctlsocket(
+    value: SOCKET,
+    command: c_ulong,
+    argument: *c_ulong,
+) callconv(.winapi) c_int;
+
+extern "ws2_32" fn bind(
+    value: SOCKET,
+    address: *const anyopaque,
+    length: c_int,
+) callconv(.winapi) c_int;
+
 extern "ws2_32" fn listen(value: SOCKET, backlog: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn accept(value: SOCKET, address: ?*anyopaque, length: ?*c_int) callconv(.winapi) SOCKET;
-extern "ws2_32" fn connect(value: SOCKET, address: *const anyopaque, length: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn getsockname(value: SOCKET, address: *anyopaque, length: *c_int) callconv(.winapi) c_int;
+
+extern "ws2_32" fn accept(
+    value: SOCKET,
+    address: ?*anyopaque,
+    length: ?*c_int,
+) callconv(.winapi) SOCKET;
+
+extern "ws2_32" fn connect(
+    value: SOCKET,
+    address: *const anyopaque,
+    length: c_int,
+) callconv(.winapi) c_int;
+
+extern "ws2_32" fn getsockname(
+    value: SOCKET,
+    address: *anyopaque,
+    length: *c_int,
+) callconv(.winapi) c_int;
+
 extern "ws2_32" fn getsockopt(
     value: SOCKET,
     level: c_int,
@@ -43,6 +70,7 @@ extern "ws2_32" fn getsockopt(
     result: *anyopaque,
     length: *c_int,
 ) callconv(.winapi) c_int;
+
 extern "ws2_32" fn setsockopt(
     value: SOCKET,
     level: c_int,
@@ -50,8 +78,21 @@ extern "ws2_32" fn setsockopt(
     result: *const anyopaque,
     length: c_int,
 ) callconv(.winapi) c_int;
-extern "ws2_32" fn recv(value: SOCKET, buffer: [*]u8, length: c_int, flags: c_int) callconv(.winapi) c_int;
-extern "ws2_32" fn send(value: SOCKET, buffer: [*]const u8, length: c_int, flags: c_int) callconv(.winapi) c_int;
+
+extern "ws2_32" fn recv(
+    value: SOCKET,
+    buffer: [*]u8,
+    length: c_int,
+    flags: c_int,
+) callconv(.winapi) c_int;
+
+extern "ws2_32" fn send(
+    value: SOCKET,
+    buffer: [*]const u8,
+    length: c_int,
+    flags: c_int,
+) callconv(.winapi) c_int;
+
 extern "ws2_32" fn WSARecv(
     value: SOCKET,
     buffers: [*]WSABUF,
@@ -61,6 +102,7 @@ extern "ws2_32" fn WSARecv(
     overlapped: *WSAOVERLAPPED,
     routine: ?*anyopaque,
 ) callconv(.winapi) c_int;
+
 extern "ws2_32" fn WSASend(
     value: SOCKET,
     buffers: [*]WSABUF_CONST,
@@ -70,6 +112,7 @@ extern "ws2_32" fn WSASend(
     overlapped: *WSAOVERLAPPED,
     routine: ?*anyopaque,
 ) callconv(.winapi) c_int;
+
 extern "mswsock" fn AcceptEx(
     listener: SOCKET,
     accepted: SOCKET,
@@ -80,7 +123,13 @@ extern "mswsock" fn AcceptEx(
     received: *u32,
     overlapped: *WSAOVERLAPPED,
 ) callconv(.winapi) std.os.windows.BOOL;
-extern "ws2_32" fn getpeername(value: SOCKET, address: *anyopaque, length: *c_int) callconv(.winapi) c_int;
+
+extern "ws2_32" fn getpeername(
+    value: SOCKET,
+    address: *anyopaque,
+    length: *c_int,
+) callconv(.winapi) c_int;
+
 extern "ws2_32" fn WSAIoctl(
     value: SOCKET,
     code: u32,
@@ -178,10 +227,16 @@ pub fn connectSocket(value: SOCKET, address: *const anyopaque, length: usize) !v
         if (connect(value, address, @intCast(length)) != 0) {
             const code = errorCode();
             if (code == WSAEINTR) continue;
-            if (code != WSAEWOULDBLOCK and code != WSAEINPROGRESS and code != WSAEALREADY and code != WSAEISCONN) {
+
+            if (code != WSAEWOULDBLOCK and
+                code != WSAEINPROGRESS and
+                code != WSAEALREADY and
+                code != WSAEISCONN)
+            {
                 return windowsError();
             }
         }
+
         return;
     }
 }
@@ -218,9 +273,12 @@ pub fn socketError(value: SOCKET) !c_int {
 pub fn receive(value: SOCKET, buffer: []u8) !usize {
     if (buffer.len == 0) return 0;
 
-    const result = recv(value, buffer.ptr, @intCast(
-        @min(buffer.len, std.math.maxInt(c_int)),
-    ), 0);
+    const result = recv(
+        value,
+        buffer.ptr,
+        @intCast(@min(buffer.len, std.math.maxInt(c_int))),
+        0,
+    );
 
     if (result >= 0) return @intCast(result);
 
@@ -230,9 +288,12 @@ pub fn receive(value: SOCKET, buffer: []u8) !usize {
 pub fn sendBytes(value: SOCKET, buffer: []const u8) !usize {
     if (buffer.len == 0) return 0;
 
-    const result = send(value, buffer.ptr, @intCast(
-        @min(buffer.len, std.math.maxInt(c_int)),
-    ), 0);
+    const result = send(
+        value,
+        buffer.ptr,
+        @intCast(@min(buffer.len, std.math.maxInt(c_int))),
+        0,
+    );
 
     if (result >= 0) return @intCast(result);
 
@@ -292,7 +353,12 @@ pub fn sendPendingBuffer(value: SOCKET, overlapped: *WSAOVERLAPPED, bytes: []con
     }
 }
 
-pub fn acceptPending(listener: SOCKET, accepted: SOCKET, output: []u8, overlapped: *WSAOVERLAPPED) !void {
+pub fn acceptPending(
+    listener: SOCKET,
+    accepted: SOCKET,
+    output: []u8,
+    overlapped: *WSAOVERLAPPED,
+) !void {
     var received: u32 = 0;
 
     if (AcceptEx(
@@ -490,5 +556,6 @@ pub fn windowsError() anyerror {
     {
         std.log.err("WinSock operation failed with code {d}", .{code});
     }
+
     return errorFromCode(code);
 }

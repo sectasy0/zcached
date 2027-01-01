@@ -120,21 +120,31 @@ test "deserialize array" {
     try std.testing.expectEqual(result.len, try Deserializer.encodedLen(value));
 }
 
-// Guards against excessive temporary allocations by encoding a large array with a bounded allocator.
+// Guards against excessive temporary allocations by encoding a large array with a bounded
+// allocator.
 test "large array encoding uses linear output storage" {
     var backing: [128 * 1024]u8 = undefined;
     var buffer_allocator = std.heap.FixedBufferAllocator.init(&backing);
     var deserializer = Deserializer.init(buffer_allocator.allocator());
     defer deserializer.deinit();
+
     const items: [512]types.ZType = @splat(.{ .str = "abcdefghijklmnopqrst" });
     var array = try types.ZType.Array.initCapacity(std.testing.allocator, items.len);
     defer array.deinit();
+
     try array.appendSlice(&items);
+
     const bytes = try deserializer.process(.{ .array = array });
     try std.testing.expectStringStartsWith(bytes, "*512\r\n");
-    try std.testing.expectEqual(@as(usize, 512), std.mem.count(u8, bytes, "$20\r\nabcdefghijklmnopqrst\r\n"));
+
+    try std.testing.expectEqual(
+        @as(usize, 512),
+        std.mem.count(u8, bytes, "$20\r\nabcdefghijklmnopqrst\r\n"),
+    );
+
     try std.testing.expectEqual(@as(usize, 6 + 512 * 27), bytes.len);
 }
+
 // Checks map entry framing and that entries are emitted in insertion order.
 test "serialize map" {
     var map = types.ZType.Map.init(std.testing.allocator);
@@ -170,6 +180,7 @@ test "serialize set" {
     const value = types.ZType{ .set = set };
 
     const result = try deserializer.process(value);
+
     // it's guaranteed that the order of the set will be the same
     const expected = "/3\r\n$5\r\nfirst\r\n$6\r\nsecond\r\n$5\r\nthird\r\n";
     try std.testing.expectEqualStrings(expected, result);
@@ -192,13 +203,19 @@ test "serialize uset" {
 
     const result = try deserializer.process(value);
     try std.testing.expect(std.mem.startsWith(u8, result, "~3\r\n"));
-    for ([_][]const u8{ "$5\r\nfirst\r\n", "$6\r\nsecond\r\n", "$5\r\nthird\r\n" }) |element|
+
+    for ([_][]const u8{ "$5\r\nfirst\r\n", "$6\r\nsecond\r\n", "$5\r\nthird\r\n" }) |element| {
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, result, element));
+    }
+
     try std.testing.expectEqual(result.len, try Deserializer.encodedLen(value));
 }
 
 test "extreme floats round-trip with an exact encoded length" {
-    const Parser = @import("../../protocol/serializer.zig").SerializerT(fixed_buffer_stream.FixedBufferStream.Reader);
+    const Parser = @import("../../protocol/serializer.zig").SerializerT(
+        fixed_buffer_stream.FixedBufferStream.Reader,
+    );
+
     var prng: std.Random.DefaultPrng = .init(47);
     for (0..2000) |index| {
         const value: f64 = switch (index) {
@@ -212,15 +229,19 @@ test "extreme floats round-trip with an exact encoded length" {
             7 => -0.0,
             else => @bitCast(prng.random().int(u64)),
         };
+
         if (!std.math.isFinite(value)) continue;
+
         var encoder = Deserializer.init(std.testing.allocator);
         defer encoder.deinit();
+
         const encoded = try encoder.process(.{ .float = value });
         try std.testing.expectEqual(encoded.len, try Deserializer.encodedLen(.{ .float = value }));
 
         var stream = fixed_buffer_stream.fixedBufferStream(encoded);
         var parser = try Parser.init(std.testing.allocator);
         defer parser.deinit();
+
         const decoded = try parser.process(stream.reader());
         try std.testing.expectEqual(@as(u64, @bitCast(value)), @as(u64, @bitCast(decoded.float)));
     }

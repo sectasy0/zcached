@@ -13,10 +13,12 @@ pub inline fn enumTypeFromStr(comptime T: type, str: []const u8) ?T {
         .@"union" => |info| info.tag_type orelse @compileError("expected tagged union"),
         else => @compileError("expected type T to be union or enum"),
     };
+
     const info = @typeInfo(tag).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
         if (std.ascii.eqlIgnoreCase(str, name)) return @fromBackingInt(@intCast(value));
     }
+
     return null;
 }
 
@@ -26,7 +28,9 @@ pub fn createPath(file_path: []const u8) void {
 
     fs.cwd().makePath(path) catch |err| {
         if (err == error.PathAlreadyExists) return;
+
         std.log.err("failed to create path: {s} ({any})", .{ path, err });
+
         return;
     };
 }
@@ -36,6 +40,7 @@ pub fn timestampf(buff: []u8) usize {
     var buffer: [40]u8 = undefined;
 
     const time = ctime.time(null);
+
     // Threads format timestamps concurrently, and `localtime` returns shared memory,
     // except on Windows, where each thread has its own.
     var storage: ctime.struct_tm = undefined;
@@ -50,7 +55,9 @@ pub fn timestampf(buff: []u8) usize {
         "%Y-%m-%dT%H:%M:%S.000 %Z",
         local_time,
     );
+
     @memcpy(buff.ptr, buffer[0..time_len]);
+
     return time_len;
 }
 
@@ -60,5 +67,6 @@ pub fn repr(allocator: std.mem.Allocator, value: []const u8) ![]const u8 {
     const size = std.mem.replacementSize(u8, value, "\r\n", "\\r\\n");
     const output = try allocator.alloc(u8, size);
     _ = std.mem.replace(u8, value, "\r\n", "\\r\\n", output);
+
     return output;
 }

@@ -13,13 +13,19 @@ fn expectBoundary(bytes: []const u8) !void {
     try std.testing.expectEqual(@as(?usize, bytes.len - 1), whole.scan(bytes));
 
     var incremental: frame.Scanner = .{};
-    for (0..bytes.len) |length|
+    for (0..bytes.len) |length| {
         try std.testing.expectEqual(@as(?usize, null), incremental.scan(bytes[0..length]));
+    }
+
     try std.testing.expectEqual(@as(?usize, bytes.len - 1), incremental.scan(bytes));
 }
 
 test "frame scanner treats the delimiter as payload inside strings" {
-    try expectBoundary(std.fmt.comptimePrint("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${d}\r\n{s}\r\n\x03", .{ injected.len, injected }));
+    try expectBoundary(std.fmt.comptimePrint(
+        "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${d}\r\n{s}\r\n\x03",
+        .{ injected.len, injected },
+    ));
+
     try expectBoundary("*2\r\n+a\x03b\r\n$1\r\n\x03\r\n\x03");
     try expectBoundary("$2\r\n\r\n\r\n\x03");
 }
@@ -49,8 +55,10 @@ test "frame scanner ends malformed frames at the next delimiter" {
         "*1\r\n$4\r\nPING\r\nextra\x03",
         "*1\r\n$4\r\nPING\x03",
     };
+
     for (cases) |case| {
         errdefer std.debug.print("case: {f}\n", .{std.zig.fmtString(case)});
+
         try expectBoundary(case);
     }
 }
@@ -62,22 +70,33 @@ test "frame scanner agrees with the parser on random values" {
     for (0..2000) |_| {
         var output = std.array_list.Managed(u8).init(std.testing.allocator);
         defer output.deinit();
+
         const count = random.uintLessThan(usize, 5);
         try output.print("*{d}\r\n", .{count});
+
         for (0..count) |_| {
             var text: [24]u8 = undefined;
             const slice = text[0..random.uintAtMost(usize, text.len)];
-            for (slice) |*byte| byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
-            try Deserializer.write(&output, if (random.boolean()) .{ .str = slice } else .{ .sstr = slice });
+            for (slice) |*byte| {
+                byte.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+            }
+
+            try Deserializer.write(
+                &output,
+                if (random.boolean()) .{ .str = slice } else .{ .sstr = slice },
+            );
         }
+
         const value_end = output.items.len;
         try output.append(frame.DELIMITER);
         try output.appendSlice("*1\r\n$4\r\nPING\r\n\x03");
 
         var scanner: frame.Scanner = .{};
         try std.testing.expectEqual(@as(?usize, value_end), scanner.scan(output.items));
+
         var parser = try ProtocolHandler.init(std.testing.allocator);
         defer parser.deinit();
+
         var stream = fixed_buffer_stream.fixedBufferStream(output.items);
         const value = try parser.serialize(stream.reader());
         try std.testing.expectEqual(count, value.array.items.len);
@@ -88,6 +107,7 @@ test "frame scanner agrees with the parser on random values" {
 test "plain GET recognition agrees with the scanner and the parser" {
     var handler = try ProtocolHandler.init(std.testing.allocator);
     defer handler.deinit();
+
     var prng: std.Random.DefaultPrng = .init(0);
     const random = prng.random();
 
@@ -97,9 +117,12 @@ test "plain GET recognition agrees with the scanner and the parser" {
         "*2\r\n$3\r\nGET\r\n$12\r\na\x03b\r\nc*2\r\n$\n\r\n\x03",
         "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\nl\r\n\x03",
     };
+
     for (requests) |request| {
         const get = frame.plainGet(request).?;
-        for (0..get.length) |length| try std.testing.expectEqual(null, frame.plainGet(request[0..length]));
+        for (0..get.length) |length| {
+            try std.testing.expectEqual(null, frame.plainGet(request[0..length]));
+        }
     }
 
     const alphabet = "*$0123456789GETget\r\n\x03+-_ ";
@@ -109,17 +132,25 @@ test "plain GET recognition agrees with the scanner and the parser" {
         const source = requests[random.uintLessThan(usize, requests.len)];
         const request = buffer[0..source.len];
         @memcpy(request, source);
+
         for (0..random.uintLessThan(usize, 3)) |_| {
-            request[random.uintLessThan(usize, request.len)] = alphabet[random.uintLessThan(usize, alphabet.len)];
+            request[
+                random.uintLessThan(
+                    usize,
+                    request.len,
+                )
+            ] = alphabet[random.uintLessThan(usize, alphabet.len)];
         }
 
         const get = frame.plainGet(request) orelse continue;
         recognized += 1;
+
         var scanner: frame.Scanner = .{};
         try std.testing.expectEqual(@as(?usize, get.length - 1), scanner.scan(request));
         try std.testing.expect(!scanner.malformed);
 
         defer handler.reset();
+
         var stream = fixed_buffer_stream.fixedBufferStream(request[0 .. get.length - 1]);
         const parsed = try handler.serialize(stream.reader());
         try std.testing.expectEqual(get.length - 1, stream.pos);
@@ -127,12 +158,14 @@ test "plain GET recognition agrees with the scanner and the parser" {
         try std.testing.expectEqualStrings("GET", parsed.array.items[0].str);
         try std.testing.expectEqualStrings(get.key, parsed.array.items[1].str);
     }
+
     try std.testing.expect(recognized > 10_000);
 }
 
 test "plain SET recognition agrees with the scanner and the parser" {
     var handler = try ProtocolHandler.init(std.testing.allocator);
     defer handler.deinit();
+
     var prng: std.Random.DefaultPrng = .init(0);
     const random = prng.random();
 
@@ -142,9 +175,12 @@ test "plain SET recognition agrees with the scanner and the parser" {
         "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$12\r\na\x03b\r\nc*2\r\n$\n\r\n\x03",
         "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\nk\r\n\x03",
     };
+
     for (requests) |request| {
         const set = frame.plainSet(request).?;
-        for (0..set.length) |length| try std.testing.expectEqual(null, frame.plainSet(request[0..length]));
+        for (0..set.length) |length| {
+            try std.testing.expectEqual(null, frame.plainSet(request[0..length]));
+        }
     }
 
     const others = [_][]const u8{
@@ -153,7 +189,10 @@ test "plain SET recognition agrees with the scanner and the parser" {
         "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$99999999999999999999999\r\nv\r\n\x03",
         "*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n$2\r\nEX\r\n:9\r\n\x03",
     };
-    for (others) |request| try std.testing.expectEqual(null, frame.plainSet(request));
+
+    for (others) |request| {
+        try std.testing.expectEqual(null, frame.plainSet(request));
+    }
 
     const alphabet = "*$0123456789SETset\r\n\x03+-_: ";
     var recognized: usize = 0;
@@ -162,17 +201,25 @@ test "plain SET recognition agrees with the scanner and the parser" {
         const source = requests[random.uintLessThan(usize, requests.len)];
         const request = buffer[0..source.len];
         @memcpy(request, source);
+
         for (0..random.uintLessThan(usize, 3)) |_| {
-            request[random.uintLessThan(usize, request.len)] = alphabet[random.uintLessThan(usize, alphabet.len)];
+            request[
+                random.uintLessThan(
+                    usize,
+                    request.len,
+                )
+            ] = alphabet[random.uintLessThan(usize, alphabet.len)];
         }
 
         const set = frame.plainSet(request) orelse continue;
         recognized += 1;
+
         var scanner: frame.Scanner = .{};
         try std.testing.expectEqual(@as(?usize, set.length - 1), scanner.scan(request));
         try std.testing.expect(!scanner.malformed);
 
         defer handler.reset();
+
         var stream = fixed_buffer_stream.fixedBufferStream(request[0 .. set.length - 1]);
         const parsed = try handler.serialize(stream.reader());
         try std.testing.expectEqual(set.length - 1, stream.pos);
@@ -181,5 +228,6 @@ test "plain SET recognition agrees with the scanner and the parser" {
         try std.testing.expectEqualStrings(set.key, parsed.array.items[1].str);
         try std.testing.expectEqualStrings(set.value, parsed.array.items[2].str);
     }
+
     try std.testing.expect(recognized > 10_000);
 }

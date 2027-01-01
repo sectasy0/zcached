@@ -40,14 +40,19 @@ pub const Counter = struct {
         const index = thread_cell orelse assign: {
             const index = threads.fetchAdd(1, .monotonic) % self.cells.len;
             thread_cell = index;
+
             break :assign index;
         };
+
         _ = self.cells[index].value.fetchAdd(count, .monotonic);
     }
 
     pub fn load(self: *const Counter, comptime order: std.builtin.AtomicOrder) usize {
         var total: usize = 0;
-        for (&self.cells) |*cell| total +%= cell.value.load(order);
+        for (&self.cells) |*cell| {
+            total +%= cell.value.load(order);
+        }
+
         return total;
     }
 };
@@ -71,14 +76,21 @@ pub fn connectionClosed(self: *Metrics) void {
 
 /// Adds the counts of `batch` to the totals and clears it.
 pub fn commandsCompleted(self: *Metrics, batch: *Batch) void {
-    if (batch.commands != 0) self.commands_total.add(batch.commands);
-    if (batch.errors != 0) self.command_errors_total.add(batch.errors);
+    if (batch.commands != 0) {
+        self.commands_total.add(batch.commands);
+    }
+
+    if (batch.errors != 0) {
+        self.command_errors_total.add(batch.errors);
+    }
+
     batch.* = .{};
 }
 
 /// Counts a failure in `batch`, and rarer kinds of failures right away.
 pub fn commandFailed(self: *Metrics, batch: *Batch, err: anyerror) void {
     batch.errors += 1;
+
     switch (err) {
         error.Unprocessable,
         error.InvalidLength,
@@ -88,7 +100,11 @@ pub fn commandFailed(self: *Metrics, batch: *Batch, err: anyerror) void {
         => _ = self.malformed_requests_total.fetchAdd(1, .monotonic),
         error.MemoryLimitExceeded => _ = self.memory_limit_rejections_total.fetchAdd(1, .monotonic),
         error.ResponseTooLarge => _ = self.response_limit_rejections_total.fetchAdd(1, .monotonic),
-        error.InvalidCredentials, error.AuthRateLimited, error.AuthTimeout, error.NoAuth => _ = self.auth_failures_total.fetchAdd(1, .monotonic),
+        error.InvalidCredentials,
+        error.AuthRateLimited,
+        error.AuthTimeout,
+        error.NoAuth,
+        => _ = self.auth_failures_total.fetchAdd(1, .monotonic),
         else => {},
     }
 }

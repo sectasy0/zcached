@@ -1,3 +1,5 @@
+//! Permission types shared by the auth file and the access checks.
+
 pub const CommandGroup = enum {
     read_only,
     basic,

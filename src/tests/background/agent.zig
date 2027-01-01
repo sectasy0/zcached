@@ -13,16 +13,20 @@ test "queue frees only cloned string arguments on allocation failure" {
 
         fn run(_: @This()) void {}
     };
+
     const Case = struct {
         fn run(alloc: std.mem.Allocator) !void {
             var queue = try Agent.Queue.init(alloc);
             defer queue.deinit(alloc);
+
             const args: struct { Payload } = .{.{
                 .args = .{ .first = "first", .second = "second" },
             }};
+
             try queue.enqueue(alloc, Payload.run, args, null);
         }
     };
+
     try std.testing.checkAllAllocationFailures(allocator, Case.run, .{});
 }
 
@@ -30,21 +34,34 @@ test "delayed database tasks do not block immediate work or shutdown" {
     const io = runtime_io.get();
     var agent = try Agent.init(allocator, &running);
     defer agent.deinit();
-    var delayed = try agent.scheduleCancelable(struct {
-        fn run() void {}
-    }.run, .{}, 60);
+
+    var delayed = try agent.scheduleCancelable(
+        struct {
+            fn run() void {}
+        }.run,
+        .{},
+        60,
+    );
     defer delayed.deinit();
+
     try agent.kickoff();
     runtime_io.sleepNanoseconds(20 * std.time.ns_per_ms);
 
     var completed: std.Io.Event = .unset;
+
     const Marker = struct {
         fn run(event: *std.Io.Event) void {
             event.set(runtime_io.get());
         }
     };
+
     try agent.schedule(Marker.run, .{&completed}, .{});
-    try completed.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } });
+
+    try completed.waitTimeout(
+        io,
+        .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } },
+    );
+
     const start = std.Io.Clock.awake.now(io);
     agent.stop();
     try std.testing.expect(start.untilNow(io, .awake).toMilliseconds() < 500);
@@ -53,17 +70,23 @@ test "delayed database tasks do not block immediate work or shutdown" {
 test "due recurring tasks take priority over queued immediate work" {
     var queue = try Agent.Queue.init(allocator);
     defer queue.deinit(allocator);
+
     const Work = struct {
         fn run() void {}
     };
+
     try queue.enqueue(allocator, Work.run, .{}, .{ .interval = 60 });
     try queue.enqueue(allocator, Work.run, .{}, .{});
     queue.delayed.items[0].execute_at = runtime_io.awakeSeconds() - 1;
+
     var first = queue.dequeue();
     defer first.executeAndDestroy(allocator);
+
     try std.testing.expect(first.interval == 60);
+
     var second = queue.dequeue();
     defer second.executeAndDestroy(allocator);
+
     try std.testing.expectEqual(@as(i64, 0), second.interval);
 }
 
@@ -71,13 +94,19 @@ test "stop drains ready tasks even after the process running flag clears" {
     var local_running: std.atomic.Value(bool) = .init(false);
     var agent = try Agent.init(allocator, &local_running);
     defer agent.deinit();
+
     var count: usize = 0;
+
     const Work = struct {
         fn run(value: *usize) void {
             value.* += 1;
         }
     };
-    for (0..100) |_| try agent.schedule(Work.run, .{&count}, .{});
+
+    for (0..100) |_| {
+        try agent.schedule(Work.run, .{&count}, .{});
+    }
+
     try agent.kickoff();
     agent.stop();
     try std.testing.expectEqual(@as(usize, 100), count);
@@ -87,38 +116,46 @@ test "canceling a scheduled task waits for its running callback" {
     const io = runtime_io.get();
     var agent = try Agent.init(allocator, &running);
     defer agent.deinit();
+
     var entered: std.Io.Event = .unset;
     var release: std.Io.Event = .unset;
     defer release.set(io);
+
     const Blocker = struct {
         fn run(started: *std.Io.Event, finish: *std.Io.Event) void {
             started.set(runtime_io.get());
             finish.waitUncancelable(runtime_io.get());
         }
     };
+
     var scheduled = try agent.scheduleCancelable(Blocker.run, .{ &entered, &release }, 0);
     defer {
         release.set(io);
         scheduled.deinit();
     }
+
     try agent.kickoff();
     try entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
 
     var canceled: std.Io.Event = .unset;
+
     const Cancel = struct {
         fn run(task: *Agent.ScheduledTask, finished: *std.Io.Event) void {
             task.cancel();
             finished.set(runtime_io.get());
         }
     };
+
     var cancel = try io.concurrent(Cancel.run, .{ &scheduled, &canceled });
     defer {
         release.set(io);
         cancel.cancel(io);
     }
+
     try std.testing.expectError(error.Timeout, canceled.waitTimeout(io, .{
         .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake },
     }));
+
     release.set(io);
     try canceled.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
 }
@@ -144,6 +181,7 @@ test "enqueue and dequeue works" {
 test "stop drains queued tasks and rejects new tasks before deinit" {
     var agent: Agent = try .init(allocator, &running);
     defer agent.deinit();
+
     var q = &agent.queue;
     try agent.kickoff();
 
@@ -158,7 +196,11 @@ test "stop drains queued tasks and rejects new tasks before deinit" {
     agent.stop();
     agent.stop();
     try std.testing.expectEqual(@as(usize, 1), count);
-    try std.testing.expectError(error.AgentStopped, q.enqueue(allocator, Wrapper.foo, .{.{ .count = &count }}, .{}));
+
+    try std.testing.expectError(
+        error.AgentStopped,
+        q.enqueue(allocator, Wrapper.foo, .{.{ .count = &count }}, .{}),
+    );
 }
 
 test "multiple tasks enqueued without drain thread" {
@@ -229,13 +271,10 @@ test "multiple tasks enqueued" {
     };
 
     for (0..1000) |n| {
-        // var buff: [4096]u8 = undefined;
-        // const name = try std.fmt.bufPrint(&buff, "task_{d}", .{n});
         try q.enqueue(
             allocator,
             Wrapper.foo,
             .{.{ .value = n, .counter = &counter }},
-            // name,
             .{},
         );
     }
@@ -269,15 +308,19 @@ test "enqueue tasks with interval" {
     const io = runtime_io.get();
     var agent: Agent = try .init(allocator, &running);
     defer agent.deinit();
+
     var q = &agent.queue;
 
     const interval_sec = 1;
 
     var counter: std.atomic.Value(usize) = .init(0);
     var completed: std.Io.Event = .unset;
+
     const Wrapper = struct {
         fn run(count: *std.atomic.Value(usize), done: *std.Io.Event) void {
-            if (count.fetchAdd(1, .monotonic) + 1 >= 2) done.set(runtime_io.get());
+            if (count.fetchAdd(1, .monotonic) + 1 >= 2) {
+                done.set(runtime_io.get());
+            }
         }
     };
 
@@ -337,6 +380,7 @@ test "cyclic reschedule succeeds after retries" {
     const io = runtime_io.get();
     var agent: Agent = try .init(allocator, &running);
     defer agent.deinit();
+
     var q = &agent.queue;
 
     agent.reschedule_retries = 200;
@@ -344,28 +388,41 @@ test "cyclic reschedule succeeds after retries" {
 
     var counter: std.atomic.Value(usize) = .init(0);
     var completed: std.Io.Event = .unset;
+
     const Wrapper = struct {
         fn run(count: *std.atomic.Value(usize), done: *std.Io.Event) void {
-            if (count.fetchAdd(1, .monotonic) + 1 >= 2) done.set(runtime_io.get());
+            if (count.fetchAdd(1, .monotonic) + 1 >= 2) {
+                done.set(runtime_io.get());
+            }
         }
     };
 
     try q.enqueue(allocator, Wrapper.run, .{ &counter, &completed }, .{ .interval = 1 });
-    try q.enqueue(allocator, struct {
-        fn run() void {}
-    }.run, .{}, .{ .interval = 60 });
+
+    try q.enqueue(
+        allocator,
+        struct {
+            fn run() void {}
+        }.run,
+        .{},
+        .{ .interval = 60 },
+    );
+
     q.capacity = 1;
     try agent.kickoff();
 
     const limit = runtime_io.timestampNanoseconds() + 5 * std.time.ns_per_s;
     while (true) {
         q.lock.lock();
+
         const remaining = q.delayed.count();
         q.lock.unlock();
         if (remaining == 1) break;
         if (runtime_io.timestampNanoseconds() >= limit) return error.TaskNotDequeued;
+
         try io.sleep(.fromMilliseconds(10), .awake);
     }
+
     try io.sleep(.fromMilliseconds(150), .awake);
     q.lock.lock();
     q.capacity = null;

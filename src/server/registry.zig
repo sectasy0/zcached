@@ -11,63 +11,92 @@ const CommandGroup = @import("auth_types.zig").CommandGroup;
 pub const Command = enum {
     /// Return the server's liveness response.
     PING,
+
     /// Authenticate the connection or reload credentials.
     AUTH,
+
     /// Return a copy of the value stored at a key.
     GET,
+
     /// Return a string and optionally update its expiry.
     GETEX,
+
     /// Store a value at a key.
     SET,
+
     /// Return the value stored at a key, storing a fallback if it is absent.
     GSET,
+
     /// Set the expiration time for a key.
     /// Returns 1 if the timeout was set, 0 if the key does not exist.
     EXPIRE,
+
     /// Return the remaining lifetime of a key.
     TTL,
+
     /// Remove the expiration time of a key.
     PERSIST,
+
     /// Set an absolute deadline; exists only as a journal record.
     PEXPIREAT,
+
     /// Remove a key from storage.
     DELETE,
+
     /// Remove all stored entries.
     FLUSH,
+
     /// Return values for multiple keys, using null for absent keys.
     MGET,
+
     /// Store multiple key/value pairs.
     MSET,
+
     /// Store multiple key/value pairs only when all keys are absent.
     MSETNX,
+
     /// Increment an integer-compatible value.
     INCR,
+
     /// Decrement an integer-compatible value.
     DECR,
+
     /// Append bytes to a string value.
     APPEND,
+
     /// Return the number of stored keys.
     DBSIZE,
+
     /// Persist the current in-memory state.
     SAVE,
+
     /// Queue persistence of the current in-memory state.
     ASAVE,
+
     /// Return a snapshot of all keys.
     KEYS,
+
     /// Return the timestamp of the last persistence save.
     LASTSAVE,
+
     /// Return the encoded size of a stored value.
     SIZEOF,
+
     /// Move a value from one key to another.
     RENAME,
+
     /// Return the supplied string unchanged.
     ECHO,
+
     /// Copy a value to another key, optionally replacing its contents.
     COPY,
+
     /// Return server metadata in Redis-style text sections.
     INFO,
+
     /// Describe supported commands or return command counts.
     COMMAND,
+
     /// Return basic client connection metadata.
     CLIENT,
 };
@@ -83,12 +112,16 @@ pub const Access = struct {
 pub const Keys = union(enum) {
     /// The command does not address keys.
     none,
+
     /// One entry per leading argument after the command name.
     leading: []const Access,
+
     /// Every argument is a key.
     every: Access,
+
     /// Arguments alternate between keys and values.
     pairs: Access,
+
     /// The command exposes the whole keyspace and needs a wildcard scope.
     keyspace: Access,
 };
@@ -97,8 +130,10 @@ pub const Keys = union(enum) {
 pub const Ownership = enum {
     /// Static text, scalars, or memory borrowed from the request.
     none,
+
     /// The result value and everything nested in it.
     value,
+
     /// Map values only; the map borrows its keys from the request.
     map_values,
 };
@@ -106,12 +141,15 @@ pub const Ownership = enum {
 pub const Spec = struct {
     /// Always changes stored data on success, so it must reach the journal.
     mutates: bool,
+
     /// May append to the journal, so it is refused once a journal failure or a
     /// shutdown stopped the server. True for every mutating command and for reads
     /// that can change expiry.
     ordered: bool,
+
     /// Listed by `COMMAND` and accepted from clients.
     public: bool = true,
+
     /// Requires an administrator in addition to group and key permissions.
     admin: bool = false,
     groups: []const CommandGroup,
@@ -121,6 +159,7 @@ pub const Spec = struct {
 
 const read: Access = .{ .read = true };
 const write: Access = .{ .write = true };
+
 /// For commands that change a key and whose reply depends on what it held.
 const read_write: Access = .{ .read = true, .write = true };
 
@@ -182,11 +221,23 @@ pub fn isReplace(argument: []const u8) bool {
 }
 
 fn query(groups: []const CommandGroup, keys: Keys, result: Ownership) Spec {
-    return .{ .mutates = false, .ordered = false, .groups = groups, .keys = keys, .result = result };
+    return .{
+        .mutates = false,
+        .ordered = false,
+        .groups = groups,
+        .keys = keys,
+        .result = result,
+    };
 }
 
 fn mutation(keys: Keys, result: Ownership) Spec {
-    return .{ .mutates = true, .ordered = true, .groups = &.{.basic}, .keys = keys, .result = result };
+    return .{
+        .mutates = true,
+        .ordered = true,
+        .groups = &.{.basic},
+        .keys = keys,
+        .result = result,
+    };
 }
 
 /// Resolves a command name without regard to letter case.
@@ -198,7 +249,10 @@ pub fn parse(name: []const u8) ?Command {
 pub const public_names: []const []const u8 = blk: {
     var names: []const []const u8 = &.{};
     for (std.enums.values(Command)) |command| {
-        if (spec(command).public) names = names ++ [_][]const u8{@tagName(command)};
+        if (spec(command).public) {
+            names = names ++ [_][]const u8{@tagName(command)};
+        }
     }
+
     break :blk names;
 };

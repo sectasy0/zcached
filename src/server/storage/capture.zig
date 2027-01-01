@@ -27,19 +27,24 @@ pub const Encoder = *const fn (
 fabric: *Fabric,
 file: fs.File,
 encode: Encoder,
+
 /// Borrowed staging buffer; its contents are written once it exceeds `chunk_size`.
 buffer: *std.array_list.Managed(u8),
 chunk_size: usize,
+
 /// Awake-clock milliseconds after which the capture fails with `ShutdownTimeout`.
 give_up_at: ?*const std.atomic.Value(i64) = null,
 allocator: std.mem.Allocator,
+
 /// Mutations waiting to write out a shard. `run` lets them go first, because the
 /// mutex is not fair and would otherwise keep them waiting for many shards.
 waiting_writers: std.atomic.Value(usize) = .init(0),
+
 /// Guards every field below. Always acquired after shard locks.
 mutex: sync.Mutex = .{},
 captured: []bool,
 attached: bool = false,
+
 /// First failure; it cancels the capture but never the mutation that hit it.
 failure: ?anyerror = null,
 entries: usize = 0,
@@ -55,6 +60,7 @@ pub fn init(
 ) !Capture {
     const captured = try allocator.alloc(bool, fabric.shards.len);
     @memset(captured, false);
+
     return .{
         .fabric = fabric,
         .file = file,
@@ -83,7 +89,9 @@ pub fn beginLocked(self: *Capture) !void {
 /// Stops with `Canceled` when `running` becomes false.
 pub fn run(self: *Capture, running: ?*const std.atomic.Value(bool)) !void {
     for (self.fabric.shards, 0..) |*shard, index| {
-        if (running) |flag| if (!flag.load(.acquire)) return error.Canceled;
+        if (running) |flag| {
+            if (!flag.load(.acquire)) return error.Canceled;
+        }
 
         while (self.waiting_writers.load(.acquire) != 0) {
             runtime_io.sleepNanoseconds(20 * std.time.ns_per_us);
@@ -97,14 +105,17 @@ pub fn run(self: *Capture, running: ?*const std.atomic.Value(bool)) !void {
 
         self.writeOnce(index, shard);
     }
+
     self.end();
     if (self.failure) |err| return err;
+
     try self.flushBuffer();
 }
 
 /// Detaches from the fabric; later mutations no longer see this capture.
 pub fn end(self: *Capture) void {
     if (!self.attached) return;
+
     self.fabric.detachCapture(self);
     self.attached = false;
 }
@@ -119,12 +130,16 @@ pub fn deinit(self: *Capture) void {
 pub fn captureShard(self: *Capture, index: usize, shard: *Shard) void {
     const protection = runtime_io.blockCancellation();
     defer runtime_io.restoreCancellation(protection);
+
     {
         _ = self.waiting_writers.fetchAdd(1, .acq_rel);
         defer _ = self.waiting_writers.fetchSub(1, .acq_rel);
+
         self.mutex.lock();
     }
+
     defer self.mutex.unlock();
+
     self.writeOnce(index, shard);
 }
 
@@ -132,7 +147,9 @@ pub fn captureShard(self: *Capture, index: usize, shard: *Shard) void {
 /// since acquiring it.
 fn writeOnce(self: *Capture, index: usize, shard: *Shard) void {
     if (self.captured[index] or self.failure != null) return;
+
     self.captured[index] = true;
+
     self.writeShard(shard) catch |err| {
         self.failure = err;
     };
@@ -143,15 +160,23 @@ fn writeShard(self: *Capture, shard: *Shard) !void {
     var iterator = shard.map.iterator();
     var visited: usize = 0;
     try self.checkDeadline();
+
     while (iterator.next()) |node| {
         visited += 1;
-        if (visited % 256 == 0) try self.checkDeadline();
+        if (visited % 256 == 0) {
+            try self.checkDeadline();
+        }
+
         if (node.isExpired(now)) continue;
+
         const start = self.buffer.items.len;
         try self.encode(self.buffer, node.key(), node.value(), node.expired_at);
         self.checksum.update(self.buffer.items[start..]);
         self.entries += 1;
-        if (self.buffer.items.len >= self.chunk_size) try self.flushBuffer();
+
+        if (self.buffer.items.len >= self.chunk_size) {
+            try self.flushBuffer();
+        }
     }
 }
 
@@ -163,6 +188,7 @@ pub fn checkDeadline(self: *const Capture) error{ShutdownTimeout}!void {
 
 fn flushBuffer(self: *Capture) !void {
     if (self.buffer.items.len == 0) return;
+
     try self.checkDeadline();
     try self.file.writeAll(self.buffer.items);
     self.buffer.clearRetainingCapacity();

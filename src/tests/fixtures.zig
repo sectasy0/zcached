@@ -39,7 +39,11 @@ pub const DiskFull = struct {
         self.vtable = self.base.vtable.*;
         self.vtable.operate = operate;
         self.vtable.fileSync = sync;
-        if (self.fail_rename) self.vtable.dirRename = rename;
+
+        if (self.fail_rename) {
+            self.vtable.dirRename = rename;
+        }
+
         active = self;
         runtime_io.thread_runtime = .{ .userdata = self.base.userdata, .vtable = &self.vtable };
     }
@@ -49,32 +53,54 @@ pub const DiskFull = struct {
         active = null;
     }
 
-    fn operate(userdata: ?*anyopaque, operation: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+    fn operate(
+        userdata: ?*anyopaque,
+        operation: std.Io.Operation,
+    ) std.Io.Cancelable!std.Io.Operation.Result {
         const self = active.?;
-        if (operation != .file_write_streaming) return self.base.vtable.operate(userdata, operation);
-        const write = operation.file_write_streaming;
-        if (self.ignored_file != null and write.file.handle == self.ignored_file.?)
+        if (operation != .file_write_streaming) {
             return self.base.vtable.operate(userdata, operation);
+        }
+
+        const write = operation.file_write_streaming;
+        if (self.ignored_file != null and write.file.handle == self.ignored_file.?) {
+            return self.base.vtable.operate(userdata, operation);
+        }
+
         std.debug.assert(write.header.len == 0 and write.data.len == 1 and write.splat == 1);
         if (self.remaining == 0) return .{ .file_write_streaming = error.NoSpaceLeft };
+
         const data = write.data[0][0..@min(self.remaining, write.data[0].len)];
         const result = try self.base.vtable.operate(userdata, .{ .file_write_streaming = .{
             .file = write.file,
             .data = &.{data},
         } });
-        if (result.file_write_streaming) |written| self.remaining -= written else |_| {}
+
+        if (result.file_write_streaming) |written| {
+            self.remaining -= written;
+        } else |_| {}
+
         return result;
     }
 
     fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
         const self = active.?;
-        if (self.ignored_file != null and file.handle == self.ignored_file.?)
+        if (self.ignored_file != null and file.handle == self.ignored_file.?) {
             return self.base.vtable.fileSync(userdata, file);
+        }
+
         if (self.fail_sync) return error.NoSpaceLeft;
+
         return self.base.vtable.fileSync(userdata, file);
     }
 
-    fn rename(_: ?*anyopaque, _: std.Io.Dir, _: []const u8, _: std.Io.Dir, _: []const u8) std.Io.Dir.RenameError!void {
+    fn rename(
+        _: ?*anyopaque,
+        _: std.Io.Dir,
+        _: []const u8,
+        _: std.Io.Dir,
+        _: []const u8,
+    ) std.Io.Dir.RenameError!void {
         return error.AccessDenied;
     }
 };
@@ -92,6 +118,7 @@ pub const ContextFixture = struct {
 
     pub fn init() !ContextFixture {
         running.store(true, .seq_cst);
+
         const allocator: std.mem.Allocator = std.testing.allocator;
         var config = try Config.load(allocator, null, null);
         config.tls.enabled = false;
@@ -109,9 +136,15 @@ pub const ContextFixture = struct {
     }
 
     pub fn create_memory(self: *ContextFixture) !void {
-        if (self.memory != null) self.memory.?.deinit();
+        if (self.memory != null) {
+            self.memory.?.deinit();
+        }
+
         self.memory = null;
-        if (self.snapshot == null) try self.create_snapshot();
+
+        if (self.snapshot == null) {
+            try self.create_snapshot();
+        }
 
         self.memory = try Memory.init(
             self.allocator,
@@ -121,7 +154,9 @@ pub const ContextFixture = struct {
     }
 
     pub fn create_snapshot(self: *ContextFixture) !void {
-        if (self.snapshot != null) self.snapshot.?.deinit();
+        if (self.snapshot != null) {
+            self.snapshot.?.deinit();
+        }
 
         self.snapshot = try snapshot.Handler.init(
             self.allocator,
@@ -147,8 +182,15 @@ pub const ContextFixture = struct {
 
     pub fn deinit(self: *ContextFixture) void {
         self.config.deinit();
-        if (self.snapshot != null) self.snapshot.?.deinit();
-        if (self.memory != null) self.memory.?.deinit();
+
+        if (self.snapshot != null) {
+            self.snapshot.?.deinit();
+        }
+
+        if (self.memory != null) {
+            self.memory.?.deinit();
+        }
+
         self.auth.deinit();
         self.logger.deinit();
     }
@@ -168,7 +210,10 @@ pub const ConfigFile = struct {
 
     pub fn init(path: []const u8) !ConfigFile {
         var config_file = ConfigFile{
-            .whitelist = try std.array_list.Managed([]const u8).initCapacity(std.testing.allocator, 4),
+            .whitelist = try std.array_list.Managed([]const u8).initCapacity(
+                std.testing.allocator,
+                4,
+            ),
             .path = path,
         };
 
@@ -245,7 +290,10 @@ pub const ConnectionFixture = struct {
                 .handle = if (@import("builtin").os.tag == .windows) @ptrFromInt(1) else 1,
                 .address = .{ .ip4 = .loopback(1234) },
             } } },
-            .address = @import("../server/network/address.zig").Address.initIp4(.{ 192, 168, 0, 1 }, 1234),
+            .address = @import("../server/network/address.zig").Address.initIp4(
+                .{ 192, 168, 0, 1 },
+                1234,
+            ),
         };
 
         return .{

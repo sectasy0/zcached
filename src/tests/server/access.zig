@@ -25,6 +25,7 @@ test "should not return errors" {
 test "should return error.NotPermitted" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     const previous_whitelist = fixture.config.whitelist;
 
     const whitelisted = Address.initIp4(.{ 192, 168, 0, 2 }, 1234);
@@ -48,8 +49,10 @@ test "whitelist matches IP regardless of client port" {
 
     var whitelist = std.array_list.Managed(Address).init(fixture.allocator);
     try whitelist.append(Address.initIp4(.{ 127, 0, 0, 1 }, 7556));
+
     const previous_whitelist = fixture.config.whitelist;
     defer previous_whitelist.deinit();
+
     fixture.config.whitelist = whitelist;
 
     try access.verify(&fixture.config, &fixture.logger, Address.initIp4(.{ 127, 0, 0, 1 }, 64550));
@@ -62,9 +65,11 @@ test "whitelist matches IPv4 clients in IPv4-mapped notation" {
     for ([_][2]Address{ .{ plain, mapped }, .{ mapped, plain } }) |pair| {
         var fixture = try ContextFixture.init();
         defer fixture.deinit();
+
         fixture.config.whitelist.clearRetainingCapacity();
         try fixture.config.whitelist.append(pair[0]);
         try access.verify(&fixture.config, &fixture.logger, pair[1]);
+
         try std.testing.expectError(
             error.NotPermitted,
             access.verify(&fixture.config, &fixture.logger, try .parseIp("::ffff:10.0.0.8", 2)),
@@ -75,6 +80,13 @@ test "whitelist matches IPv4 clients in IPv4-mapped notation" {
 test "addresses are written as text" {
     var buffer: [64]u8 = undefined;
     const mapped = try Address.parseIp("::ffff:10.0.0.7", 80);
-    try std.testing.expectEqualStrings("10.0.0.7:80", try std.fmt.bufPrint(&buffer, "{f}", .{mapped.unmapped()}));
-    try std.testing.expectEqualStrings("[::1]:80", try std.fmt.bufPrint(&buffer, "{f}", .{try Address.parseIp("::1", 80)}));
+    try std.testing.expectEqualStrings(
+        "10.0.0.7:80",
+        try std.fmt.bufPrint(&buffer, "{f}", .{mapped.unmapped()}),
+    );
+
+    try std.testing.expectEqualStrings(
+        "[::1]:80",
+        try std.fmt.bufPrint(&buffer, "{f}", .{try Address.parseIp("::1", 80)}),
+    );
 }

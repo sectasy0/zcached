@@ -25,7 +25,9 @@ pub const SSL_ERROR_WANT_WRITE: c_int = 3;
 pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
 
 pub fn init() !void {
-    if (builtin.os.tag == .windows) try WindowsApi.load();
+    if (builtin.os.tag == .windows) {
+        try WindowsApi.load();
+    }
 }
 
 pub fn tlsClientMethod() ?*const SSL_METHOD {
@@ -52,7 +54,9 @@ pub fn ctxNew(method: ?*const SSL_METHOD) ?*SSL_CTX {
 pub fn ctxFree(ctx: *SSL_CTX) void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.ctxFree(ctx);
-    } else native.SSL_CTX_free(ctx);
+    } else {
+        native.SSL_CTX_free(ctx);
+    }
 }
 
 pub fn ctxSetMinProtocol(ctx: *SSL_CTX, version: c_int) c_long {
@@ -72,7 +76,9 @@ pub fn ctxGetMinProtocol(ctx: *SSL_CTX) c_long {
 pub fn ctxSetVerify(ctx: *SSL_CTX, mode: c_int) void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.ctxSetVerify(ctx, mode, null);
-    } else native.SSL_CTX_set_verify(ctx, mode, null);
+    } else {
+        native.SSL_CTX_set_verify(ctx, mode, null);
+    }
 }
 
 /// Names the application that issued a session. OpenSSL refuses to resume
@@ -122,7 +128,9 @@ pub fn sslNew(ctx: *SSL_CTX) ?*SSL {
 pub fn sslFree(ssl: *SSL) void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.sslFree(ssl);
-    } else native.SSL_free(ssl);
+    } else {
+        native.SSL_free(ssl);
+    }
 }
 
 pub fn bioNewMemory() ?*BIO {
@@ -142,19 +150,25 @@ pub fn bioFree(bio: *BIO) c_int {
 pub fn sslSetBio(ssl: *SSL, input: *BIO, output: *BIO) void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.sslSetBio(ssl, input, output);
-    } else native.SSL_set_bio(ssl, input, output);
+    } else {
+        native.SSL_set_bio(ssl, input, output);
+    }
 }
 
 pub fn sslSetConnectState(ssl: *SSL) void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.sslSetConnectState(ssl);
-    } else native.SSL_set_connect_state(ssl);
+    } else {
+        native.SSL_set_connect_state(ssl);
+    }
 }
 
 pub fn sslSetAcceptState(ssl: *SSL) void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.sslSetAcceptState(ssl);
-    } else native.SSL_set_accept_state(ssl);
+    } else {
+        native.SSL_set_accept_state(ssl);
+    }
 }
 
 pub fn sslGetVerifyParam(ssl: *SSL) *VerifyParam {
@@ -188,7 +202,9 @@ pub fn sslSetSni(ssl: *SSL, name: [*:0]const u8) c_long {
 pub fn errClear() void {
     if (builtin.os.tag == .windows) {
         WindowsApi.instance.errClear();
-    } else native.ERR_clear_error();
+    } else {
+        native.ERR_clear_error();
+    }
 }
 
 pub fn sslHandshake(ssl: *SSL) c_int {
@@ -246,7 +262,11 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
     const ssl_ctrl_set_min_proto_version = 123;
     const ssl_ctrl_get_min_proto_version = 130;
     extern "kernel32" fn LoadLibraryA(name: [*:0]const u8) callconv(.winapi) ?Handle;
-    extern "kernel32" fn GetProcAddress(handle: Handle, name: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
+
+    extern "kernel32" fn GetProcAddress(
+        handle: Handle,
+        name: [*:0]const u8,
+    ) callconv(.winapi) ?*const anyopaque;
 
     const Api = struct {
         tlsClientMethod: *const fn () callconv(.c) ?*const SSL_METHOD,
@@ -256,7 +276,12 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
         ctxCtrl: *const fn (*SSL_CTX, c_int, c_long, ?*anyopaque) callconv(.c) c_long,
         ctxSetVerify: *const fn (*SSL_CTX, c_int, ?*const anyopaque) callconv(.c) void,
         ctxSetSessionIdContext: *const fn (*SSL_CTX, [*]const u8, c_uint) callconv(.c) c_int,
-        ctxLoadVerifyLocations: *const fn (*SSL_CTX, [*:0]const u8, ?[*:0]const u8) callconv(.c) c_int,
+        ctxLoadVerifyLocations: *const fn (
+            *SSL_CTX,
+            [*:0]const u8,
+            ?[*:0]const u8,
+        ) callconv(.c) c_int,
+
         ctxUseCertificate: *const fn (*SSL_CTX, [*:0]const u8) callconv(.c) c_int,
         ctxUsePrivateKey: *const fn (*SSL_CTX, [*:0]const u8, c_int) callconv(.c) c_int,
         ctxCheckPrivateKey: *const fn (*SSL_CTX) callconv(.c) c_int,
@@ -286,45 +311,103 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
     var state: std.atomic.Value(u8) = .init(0);
 
     pub fn load() !void {
-        while (true) switch (state.load(.acquire)) {
-            2 => return,
-            1 => std.atomic.spinLoopHint(),
-            0 => if (state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) break,
-            else => unreachable,
-        };
+        while (true) {
+            switch (state.load(.acquire)) {
+                2 => return,
+                1 => std.atomic.spinLoopHint(),
+                0 => if (state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) break,
+                else => unreachable,
+            }
+        }
+
         errdefer state.store(0, .release);
+
         const ssl_handle = try openFirst(&.{
             "libssl-3-x64.dll",
             "libssl-3-arm64.dll",
             "libssl-3.dll",
         });
+
         const crypto_handle = try openFirst(&.{
             "libcrypto-3-x64.dll",
             "libcrypto-3-arm64.dll",
             "libcrypto-3.dll",
         });
+
         instance = .{
-            .tlsClientMethod = try lookup(ssl_handle, @TypeOf(instance.tlsClientMethod), "TLS_client_method"),
-            .tlsServerMethod = try lookup(ssl_handle, @TypeOf(instance.tlsServerMethod), "TLS_server_method"),
+            .tlsClientMethod = try lookup(
+                ssl_handle,
+                @TypeOf(instance.tlsClientMethod),
+                "TLS_client_method",
+            ),
+            .tlsServerMethod = try lookup(
+                ssl_handle,
+                @TypeOf(instance.tlsServerMethod),
+                "TLS_server_method",
+            ),
             .ctxNew = try lookup(ssl_handle, @TypeOf(instance.ctxNew), "SSL_CTX_new"),
             .ctxFree = try lookup(ssl_handle, @TypeOf(instance.ctxFree), "SSL_CTX_free"),
             .ctxCtrl = try lookup(ssl_handle, @TypeOf(instance.ctxCtrl), "SSL_CTX_ctrl"),
-            .ctxSetVerify = try lookup(ssl_handle, @TypeOf(instance.ctxSetVerify), "SSL_CTX_set_verify"),
-            .ctxSetSessionIdContext = try lookup(ssl_handle, @TypeOf(instance.ctxSetSessionIdContext), "SSL_CTX_set_session_id_context"),
-            .ctxLoadVerifyLocations = try lookup(ssl_handle, @TypeOf(instance.ctxLoadVerifyLocations), "SSL_CTX_load_verify_locations"),
-            .ctxUseCertificate = try lookup(ssl_handle, @TypeOf(instance.ctxUseCertificate), "SSL_CTX_use_certificate_chain_file"),
-            .ctxUsePrivateKey = try lookup(ssl_handle, @TypeOf(instance.ctxUsePrivateKey), "SSL_CTX_use_PrivateKey_file"),
-            .ctxCheckPrivateKey = try lookup(ssl_handle, @TypeOf(instance.ctxCheckPrivateKey), "SSL_CTX_check_private_key"),
+            .ctxSetVerify = try lookup(
+                ssl_handle,
+                @TypeOf(instance.ctxSetVerify),
+                "SSL_CTX_set_verify",
+            ),
+            .ctxSetSessionIdContext = try lookup(
+                ssl_handle,
+                @TypeOf(instance.ctxSetSessionIdContext),
+                "SSL_CTX_set_session_id_context",
+            ),
+            .ctxLoadVerifyLocations = try lookup(
+                ssl_handle,
+                @TypeOf(instance.ctxLoadVerifyLocations),
+                "SSL_CTX_load_verify_locations",
+            ),
+            .ctxUseCertificate = try lookup(
+                ssl_handle,
+                @TypeOf(instance.ctxUseCertificate),
+                "SSL_CTX_use_certificate_chain_file",
+            ),
+            .ctxUsePrivateKey = try lookup(
+                ssl_handle,
+                @TypeOf(instance.ctxUsePrivateKey),
+                "SSL_CTX_use_PrivateKey_file",
+            ),
+            .ctxCheckPrivateKey = try lookup(
+                ssl_handle,
+                @TypeOf(instance.ctxCheckPrivateKey),
+                "SSL_CTX_check_private_key",
+            ),
             .sslNew = try lookup(ssl_handle, @TypeOf(instance.sslNew), "SSL_new"),
             .sslFree = try lookup(ssl_handle, @TypeOf(instance.sslFree), "SSL_free"),
             .sslSetBio = try lookup(ssl_handle, @TypeOf(instance.sslSetBio), "SSL_set_bio"),
-            .sslSetConnectState = try lookup(ssl_handle, @TypeOf(instance.sslSetConnectState), "SSL_set_connect_state"),
-            .sslSetAcceptState = try lookup(ssl_handle, @TypeOf(instance.sslSetAcceptState), "SSL_set_accept_state"),
-            .sslGet0Param = try lookup(ssl_handle, @TypeOf(instance.sslGet0Param), "SSL_get0_param"),
-            .verifyParamSetIp = try lookup(crypto_handle, @TypeOf(instance.verifyParamSetIp), "X509_VERIFY_PARAM_set1_ip_asc"),
+            .sslSetConnectState = try lookup(
+                ssl_handle,
+                @TypeOf(instance.sslSetConnectState),
+                "SSL_set_connect_state",
+            ),
+            .sslSetAcceptState = try lookup(
+                ssl_handle,
+                @TypeOf(instance.sslSetAcceptState),
+                "SSL_set_accept_state",
+            ),
+            .sslGet0Param = try lookup(
+                ssl_handle,
+                @TypeOf(instance.sslGet0Param),
+                "SSL_get0_param",
+            ),
+            .verifyParamSetIp = try lookup(
+                crypto_handle,
+                @TypeOf(instance.verifyParamSetIp),
+                "X509_VERIFY_PARAM_set1_ip_asc",
+            ),
             .sslSetHost = try lookup(ssl_handle, @TypeOf(instance.sslSetHost), "SSL_set1_host"),
             .sslCtrl = try lookup(ssl_handle, @TypeOf(instance.sslCtrl), "SSL_ctrl"),
-            .sslHandshake = try lookup(ssl_handle, @TypeOf(instance.sslHandshake), "SSL_do_handshake"),
+            .sslHandshake = try lookup(
+                ssl_handle,
+                @TypeOf(instance.sslHandshake),
+                "SSL_do_handshake",
+            ),
             .sslError = try lookup(ssl_handle, @TypeOf(instance.sslError), "SSL_get_error"),
             .sslRead = try lookup(ssl_handle, @TypeOf(instance.sslRead), "SSL_read"),
             .sslWrite = try lookup(ssl_handle, @TypeOf(instance.sslWrite), "SSL_write"),
@@ -336,19 +419,29 @@ const WindowsApi = if (builtin.os.tag == .windows) struct {
             .bioWrite = try lookup(crypto_handle, @TypeOf(instance.bioWrite), "BIO_write"),
             .errClear = try lookup(crypto_handle, @TypeOf(instance.errClear), "ERR_clear_error"),
         };
+
         state.store(2, .release);
     }
 
     fn openFirst(names: []const []const u8) !Handle {
         for (names) |name| {
             var buffer: [128]u8 = undefined;
-            const name_z = std.mem.printSentinel(&buffer, "{s}", .{name}, 0) catch return error.NameTooLong;
+            const name_z = std.mem.printSentinel(
+                &buffer,
+                "{s}",
+                .{name},
+                0,
+            ) catch return error.NameTooLong;
+
             if (LoadLibraryA(name_z.ptr)) |handle| return handle;
         }
+
         return error.OpenSSLNotFound;
     }
 
     fn lookup(handle: Handle, comptime T: type, name: [:0]const u8) !T {
-        return @ptrCast(@alignCast(GetProcAddress(handle, name.ptr) orelse return error.OpenSSLSymbolMissing));
+        return @ptrCast(@alignCast(
+            GetProcAddress(handle, name.ptr) orelse return error.OpenSSLSymbolMissing,
+        ));
     }
 } else struct {};

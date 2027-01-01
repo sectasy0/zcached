@@ -1,9 +1,13 @@
 const stdlib = @import("std");
+
 const std = struct {
     pub const testing = stdlib.testing;
     pub const array_list = stdlib.array_list;
+
     pub const io = struct {
-        pub const fixedBufferStream = @import("../../protocol/fixed_buffer_stream.zig").fixedBufferStream;
+        pub const fixedBufferStream = @import(
+            "../../protocol/fixed_buffer_stream.zig",
+        ).fixedBufferStream;
     };
 };
 
@@ -14,7 +18,9 @@ const fixed_buffer_stream = @import("../../protocol/fixed_buffer_stream.zig");
 
 // Checks that a command array and its nested scalar arguments are parsed in order.
 test "ProtocolHandler handle simple command" {
-    var stream = fixed_buffer_stream.fixedBufferStream("*3\r\n$3\r\nSET\r\n$9\r\nmycounter\r\n:42\r\n");
+    var stream = fixed_buffer_stream.fixedBufferStream(
+        "*3\r\n$3\r\nSET\r\n$9\r\nmycounter\r\n:42\r\n",
+    );
 
     const reader = stream.reader();
 
@@ -228,7 +234,11 @@ test "serialize float" {
 // Ensures a payload exceeding the configured bulk limit is rejected.
 test "not serialize too large bulk" {
     serializer.MAX_BULK_LEN = 10;
-    var stream = std.io.fixedBufferStream("$80\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+
+    var stream = std.io.fixedBufferStream(
+        "$80\r\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    );
+
     const reader = stream.reader();
 
     const HandlerType = serializer.SerializerT(@TypeOf(reader));
@@ -241,7 +251,10 @@ test "not serialize too large bulk" {
 // Exercises nested map parsing across null, array, boolean, integer, and float values.
 test "serialize map with various types" {
     serializer.MAX_BULK_LEN = 0;
-    var stream = std.io.fixedBufferStream("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n%6\r\n$6\r\npimpek\r\n_\r\n$2\r\nxd\r\n*3\r\n#t\r\n#f\r\n_\r\n$7\r\nsomeint\r\n:50\r\n$9\r\nsomefloat\r\n,55.55\r\n$15\r\nsomenegativeint\r\n:-120\r\n$17\r\nsomenegativefloat\r\n,-50.123\r\n");
+
+    var stream = std.io.fixedBufferStream(
+        "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n%6\r\n$6\r\npimpek\r\n_\r\n$2\r\nxd\r\n*3\r\n#t\r\n#f\r\n_\r\n$7\r\nsomeint\r\n:50\r\n$9\r\nsomefloat\r\n,55.55\r\n$15\r\nsomenegativeint\r\n:-120\r\n$17\r\nsomenegativefloat\r\n,-50.123\r\n",
+    );
 
     const reader = stream.reader();
 
@@ -276,7 +289,10 @@ test "serialize map with various types" {
 // Exercises recursive array parsing with scalar, nested array, and map values.
 test "serialize array with various types" {
     serializer.MAX_BULK_LEN = 0;
-    var stream = std.io.fixedBufferStream("*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n*9\r\n:124\r\n:-500\r\n,55.123\r\n,-23.2\r\n#t\r\n#f\r\n_\r\n*7\r\n:124\r\n:-500\r\n,55.123\r\n,-23.2\r\n#t\r\n#f\r\n_\r\n%8\r\n$15\r\nsomenegativeint\r\n:-500\r\n$9\r\nsomefalse\r\n#f\r\n$9\r\nsomefloat\r\n,55.123\r\n$9\r\nsomearray\r\n*7\r\n:124\r\n:-500\r\n,55.123\r\n,-23.2\r\n#t\r\n#f\r\n_\r\n$7\r\nsomeint\r\n:124\r\n$17\r\nsomenegativefloat\r\n,-23.2\r\n$8\r\nsomenull\r\n_\r\n$8\r\nsometrue\r\n#t\r\n");
+
+    var stream = std.io.fixedBufferStream(
+        "*3\r\n$3\r\nSET\r\n$3\r\nfoo\r\n*9\r\n:124\r\n:-500\r\n,55.123\r\n,-23.2\r\n#t\r\n#f\r\n_\r\n*7\r\n:124\r\n:-500\r\n,55.123\r\n,-23.2\r\n#t\r\n#f\r\n_\r\n%8\r\n$15\r\nsomenegativeint\r\n:-500\r\n$9\r\nsomefalse\r\n#f\r\n$9\r\nsomefloat\r\n,55.123\r\n$9\r\nsomearray\r\n*7\r\n:124\r\n:-500\r\n,55.123\r\n,-23.2\r\n#t\r\n#f\r\n_\r\n$7\r\nsomeint\r\n:124\r\n$17\r\nsomenegativefloat\r\n,-23.2\r\n$8\r\nsomenull\r\n_\r\n$8\r\nsometrue\r\n#t\r\n",
+    );
 
     const reader = stream.reader();
 
@@ -303,7 +319,10 @@ test "serialize array with various types" {
     try array.append(fbool);
     try array.append(vnull);
 
-    var second_array = try std.array_list.Managed(types.ZType).initCapacity(std.testing.allocator, 7);
+    var second_array = try std.array_list.Managed(types.ZType).initCapacity(
+        std.testing.allocator,
+        7,
+    );
     defer second_array.deinit();
 
     try second_array.append(int);
@@ -344,12 +363,17 @@ test "nested array headers do not reserve memory for items that are missing" {
     const header = stdlib.fmt.comptimePrint("*{d}\r\n", .{count});
     var input: stdlib.array_list.Managed(u8) = .init(allocator);
     defer input.deinit();
-    for (0..serializer.MAX_DEPTH) |_| try input.appendSlice(header);
+
+    for (0..serializer.MAX_DEPTH) |_| {
+        try input.appendSlice(header);
+    }
+
     try input.appendNTimes('x', count);
 
     var stream = fixed_buffer_stream.fixedBufferStream(input.items);
     var parser = try serializer.SerializerT(@TypeOf(stream.reader())).init(allocator);
     defer parser.deinit();
+
     try stdlib.testing.expectError(error.Unprocessable, parser.process(stream.reader()));
     try stdlib.testing.expect(parser.arena.queryCapacity() < 4 * 1024 * 1024);
 }

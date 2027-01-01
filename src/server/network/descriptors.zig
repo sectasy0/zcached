@@ -1,10 +1,12 @@
 //! Matches the process's open-file limit to the configured number of clients.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const Logger = @import("../logger.zig");
 
 /// Files the server itself may hold: listener, persistence, logs, and standard streams.
 const process_files = 64;
+
 /// Files each worker's event loop holds.
 const worker_files = 8;
 
@@ -17,10 +19,13 @@ pub fn reserve(logger: *Logger, max_clients: usize, workers: usize) void {
         logger.warn("# failed to read the open-file limit: {s}", .{@errorName(err)});
         return;
     };
-    if (available < needed) logger.warn(
-        "# open-file limit {d} is too low for max_clients={d}; about {d} files are needed, so some clients may have to wait",
-        .{ available, max_clients, needed },
-    );
+
+    if (available < needed) {
+        logger.warn(
+            "# open-file limit {d} is too low for max_clients={d}; about {d} files are needed, so some clients may have to wait",
+            .{ available, max_clients, needed },
+        );
+    }
 }
 
 /// Returns the soft limit after trying to raise it to `needed`.
@@ -34,8 +39,11 @@ fn raise(needed: usize) !usize {
         var raised = limit;
         raised.cur = @min(target, limit.max);
         if (raised.cur <= limit.cur) continue;
+
         std.posix.setrlimit(.NOFILE, raised) catch continue;
+
         return @intCast(raised.cur);
     }
+
     return @intCast(limit.cur);
 }

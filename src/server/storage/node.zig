@@ -14,6 +14,7 @@ expired_at: i64,
 key_len: u32,
 info: packed struct(u32) {
     kind: Kind,
+
     /// Length of a string value stored behind the key.
     value_len: u29 = 0,
 },
@@ -22,11 +23,14 @@ const Kind = enum(u3) {
     /// Strings stored behind the key. They have no payload.
     str,
     sstr,
+
     /// Strings with an allocation of their own. The payload is a `Long`.
     long_str,
     long_sstr,
+
     /// The payload is an `i64`.
     int,
+
     /// Every other type. The payload is a `ZType`.
     other,
 };
@@ -37,6 +41,7 @@ pub const min_shared = 16 * 1024;
 
 const Long = struct {
     text: []u8,
+
     /// One reference for the map and one for each reply that is sending the text.
     /// They are taken with the shard lock held, so the text may change under the
     /// exclusive lock while the map has the only one.
@@ -44,6 +49,7 @@ const Long = struct {
 };
 
 const alignment: std.mem.Alignment = .@"8";
+
 /// Longer strings get their own allocation, so that only whole pages are rounded up
 /// and replies can share them.
 const max_short = min_shared - 1;
@@ -54,50 +60,74 @@ comptime {
 }
 
 /// Copies `stored_key` and `stored_value` into a new node.
-pub fn create(allocator: std.mem.Allocator, stored_key: []const u8, stored_value: types.ZType, expired_at: i64) !*Node {
+pub fn create(
+    allocator: std.mem.Allocator,
+    stored_key: []const u8,
+    stored_value: types.ZType,
+    expired_at: i64,
+) !*Node {
     const key_len = std.math.cast(u32, stored_key.len) orelse return error.OutOfMemory;
+
     const kind: Kind = switch (stored_value) {
         .str => |text| if (isShort(stored_key.len, text.len)) .str else .long_str,
         .sstr => |text| if (isShort(stored_key.len, text.len)) .sstr else .long_sstr,
         .int => .int,
         else => .other,
     };
+
     const text: []const u8 = switch (stored_value) {
         .str, .sstr => |bytes| bytes,
         else => "",
     };
+
     const value_len: u29 = switch (kind) {
         .str, .sstr => @intCast(text.len),
         else => 0,
     };
 
-    const bytes = try allocator.alignedAlloc(u8, alignment, sizeFor(kind, stored_key.len, value_len));
+    const bytes = try allocator.alignedAlloc(
+        u8,
+        alignment,
+        sizeFor(kind, stored_key.len, value_len),
+    );
     errdefer allocator.free(bytes);
 
     const self: *Node = @ptrCast(bytes.ptr);
-    self.* = .{ .expired_at = expired_at, .key_len = key_len, .info = .{ .kind = kind, .value_len = value_len } };
+    self.* = .{
+        .expired_at = expired_at,
+        .key_len = key_len,
+        .info = .{ .kind = kind, .value_len = value_len },
+    };
+
     switch (kind) {
         .str, .sstr => @memcpy(self.shortText(), text),
         .long_str, .long_sstr => self.payload(Long).* = .{ .text = try allocator.dupe(u8, text) },
         .int => self.payload(i64).* = stored_value.int,
         .other => self.payload(types.ZType).* = try types.ztype_copy(stored_value, allocator),
     }
+
     @memcpy(@constCast(self.key()), stored_key);
+
     return self;
 }
 
 /// Gives up the map's reference. Frees the node unless a reply is still sending its value.
 pub fn destroy(self: *Node, allocator: std.mem.Allocator) void {
-    if (self.unshare()) self.free(allocator);
+    if (self.unshare()) {
+        self.free(allocator);
+    }
 }
 
 /// Keeps the node and its value until `unshare`, even if it leaves the map. The caller
 /// holds the shard lock. Returns null if the value should be copied instead.
 pub fn share(self: *Node) ?[]const u8 {
     if (self.info.kind != .long_str) return null;
+
     const long = self.payload(Long);
     if (long.text.len < min_shared) return null;
+
     _ = long.references.fetchAdd(1, .monotonic);
+
     return long.text;
 }
 
@@ -117,6 +147,7 @@ pub fn free(self: *Node, allocator: std.mem.Allocator) void {
         .other => types.ztype_free(self.payload(types.ZType), allocator),
         .str, .sstr, .int => {},
     }
+
     const bytes: [*]align(alignment.toByteUnits()) u8 = @ptrCast(@alignCast(self));
     allocator.free(bytes[0..sizeFor(self.info.kind, self.key_len, self.info.value_len)]);
 }
@@ -144,7 +175,9 @@ pub fn overwrite(self: *Node, new: types.ZType) bool {
     const incoming = switch (new) {
         .int => |number| {
             if (self.info.kind != .int) return false;
+
             self.payload(i64).* = number;
+
             return true;
         },
         .str, .sstr => |text| text,
@@ -157,14 +190,17 @@ pub fn overwrite(self: *Node, new: types.ZType) bool {
         .long_str, .long_sstr => |kind| text: {
             const long = self.payload(Long);
             if ((kind == .long_sstr) != simple or long.references.load(.acquire) != 1) return false;
+
             break :text long.text;
         },
         .int, .other => return false,
     };
+
     if (stored.len != incoming.len) return false;
 
     // The new value may be the stored one.
     @memmove(stored, incoming);
+
     return true;
 }
 
@@ -176,7 +212,9 @@ pub fn isExpired(self: *const Node, now: i64) bool {
 /// its own. The shard allocator rounds sizes up to powers of two.
 fn isShort(key_len: usize, text_len: usize) bool {
     if (text_len > max_short or key_len > max_short) return false;
+
     const together = blockSize(sizeFor(.str, key_len, text_len));
+
     return together <= blockSize(sizeFor(.long_str, key_len, 0)) + blockSize(text_len);
 }
 

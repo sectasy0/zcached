@@ -1,4 +1,5 @@
 //! Uncancelable synchronization primitives bound to the current runtime I/O.
+
 const Io = @import("runtime_io");
 const std = @import("std");
 
@@ -6,6 +7,7 @@ const std = @import("std");
 pub const Mutex = struct {
     /// Standard-library lock state; keep it paired with this wrapper.
     inner: std.Io.Mutex = .init,
+
     /// Callers waiting in `lockUrgent`.
     urgent: std.atomic.Value(u32) = .init(0),
 
@@ -16,13 +18,18 @@ pub const Mutex = struct {
     /// are much shorter than suspending and waking a fiber on another thread, so
     /// this retries for a few microseconds first.
     pub fn lock(self: *Mutex) void {
-        while (self.urgent.load(.monotonic) != 0) Io.sleepNanoseconds(20 * std.time.ns_per_us);
+        while (self.urgent.load(.monotonic) != 0) {
+            Io.sleepNanoseconds(20 * std.time.ns_per_us);
+        }
+
         for (0..spins) |_| {
             if (self.inner.state.load(.monotonic) == .unlocked and self.inner.tryLock()) {
                 return;
             }
+
             std.atomic.spinLoopHint();
         }
+
         self.inner.lockUncancelable(Io.get());
     }
 
@@ -33,6 +40,7 @@ pub const Mutex = struct {
     pub fn lockUrgent(self: *Mutex) void {
         _ = self.urgent.fetchAdd(1, .monotonic);
         defer _ = self.urgent.fetchSub(1, .monotonic);
+
         self.inner.lockUncancelable(Io.get());
     }
 
@@ -48,15 +56,19 @@ pub const Mutex = struct {
 /// not guarantee an order among callers that wait.
 pub const RwLock = struct {
     state: std.atomic.Value(u32) = .init(0),
+
     /// Changes when sleepers should look at the lock again.
     epoch: std.atomic.Value(u32) = .init(0),
 
     /// Held exclusively.
     const writer: u32 = 1 << 31;
+
     /// A running writer waits for the readers to leave. New readers give way for a while.
     const pending: u32 = 1 << 30;
+
     /// Somebody sleeps until the lock is free.
     const sleepers: u32 = 1 << 29;
+
     /// Number of readers.
     const readers: u32 = sleepers - 1;
 
@@ -106,6 +118,7 @@ pub const RwLock = struct {
                     std.atomic.spinLoopHint();
                 }
             }
+
             // The waiting writer may not be running.
             blockers = writer;
             self.sleepWhile(writer);
@@ -126,10 +139,12 @@ pub const RwLock = struct {
 
     fn sleepWhile(self: *RwLock, blockers: u32) void {
         const epoch = self.epoch.load(.acquire);
+
         // Whoever releases the lock after this changes the epoch.
         if (self.state.fetchOr(sleepers, .acq_rel) & blockers == 0) {
             return;
         }
+
         Io.get().futexWaitUncancelable(u32, &self.epoch.raw, epoch);
     }
 
@@ -143,7 +158,9 @@ pub const RwLock = struct {
     /// Releases one shared acquisition.
     pub fn unlockShared(self: *RwLock) void {
         const state = self.state.fetchSub(1, .acq_rel);
-        if (state & readers == 1 and state & sleepers != 0) self.wake();
+        if (state & readers == 1 and state & sleepers != 0) {
+            self.wake();
+        }
     }
 
     fn wake(self: *RwLock) void {

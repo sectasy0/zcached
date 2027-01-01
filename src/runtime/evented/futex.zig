@@ -11,13 +11,16 @@ pub fn Table(comptime Backend: type, comptime Fiber: type) type {
         pub const Waiter = struct {
             sleeper: union(enum) {
                 fiber: struct { backend: *Backend, fiber: *Fiber },
+
                 /// The thread blocks while this word, private to the wait, is zero.
                 /// It is accessed atomically.
                 thread: u32,
             },
+
             address: *const u32,
             previous: ?*Waiter = null,
             next: ?*Waiter = null,
+
             /// Cleared by whoever takes the waiter out of its bucket.
             linked: bool = false,
         };
@@ -35,14 +38,30 @@ pub fn Table(comptime Backend: type, comptime Fiber: type) type {
                 waiter.previous = self.tail;
                 waiter.next = null;
                 waiter.linked = true;
-                if (self.tail) |tail| tail.next = waiter else self.head = waiter;
+
+                if (self.tail) |tail| {
+                    tail.next = waiter;
+                } else {
+                    self.head = waiter;
+                }
+
                 self.tail = waiter;
             }
 
             /// Caller holds the bucket mutex.
             pub fn remove(self: *Bucket, waiter: *Waiter) void {
-                if (waiter.previous) |previous| previous.next = waiter.next else self.head = waiter.next;
-                if (waiter.next) |next| next.previous = waiter.previous else self.tail = waiter.previous;
+                if (waiter.previous) |previous| {
+                    previous.next = waiter.next;
+                } else {
+                    self.head = waiter.next;
+                }
+
+                if (waiter.next) |next| {
+                    next.previous = waiter.previous;
+                } else {
+                    self.tail = waiter.previous;
+                }
+
                 waiter.linked = false;
             }
         };

@@ -2,6 +2,7 @@
 
 /// Loopback address used when a tool is not given a host override.
 pub const HOST = "127.0.0.1";
+
 /// Default TCP port on which the local zcached server listens.
 pub const PORT = 7556;
 

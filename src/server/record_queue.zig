@@ -26,15 +26,24 @@ comptime {
 
 /// Taken from the system, so that it is zero and unused parts take no memory.
 buffer: []align(std.heap.page_size_min) u8,
+
 /// End of the reserved space.
 tail: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
+
 /// Start of the next record to read. Only the consumer changes it.
 head: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(0),
 
 /// `capacity` is a power of two and at least the size of a page.
 pub fn init(capacity: usize) !RecordQueue {
     assert(std.math.isPowerOfTwo(capacity));
-    return .{ .buffer = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), capacity) };
+
+    return .{
+        .buffer = try std.heap.page_allocator.alignedAlloc(
+            u8,
+            .fromByteUnits(std.heap.page_size_min),
+            capacity,
+        ),
+    };
 }
 
 pub fn deinit(self: *RecordQueue) void {
@@ -51,20 +60,26 @@ pub fn push(self: *RecordQueue, record: []const u8, limit: usize) ?u64 {
     while (true) {
         // The consumer has finished reading everything before `head`.
         const head = self.head.load(.acquire);
+
         // `start` may be older than `head`; the exchange fails then.
         if ((start -| head) + size > usable) return null;
+
         start = self.tail.cmpxchgWeak(start, start + size, .monotonic, .monotonic) orelse break;
     }
 
     self.copyIn(start + @sizeOf(Header), record);
+
     // Text followed by parts of an older mark could look like a complete record later.
     const text_end = start + @sizeOf(Header) + record.len;
     @memset(self.buffer[self.offsetOf(text_end)..][0..@intCast(start + size - text_end)], 0);
+
     const header = self.headerAt(start);
     header.length = record.len;
+
     // Sequentially consistent, so that a producer that sees the consumer awake afterwards
     // knows that its record will be found.
     header.mark.store(complete | start, .seq_cst);
+
     return start + size;
 }
 
@@ -91,10 +106,13 @@ pub fn drain(self: *RecordQueue, output: *std.array_list.Managed(u8)) usize {
 
         const length: usize = @intCast(header.length);
         if (output.unusedCapacitySlice().len < length) break;
+
         self.copyOut(head + @sizeOf(Header), output.addManyAsSliceAssumeCapacity(length));
         head += @sizeOf(Header) + std.mem.alignForward(usize, length, @sizeOf(Header));
     }
+
     self.head.store(head, .release);
+
     return count;
 }
 

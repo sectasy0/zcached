@@ -1,6 +1,7 @@
 //! Protocol value types and helpers for copying and releasing nested values.
 
 const std = @import("std");
+
 /// Set implementations available to protocol data structures.
 pub const sets = @import("set.zig");
 
@@ -8,25 +9,35 @@ pub const sets = @import("set.zig");
 pub const ZType = union(enum) {
     /// Bulk string bytes, borrowed or owned according to the containing value's lifetime.
     str: []const u8,
+
     // sstring (simple string) is rather response format than data
     /// Simple-string bytes, used for protocol responses.
     sstr: []const u8,
+
     /// Signed integer value.
     int: i64,
+
     /// Floating-point value.
     float: f64,
+
     /// String-keyed collection of recursively typed values.
     map: Map,
+
     /// Boolean value.
     bool: bool,
+
     /// Ordered sequence of recursively typed values.
     array: Array,
+
     /// Insertion-ordered collection of unique values.
     set: Set,
+
     /// Collection of unique values with unspecified iteration order.
     uset: USet,
+
     /// Protocol null value, represented without payload.
     null: void,
+
     // ClientError only for compatibility with ProtocolHandler
     // and it will not be stored in Memory but will be returned
     /// Client error payload retained for handler compatibility, not storage.
@@ -34,11 +45,13 @@ pub const ZType = union(enum) {
 
     /// Managed list type used by the array variant.
     pub const Array = std.array_list.Managed(ZType);
+
     /// Insertion-ordered, string-keyed map type used by the map variant.
     pub const Map = @import("map.zig").Map;
 
     /// Ordered set type used by the set variant.
     pub const Set = sets.Set(ZType);
+
     /// Unordered set type used by the uset variant.
     pub const USet = sets.SetUnordered(ZType);
 };
@@ -86,6 +99,7 @@ pub fn ztype_copy(value: ZType, allocator: std.mem.Allocator) anyerror!ZType {
                     allocator,
                 );
                 errdefer allocator.free(zkey.str);
+
                 var zvalue = try ztype_copy(entry.value_ptr.*, allocator);
                 errdefer ztype_free(&zvalue, allocator);
 
@@ -108,6 +122,7 @@ pub fn ztype_copy(value: ZType, allocator: std.mem.Allocator) anyerror!ZType {
                     allocator,
                 );
                 errdefer ztype_free(&copied, allocator);
+
                 try result.insert(copied);
             }
 
@@ -127,6 +142,7 @@ pub fn ztype_copy(value: ZType, allocator: std.mem.Allocator) anyerror!ZType {
                     allocator,
                 );
                 errdefer ztype_free(&copied, allocator);
+
                 try result.insert(copied);
             }
 
@@ -146,10 +162,12 @@ pub fn ztype_free(value: *ZType, allocator: std.mem.Allocator) void {
         .array => |array| {
             defer array.deinit();
 
-            for (value.array.items) |item| ztype_free(
-                @constCast(&item),
-                allocator,
-            );
+            for (value.array.items) |item| {
+                ztype_free(
+                    @constCast(&item),
+                    allocator,
+                );
+            }
         },
         .map => |v| {
             defer value.map.deinit();
@@ -173,6 +191,7 @@ pub fn ztype_free(value: *ZType, allocator: std.mem.Allocator) void {
                     .uset => item,
                     else => @compileError("not supported tag"),
                 };
+
                 ztype_free(
                     value_ptr,
                     allocator,

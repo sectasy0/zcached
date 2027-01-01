@@ -1,7 +1,11 @@
 const std = @import("std");
 const Deserializer = @import("../../protocol/deserializer.zig").Deserializer;
 const fixed_buffer_stream = @import("../../protocol/fixed_buffer_stream.zig");
-const Serializer = @import("../../protocol/serializer.zig").SerializerT(fixed_buffer_stream.FixedBufferStream.Reader);
+
+const Serializer = @import("../../protocol/serializer.zig").SerializerT(
+    fixed_buffer_stream.FixedBufferStream.Reader,
+);
+
 const types = @import("../../protocol/types.zig");
 
 test "wire protocol conformance request command vector" {
@@ -37,6 +41,7 @@ test "wire protocol conformance rejects incorrect bulk lengths and LF-only lines
         var stream = fixed_buffer_stream.fixedBufferStream(wire);
         var parser = try Serializer.init(std.testing.allocator);
         defer parser.deinit();
+
         try std.testing.expectEqual(error.Unprocessable, parser.process(stream.reader()));
     }
 }
@@ -53,6 +58,7 @@ test "wire protocol conformance response vectors" {
 
     var encoder = Deserializer.init(std.testing.allocator);
     defer encoder.deinit();
+
     for (vectors) |vector| {
         encoder.reset();
         try std.testing.expectEqualStrings(vector.wire, try encoder.process(vector.value));

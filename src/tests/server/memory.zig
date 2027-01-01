@@ -18,8 +18,12 @@ fn keyForShard(fabric: *Fabric, index: usize, buffer: []u8) ![]const u8 {
 }
 
 test "fabric routes to independently owned heaps and aggregates all shards" {
-    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 3, .default_capacity = 8 });
+    var fabric = try Fabric.init(
+        std.testing.allocator,
+        .{ .shard_count = 3, .default_capacity = 8 },
+    );
     defer fabric.deinit();
+
     for (fabric.shards, 0..) |*shard, index| {
         var buffer: [64]u8 = undefined;
         const key = try keyForShard(&fabric, index, &buffer);
@@ -27,25 +31,39 @@ test "fabric routes to independently owned heaps and aggregates all shards" {
         try std.testing.expectEqual(@as(u32, 1), shard.map.count());
         try std.testing.expectEqual(@as(usize, 5), try fabric.valueSize(key));
         try std.testing.expectEqual(@as(*anyopaque, @ptrCast(shard)), shard.map.allocator.ptr);
-        if (index > 0) try std.testing.expect(shard.map.allocator.ptr != fabric.shards[0].map.allocator.ptr);
+
+        if (index > 0) {
+            try std.testing.expect(shard.map.allocator.ptr != fabric.shards[0].map.allocator.ptr);
+        }
     }
+
     try std.testing.expectEqual(@as(usize, 3), fabric.size());
+
     var keys = try fabric.keysCopy(std.testing.allocator);
     defer {
-        for (keys.items) |*key| types.ztype_free(key, std.testing.allocator);
+        for (keys.items) |*key| {
+            types.ztype_free(key, std.testing.allocator);
+        }
+
         keys.deinit();
     }
+
     {
         var iter = fabric.iterator();
         defer iter.deinit();
+
         try std.testing.expectEqual(@as(usize, 3), iter.count());
         _ = iter.next();
     }
+
     const used = fabric.memoryUsed();
     fabric.flush();
     try std.testing.expectEqual(@as(usize, 0), fabric.size());
     try std.testing.expect(fabric.memoryUsed() < used);
-    for (keys.items) |key| try std.testing.expectError(error.NotFound, fabric.get(key.str));
+
+    for (keys.items) |key| {
+        try std.testing.expectError(error.NotFound, fabric.get(key.str));
+    }
 }
 
 test "shard allocator pool reuses buddy blocks and falls back to debug heap" {
@@ -90,6 +108,7 @@ test "shard allocator pool grows by configured chunks" {
     allocator.free(first);
     allocator.free(second);
     try std.testing.expectEqual(@as(usize, 256), shard.pool.total_capacity);
+
     const cooldown = @as(i96, @intCast(shard.pool.shrink_interval_ns));
     shard.pool.maybeShrink(shard.pool.last_growth_ns + cooldown - 1);
     try std.testing.expectEqual(@as(usize, 256), shard.pool.total_capacity);
@@ -111,15 +130,28 @@ test "pool aligns large chunks when backing allocator limits alignment" {
         fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (alignment.toByteUnits() > 64 * 1024) return null;
+
             return self.backing.rawAlloc(len, alignment, ra);
         }
 
-        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        fn resize(
+            ctx: *anyopaque,
+            memory: []u8,
+            alignment: std.mem.Alignment,
+            len: usize,
+            ra: usize,
+        ) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             return self.backing.rawResize(memory, alignment, len, ra);
         }
 
-        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        fn remap(
+            ctx: *anyopaque,
+            memory: []u8,
+            alignment: std.mem.Alignment,
+            len: usize,
+            ra: usize,
+        ) ?[*]u8 {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             return self.backing.rawRemap(memory, alignment, len, ra);
         }
@@ -131,9 +163,19 @@ test "pool aligns large chunks when backing allocator limits alignment" {
     };
 
     var limited: LimitedAlignmentAllocator = .{ .backing = std.testing.allocator };
-    var pool = try PoolAllocator.init(.{ .ptr = &limited, .vtable = &LimitedAlignmentAllocator.vtable }, 64, 512 * 1024, false, 0, 0, 0);
+    var pool = try PoolAllocator.init(
+        .{ .ptr = &limited, .vtable = &LimitedAlignmentAllocator.vtable },
+        64,
+        512 * 1024,
+        false,
+        0,
+        0,
+        0,
+    );
     defer pool.deinit();
+
     pool.max_chunk_alignment = 64 * 1024;
+
     const allocator = pool.allocator();
 
     const first = try allocator.alignedAlloc(u8, .fromByteUnits(128 * 1024), 128 * 1024);
@@ -155,13 +197,24 @@ test "pool aligns large chunks when backing allocator limits alignment" {
 
     const bytes = try std.testing.allocator.alloc(u8, 3 * 1024 * 1024);
     defer std.testing.allocator.free(bytes);
+
     const base = std.mem.alignForward(usize, @intFromPtr(bytes.ptr), 512 * 1024) + 64 * 1024;
     const backing_memory: [*]u8 = @ptrFromInt(base);
     var fixed = std.heap.FixedBufferAllocator.init(backing_memory[0 .. 2 * 1024 * 1024]);
     var fixed_limited: LimitedAlignmentAllocator = .{ .backing = fixed.allocator() };
-    var fixed_pool = try PoolAllocator.init(.{ .ptr = &fixed_limited, .vtable = &LimitedAlignmentAllocator.vtable }, 64, 512 * 1024, false, 0, 0, 0);
+    var fixed_pool = try PoolAllocator.init(
+        .{ .ptr = &fixed_limited, .vtable = &LimitedAlignmentAllocator.vtable },
+        64,
+        512 * 1024,
+        false,
+        0,
+        0,
+        0,
+    );
     defer fixed_pool.deinit();
+
     fixed_pool.max_chunk_alignment = 64 * 1024;
+
     const fixed_allocator = fixed_pool.allocator();
     const aligned = try fixed_allocator.alloc(u8, 512 * 1024);
     try std.testing.expect(fixed_pool.contains(aligned.ptr));
@@ -172,27 +225,45 @@ test "pool aligns large chunks when backing allocator limits alignment" {
 
 test "fabric copy and rename preserve ownership within and across shards" {
     for ([_]usize{ 1, 3 }) |shard_count| {
-        var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = shard_count, .default_capacity = 0 });
+        var fabric = try Fabric.init(
+            std.testing.allocator,
+            .{ .shard_count = shard_count, .default_capacity = 0 },
+        );
         defer fabric.deinit();
+
         var source_buffer: [64]u8 = undefined;
         var destination_buffer: [64]u8 = undefined;
         const source = try keyForShard(&fabric, 0, &source_buffer);
-        const destination = if (shard_count == 1) "destination" else try keyForShard(&fabric, 1, &destination_buffer);
+
+        const destination = if (shard_count == 1)
+            "destination"
+        else
+            try keyForShard(&fabric, 1, &destination_buffer);
+
         var array = try helper.setup_array(std.testing.allocator);
         defer array.deinit();
+
         try fabric.put(source, .{ .array = array });
         try fabric.put(destination, .{ .str = "previous destination" });
         try std.testing.expectError(error.BusyKey, fabric.copy(source, destination, false));
         try fabric.copy(source, destination, true);
-        try std.testing.expect((try fabric.get(source)).array.items.ptr != (try fabric.get(destination)).array.items.ptr);
+
+        try std.testing.expect(
+            (try fabric.get(
+                source,
+            )).array.items.ptr != (try fabric.get(destination)).array.items.ptr,
+        );
+
         try fabric.rename(source, source);
         try fabric.copy(source, source, true);
         try std.testing.expectError(error.BusyKey, fabric.copy(source, source, false));
         try fabric.rename(source, destination);
         try std.testing.expectError(error.NotFound, fabric.get(source));
         try std.testing.expectEqual(@as(usize, 1), fabric.size());
+
         var copied = try fabric.getCopy(destination, std.testing.allocator);
         defer types.ztype_free(&copied, std.testing.allocator);
+
         fabric.flush();
         try helper.expectEqualZTypes(.{ .array = array }, copied);
     }
@@ -201,16 +272,38 @@ test "fabric copy and rename preserve ownership within and across shards" {
 test "memory accepts legacy and section limits and rejects invalid shard settings" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     fixture.config.max_memory = 1;
     try fixture.create_memory();
-    try std.testing.expectError(error.MemoryLimitExceeded, fixture.memory.?.put("blocked", .{ .int = 1 }));
+
+    try std.testing.expectError(
+        error.MemoryLimitExceeded,
+        fixture.memory.?.put("blocked", .{ .int = 1 }),
+    );
+
     fixture.config.memory.limit = std.math.maxInt(usize);
     try fixture.create_memory();
     try fixture.memory.?.put("allowed", .{ .int = 1 });
-    try std.testing.expectError(error.InvalidShardCount, Fabric.init(std.testing.allocator, .{ .shard_count = 0 }));
-    try std.testing.expectError(error.InvalidCapacity, Fabric.init(std.testing.allocator, .{ .default_capacity = std.math.maxInt(u32) }));
-    try std.testing.expectError(error.InvalidPoolCapacity, Fabric.init(std.testing.allocator, .{ .allocator_pool_size = 513 * 1024 }));
-    try std.testing.expectError(error.InvalidPoolCapacity, Fabric.init(std.testing.allocator, .{ .pool_growth_chunk = 513 * 1024 }));
+
+    try std.testing.expectError(
+        error.InvalidShardCount,
+        Fabric.init(std.testing.allocator, .{ .shard_count = 0 }),
+    );
+
+    try std.testing.expectError(
+        error.InvalidCapacity,
+        Fabric.init(std.testing.allocator, .{ .default_capacity = std.math.maxInt(u32) }),
+    );
+
+    try std.testing.expectError(
+        error.InvalidPoolCapacity,
+        Fabric.init(std.testing.allocator, .{ .allocator_pool_size = 513 * 1024 }),
+    );
+
+    try std.testing.expectError(
+        error.InvalidPoolCapacity,
+        Fabric.init(std.testing.allocator, .{ .pool_growth_chunk = 513 * 1024 }),
+    );
 }
 
 fn initializeReservedShards(allocator: std.mem.Allocator) !void {
@@ -222,6 +315,7 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
     const allocator = std.testing.allocator;
     var fabric = try Fabric.init(allocator, .{ .shard_count = 3 });
     defer fabric.deinit();
+
     var src_buf: [64]u8 = undefined;
     var dst_buf: [64]u8 = undefined;
     const source = try keyForShard(&fabric, 0, &src_buf);
@@ -235,53 +329,86 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
     try std.testing.expectError(error.NotFound, fabric.getCopy(dest, allocator));
     try std.testing.expectError(error.NotFound, fabric.valueSize(dest));
     try std.testing.expectError(error.NotFound, fabric.rename(dest, "absent"));
+
     var keys = try fabric.keys(allocator);
     defer keys.deinit();
+
     try std.testing.expectEqual(@as(usize, 1), keys.items.len);
     try std.testing.expectEqualStrings(source, keys.items[0].str);
 
     const used = fabric.memoryUsed();
     fabric.purgeExpired();
     try std.testing.expect(fabric.memoryUsed() < used);
+
     // Replace a logically absent value even before the next purge.
     try fabric.putExpiring(dest, .{ .str = "expired" }, now - 1);
     try fabric.copy(source, dest, false);
     try std.testing.expectEqualStrings("live", (try fabric.get(dest)).str);
+
     const entry = fabric.shards[2].map.get(dest).?;
     try std.testing.expectEqual(now + 60_000, entry.expired_at);
     try fabric.rename(dest, "renamed");
+
     const ren_shard = fabric.shardIndex("renamed");
-    try std.testing.expectEqual(entry.expired_at, fabric.shards[ren_shard].map.get("renamed").?.expired_at);
+    try std.testing.expectEqual(
+        entry.expired_at,
+        fabric.shards[ren_shard].map.get("renamed").?.expired_at,
+    );
 }
 
 test "fabric frees previously initialized shards when reserving another shard fails" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, initializeReservedShards, .{});
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        initializeReservedShards,
+        .{},
+    );
 }
 
 fn allocationFailureScenario(allocator: std.mem.Allocator, move: bool, same_shard: bool) !void {
-    var fabric = try Fabric.init(allocator, .{ .shard_count = if (same_shard) 1 else 3, .default_capacity = 0 });
+    var fabric = try Fabric.init(
+        allocator,
+        .{ .shard_count = if (same_shard) 1 else 3, .default_capacity = 0 },
+    );
     defer fabric.deinit();
+
     var source_buffer: [64]u8 = undefined;
     var destination_buffer: [64]u8 = undefined;
     const source = try keyForShard(&fabric, 0, &source_buffer);
-    const destination = if (same_shard) "other" else try keyForShard(&fabric, 1, &destination_buffer);
+
+    const destination = if (same_shard)
+        "other"
+    else
+        try keyForShard(&fabric, 1, &destination_buffer);
+
     // A large string forces a backing allocation even after the shard heap has warmed up.
     const payload: [8192]u8 = @splat('x');
     try fabric.put(source, .{ .str = &payload });
     try fabric.put(destination, .{ .int = 42 });
-    const result = if (move) fabric.rename(source, destination) else fabric.copy(source, destination, true);
+
+    const result = if (move)
+        fabric.rename(source, destination)
+    else
+        fabric.copy(source, destination, true);
+
     result catch |err| {
         try std.testing.expectEqualStrings(&payload, (try fabric.get(source)).str);
         try std.testing.expectEqual(@as(i64, 42), (try fabric.get(destination)).int);
+
         return err;
     };
+
     try std.testing.expectEqualStrings(&payload, (try fabric.get(destination)).str);
 }
 
 test "fabric cleans up allocation failures without losing transfer data" {
     for ([_]bool{ false, true }) |move| {
-        for ([_]bool{ false, true }) |same_shard|
-            try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationFailureScenario, .{ move, same_shard });
+        for ([_]bool{ false, true }) |same_shard| {
+            try std.testing.checkAllAllocationFailures(
+                std.testing.allocator,
+                allocationFailureScenario,
+                .{ move, same_shard },
+            );
+        }
     }
 }
 
@@ -294,6 +421,7 @@ const TransferWorker = struct {
 
     fn run(self: *TransferWorker) void {
         self.start.wait();
+
         for (0..100) |_| {
             self.fabric.copy(self.source, self.destination, true) catch |err| {
                 self.failure = err;
@@ -306,21 +434,30 @@ const TransferWorker = struct {
 test "opposite cross-shard copies coordinate concurrent shard allocators" {
     var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 3 });
     defer fabric.deinit();
+
     var left_buffer: [64]u8 = undefined;
     var right_buffer: [64]u8 = undefined;
     const left = try keyForShard(&fabric, 0, &left_buffer);
     const right = try keyForShard(&fabric, 2, &right_buffer);
     var array = try helper.setup_array(std.testing.allocator);
     defer array.deinit();
+
     try fabric.put(left, .{ .array = array });
     try fabric.put(right, .{ .array = array });
+
     var start: sync.Event = .{};
     var workers: [4]TransferWorker = undefined;
     var threads: [4]?std.Thread = @splat(null);
     defer {
         start.set();
-        for (threads) |thread| if (thread) |t| t.join();
+
+        for (threads) |thread| {
+            if (thread) |t| {
+                t.join();
+            }
+        }
     }
+
     for (&workers, 0..) |*worker, index| {
         worker.* = .{
             .fabric = &fabric,
@@ -328,14 +465,21 @@ test "opposite cross-shard copies coordinate concurrent shard allocators" {
             .source = if (index % 2 == 0) left else right,
             .destination = if (index % 2 == 0) right else left,
         };
+
         threads[index] = try std.Thread.spawn(.{}, TransferWorker.run, .{worker});
     }
+
     start.set();
+
     for (&threads) |*thread| {
         thread.*.?.join();
         thread.* = null;
     }
-    for (workers) |worker| if (worker.failure) |err| return err;
+
+    for (workers) |worker| {
+        if (worker.failure) |err| return err;
+    }
+
     try std.testing.expectEqual(@as(usize, 2), fabric.size());
     try helper.expectEqualZTypes(.{ .array = array }, try fabric.get(left));
     try helper.expectEqualZTypes(.{ .array = array }, try fabric.get(right));
@@ -344,6 +488,7 @@ test "opposite cross-shard copies coordinate concurrent shard allocators" {
 test "should get existing and not get non-existing key" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     try helper.setup_storage(&fixture.memory.?);
@@ -352,8 +497,13 @@ test "should get existing and not get non-existing key" {
     try std.testing.expectEqual(fixture.memory.?.get("foo2"), types.ZType{ .float = 123.45 });
     try std.testing.expectEqual(fixture.memory.?.get("foo3"), types.ZType{ .bool = true });
     try std.testing.expectEqual(fixture.memory.?.get("foo4"), types.ZType{ .null = {} });
+
     // we have to compare values cause it's not same place in memory
-    try std.testing.expectEqualStrings((try fixture.memory.?.get("foo5")).sstr, helper.SIMPLE_STRING);
+    try std.testing.expectEqualStrings(
+        (try fixture.memory.?.get("foo5")).sstr,
+        helper.SIMPLE_STRING,
+    );
+
     try std.testing.expectEqualStrings((try fixture.memory.?.get("bar")).str, helper.STRING);
 
     // array
@@ -380,6 +530,7 @@ test "should get existing and not get non-existing key" {
 test "should delete existing key" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     const string = "Die meisten Menschen sind nichts als Bauern auf einem Schachbrett, das von einer unbekannten Hand geführt wird.";
@@ -396,6 +547,7 @@ test "should delete existing key" {
 test "should not delete non-existing key" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     try std.testing.expectEqual(fixture.memory.?.delete("foo"), false);
@@ -404,6 +556,7 @@ test "should not delete non-existing key" {
 test "should flush storage" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     const string = "Es gibt Momente im Leben, da muss man verstehen, dass die Entscheidungen, die man trifft, nicht nur das eigene Schicksal angehen.";
@@ -421,6 +574,7 @@ test "should flush storage" {
 test "should not store error" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     const err_value: types.ZType = .{ .err = .{ .message = "random error" } };
@@ -430,6 +584,7 @@ test "should not store error" {
 test "should return error.MemoryLimitExceeded" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     var arena = std.heap.ArenaAllocator.init(fixture.allocator);
@@ -449,14 +604,20 @@ test "should return error.MemoryLimitExceeded" {
 test "memory limit rejects a single allocation that would exceed the remaining capacity" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     const memory = &fixture.memory.?;
     try memory.put("existing", .{ .str = "small" });
+
     const before = memory.memoryUsed();
     memory.fabric.limit = before + 8;
 
-    try std.testing.expectError(error.MemoryLimitExceeded, memory.put("oversized", .{ .str = "this value cannot fit" }));
+    try std.testing.expectError(
+        error.MemoryLimitExceeded,
+        memory.put("oversized", .{ .str = "this value cannot fit" }),
+    );
+
     try std.testing.expectError(error.NotFound, memory.get("oversized"));
     try std.testing.expect(memory.memoryUsed() <= memory.fabric.limit);
 }
@@ -464,6 +625,7 @@ test "memory limit rejects a single allocation that would exceed the remaining c
 test "should not return error.MemoryLimitExceed when max but deleted some" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     try fixture.create_memory();
 
     var arena = std.heap.ArenaAllocator.init(fixture.allocator);
@@ -478,6 +640,7 @@ test "should not return error.MemoryLimitExceed when max but deleted some" {
 
     fixture.memory.?.fabric.limit = fixture.memory.?.fabric.memoryUsed();
     try std.testing.expectError(error.MemoryLimitExceeded, fixture.memory.?.put("blocked", value));
+
     for (0..3) |i| {
         const key = try std.fmt.allocPrint(arena.allocator(), "key-{d}", .{i});
 
@@ -492,6 +655,7 @@ test "should not return error.MemoryLimitExceed when max but deleted some" {
 test "memory should not grow if key overriden with put" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     fixture.config.max_memory = std.math.maxInt(usize);
     try fixture.create_memory();
 
@@ -517,10 +681,12 @@ test "memory should not grow if key overriden with put" {
 test "same-length string overwrite reuses stored allocation" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     fixture.config.max_memory = std.math.maxInt(usize);
     try fixture.create_memory();
 
     try fixture.memory.?.put("key", .{ .str = "old" });
+
     const stored = (try fixture.memory.?.get("key")).str.ptr;
     const bytes_before = fixture.memory.?.fabric.memoryUsed();
 
@@ -534,10 +700,12 @@ test "same-length string overwrite reuses stored allocation" {
 test "same-length simple string overwrite reuses stored allocation" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     fixture.config.max_memory = std.math.maxInt(usize);
     try fixture.create_memory();
 
     try fixture.memory.?.put("key", .{ .sstr = "old" });
+
     const stored = (try fixture.memory.?.get("key")).sstr.ptr;
     const bytes_before = fixture.memory.?.fabric.memoryUsed();
 
@@ -551,6 +719,7 @@ test "same-length simple string overwrite reuses stored allocation" {
 test "unlimited storage supports mutations through shard allocators" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
+
     fixture.config.max_memory = 0;
     try fixture.create_memory();
 
@@ -569,6 +738,7 @@ test "unlimited storage supports mutations through shard allocators" {
 test "pool blocks never overlap and always merge back" {
     var pool = try PoolAllocator.init(std.testing.allocator, 4096, 16 * 1024, false, 1, 1, 0);
     defer pool.deinit();
+
     const allocator = pool.allocator();
     var prng = std.Random.DefaultPrng.init(7);
     const random = prng.random();
@@ -578,62 +748,106 @@ test "pool blocks never overlap and always merge back" {
         const slot = random.uintLessThan(usize, live.len);
         if (live[slot]) |bytes| {
             // Another block written over this one would change the pattern.
-            for (bytes) |byte| try std.testing.expectEqual(@as(u8, @truncate(slot)), byte);
+            for (bytes) |byte| {
+                try std.testing.expectEqual(@as(u8, @truncate(slot)), byte);
+            }
+
             allocator.free(bytes);
             live[slot] = null;
         } else {
-            const bytes = try allocator.alloc(u8, 1 + random.uintLessThan(usize, @as(usize, 1) << random.intRangeAtMost(u6, 1, 15)));
+            const bytes = try allocator.alloc(
+                u8,
+                1 + random.uintLessThan(usize, @as(usize, 1) << random.intRangeAtMost(u6, 1, 15)),
+            );
+
             @memset(bytes, @truncate(slot));
             live[slot] = bytes;
         }
     }
-    for (&live) |*slot| if (slot.*) |bytes| allocator.free(bytes);
+
+    for (&live) |*slot| {
+        if (slot.*) |bytes| {
+            allocator.free(bytes);
+        }
+    }
+
     try std.testing.expectEqual(@as(usize, 0), pool.used_capacity);
+
     // Fully merged growth chunks are releasable, and the initial one is whole again.
     pool.maybeShrink(0);
     try std.testing.expectEqual(@as(usize, 4096), pool.total_capacity);
+
     const whole = try allocator.alloc(u8, 4096);
     defer allocator.free(whole);
+
     try std.testing.expect(pool.contains(whole.ptr));
 }
 
 test "map stays correct and compact under churn" {
-    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 1, .default_capacity = 8 });
+    var fabric = try Fabric.init(
+        std.testing.allocator,
+        .{ .shard_count = 1, .default_capacity = 8 },
+    );
     defer fabric.deinit();
+
     const shard = &fabric.shards[0];
     var buffer: [32]u8 = undefined;
     const window = 500;
     for (0..20_000) |index| {
-        try fabric.put(try std.fmt.bufPrint(&buffer, "key{d}", .{index}), .{ .int = @intCast(index) });
+        try fabric.put(
+            try std.fmt.bufPrint(&buffer, "key{d}", .{index}),
+            .{ .int = @intCast(index) },
+        );
+
         if (index < window) continue;
-        try std.testing.expect(fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index - window})));
+
+        try std.testing.expect(fabric.delete(try std.fmt.bufPrint(
+            &buffer,
+            "key{d}",
+            .{index - window},
+        )));
+
         try std.testing.expect(shard.removals <= @max(shard.map.capacity() / 8, 8));
         if (index % 97 != 0) continue;
-        for (index - window + 1..index + 1) |present|
-            try std.testing.expectEqual(@as(i64, @intCast(present)), (try fabric.get(try std.fmt.bufPrint(&buffer, "key{d}", .{present}))).int);
+
+        for (index - window + 1..index + 1) |present| {
+            try std.testing.expectEqual(
+                @as(i64, @intCast(present)),
+                (try fabric.get(try std.fmt.bufPrint(&buffer, "key{d}", .{present}))).int,
+            );
+        }
     }
+
     try std.testing.expectEqual(@as(usize, window), fabric.size());
     try std.testing.expect(shard.map.capacity() <= 2048);
 
-    for (0..20_000) |index| _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
+    for (0..20_000) |index| {
+        _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
+    }
+
     try std.testing.expect(shard.map.capacity() <= 64);
 }
 
 test "shard choice and map slot use independent hashes" {
     var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 16 });
     defer fabric.deinit();
+
     var slots: std.StaticBitSet(16) = .empty;
     var buffer: [32]u8 = undefined;
     for (0..4000) |index| {
         const key = try std.fmt.bufPrint(&buffer, "key{d}", .{index});
-        if (fabric.shardIndex(key) == 0) slots.set(@intCast(fabric.shards[0].map.ctx.hash(key) % 16));
+        if (fabric.shardIndex(key) == 0) {
+            slots.set(@intCast(fabric.shards[0].map.ctx.hash(key) % 16));
+        }
     }
+
     try std.testing.expectEqual(@as(usize, 16), slots.count());
 }
 
 test "purge skips shards without due entries and finds later deadlines" {
     var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 1 });
     defer fabric.deinit();
+
     const shard = &fabric.shards[0];
     const now = Fabric.unixMillis();
     try fabric.putExpiring("soon", .{ .int = 1 }, now + 1000);
@@ -649,12 +863,17 @@ test "purge skips shards without due entries and finds later deadlines" {
 }
 
 test "a write at the memory limit reclaims expired entries" {
-    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 2, .default_capacity = 8, .limit = 256 * 1024 });
+    var fabric = try Fabric.init(
+        std.testing.allocator,
+        .{ .shard_count = 2, .default_capacity = 8, .limit = 256 * 1024 },
+    );
     defer fabric.deinit();
+
     const block: [100 * 1024]u8 = @splat('x');
     try fabric.putExpiring("a", .{ .str = &block }, Fabric.unixMillis() + 20);
     try fabric.putExpiring("b", .{ .str = &block }, Fabric.unixMillis() + 20);
     @import("runtime_io").sleepNanoseconds(40 * std.time.ns_per_ms);
+
     // No purge has run, so both expired values still occupy memory.
     try fabric.put("c", .{ .str = &block });
     try fabric.putAll(&.{ .{ .str = "d" }, .{ .str = &block } });
@@ -662,8 +881,12 @@ test "a write at the memory limit reclaims expired entries" {
 }
 
 test "every allocation failure under a limit is reported as the limit" {
-    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 2, .default_capacity = 8, .limit = 64 * 1024 });
+    var fabric = try Fabric.init(
+        std.testing.allocator,
+        .{ .shard_count = 2, .default_capacity = 8, .limit = 64 * 1024 },
+    );
     defer fabric.deinit();
+
     var buffer: [32]u8 = undefined;
     const idle = fabric.memoryUsed();
     var stored: usize = 0;
@@ -672,26 +895,39 @@ test "every allocation failure under a limit is reported as the limit" {
             try std.testing.expectEqual(error.MemoryLimitExceeded, err);
             continue;
         };
+
         stored += 1;
     }
+
     try std.testing.expect(stored > 0 and stored < 20_000);
+
     // Deleting everything returns the memory of the maps as well.
-    for (0..20_000) |index| _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
+    for (0..20_000) |index| {
+        _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
+    }
+
     try std.testing.expect(fabric.memoryUsed() == idle);
+
     const large: [40 * 1024]u8 = @splat('x');
     try fabric.put("large", .{ .str = &large });
 }
 
 test "MSET that overwrites existing keys does not enlarge their map" {
-    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 1, .default_capacity = 8 });
+    var fabric = try Fabric.init(
+        std.testing.allocator,
+        .{ .shard_count = 1, .default_capacity = 8 },
+    );
     defer fabric.deinit();
+
     var names: [1000][8]u8 = undefined;
     var entries: [2000]types.ZType = undefined;
     for (&names, 0..) |*name, index| {
         entries[index * 2] = .{ .str = try std.fmt.bufPrint(name, "key{d}", .{index}) };
         entries[index * 2 + 1] = .{ .int = @intCast(index) };
     }
+
     try fabric.putAll(&entries);
+
     const capacity = fabric.shards[0].map.capacity();
     try fabric.putAll(&entries);
     try std.testing.expectEqual(capacity, fabric.shards[0].map.capacity());

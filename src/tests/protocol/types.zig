@@ -6,18 +6,27 @@ const types = @import("../../protocol/types.zig");
 test "snapshot copying releases partial nested values on allocation failure" {
     var array = try types.ZType.Array.initCapacity(std.testing.allocator, 2);
     defer array.deinit();
+
     try array.appendSlice(&.{ .{ .str = "first" }, .{ .str = "second" } });
+
     var map = types.ZType.Map.init(std.testing.allocator);
     defer map.deinit();
+
     try map.put("nested", .{ .array = array });
     try map.put("other", .{ .str = "value" });
+
     const Case = struct {
         fn run(allocator: std.mem.Allocator, value: types.ZType) !void {
             var copied = try types.ztype_copy(value, allocator);
             defer types.ztype_free(&copied, allocator);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{types.ZType{ .map = map }});
+
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        Case.run,
+        .{types.ZType{ .map = map }},
+    );
 }
 
 // Verifies scalar copying preserves an integer value without changing its meaning.
@@ -108,10 +117,12 @@ test "test ztype_copy and ztype_free with uset" {
 test "test ztype_copy with nested structures" {
     var map = types.ZType.Map.init(std.testing.allocator);
     defer map.deinit();
+
     try map.put("nested_key", types.ZType{ .int = 99 });
 
     var array = try types.ZType.Array.initCapacity(std.testing.allocator, 1);
     defer array.deinit();
+
     try array.append(types.ZType{ .map = map });
 
     const original = types.ZType{ .array = array };
@@ -137,19 +148,32 @@ test "map keys chosen to collide under an unkeyed hash stay cheap" {
     const allocator = std.testing.allocator;
     const keys = try allocator.alloc([16]u8, count);
     defer allocator.free(keys);
+
     // These fixed bytes cancel a Wyhash constant, so the others do not affect its result.
     for (keys, 0..) |*key, index| {
         key[0..4].* = .{ 0xd1, 0x7e, 0x03, 0xe7 };
         key[8..12].* = .{ 0xdb, 0x28, 0xb4, 0xa0 };
         std.mem.writeInt(u32, key[4..8], @intCast(index), .little);
         std.mem.writeInt(u32, key[12..16], 0, .little);
-        try std.testing.expectEqual(std.hash.Wyhash.hash(0, &keys[0]), std.hash.Wyhash.hash(0, key));
+
+        try std.testing.expectEqual(
+            std.hash.Wyhash.hash(0, &keys[0]),
+            std.hash.Wyhash.hash(0, key),
+        );
     }
 
     var map = types.ZType.Map.init(allocator);
     defer map.deinit();
+
     const started = std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds();
-    for (keys) |*key| try map.put(key, .null);
+
+    for (keys) |*key| {
+        try map.put(key, .null);
+    }
+
     try std.testing.expectEqual(@as(usize, count), map.count());
-    try std.testing.expect(std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds() - started < 2000);
+
+    try std.testing.expect(
+        std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds() - started < 2000,
+    );
 }

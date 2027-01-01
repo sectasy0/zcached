@@ -6,6 +6,7 @@ const std = @import("std");
 pub const FixedBufferStream = struct {
     /// Backing storage; reads and writes use this same mutable slice.
     buffer: []u8,
+
     /// Offset of the next byte to read or write.
     pos: usize = 0,
 
@@ -17,8 +18,10 @@ pub const FixedBufferStream = struct {
         /// Reads one byte or reports that the cursor reached the buffer end.
         pub fn readByte(self: Reader) error{EndOfStream}!u8 {
             if (self.context.pos >= self.context.buffer.len) return error.EndOfStream;
+
             const byte = self.context.buffer[self.context.pos];
             self.context.pos += 1;
+
             return byte;
         }
 
@@ -27,6 +30,7 @@ pub const FixedBufferStream = struct {
             const count = @min(destination.len, self.context.buffer.len - self.context.pos);
             @memcpy(destination[0..count], self.context.buffer[self.context.pos..][0..count]);
             self.context.pos += count;
+
             return count;
         }
 
@@ -40,10 +44,17 @@ pub const FixedBufferStream = struct {
             max_size: usize,
         ) ![]u8 {
             const remainder = self.context.buffer[self.context.pos..];
-            const end = std.mem.indexOfScalar(u8, remainder, delimiter) orelse return error.EndOfStream;
+            const end = std.mem.indexOfScalar(
+                u8,
+                remainder,
+                delimiter,
+            ) orelse return error.EndOfStream;
+
             if (end > max_size) return error.StreamTooLong;
+
             const result = try allocator.dupe(u8, remainder[0..end]);
             self.context.pos += end + 1;
+
             return result;
         }
     };
@@ -76,6 +87,7 @@ pub const FixedBufferStream = struct {
         /// Copies all bytes or fails without writing when capacity is insufficient.
         pub fn writeAll(self: Writer, bytes: []const u8) error{WriteFailed}!void {
             if (bytes.len > self.context.buffer.len - self.context.pos) return error.WriteFailed;
+
             @memcpy(self.context.buffer[self.context.pos..][0..bytes.len], bytes);
             self.context.pos += bytes.len;
         }
@@ -89,6 +101,7 @@ pub const FixedBufferStream = struct {
         pub fn print(self: Writer, comptime format: []const u8, args: anytype) !void {
             const bytes = try std.fmt.allocPrint(std.heap.page_allocator, format, args);
             defer std.heap.page_allocator.free(bytes);
+
             try self.writeAll(bytes);
         }
     };

@@ -5,11 +5,26 @@ const Io = std.Io;
 const posix = std.posix;
 const Scheduler = @import("scheduler.zig");
 
-pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+pub fn connect(
+    self: anytype,
+    address: *const Io.net.IpAddress,
+    options: Io.net.IpAddress.ConnectOptions,
+) Io.net.IpAddress.ConnectError!Io.net.Socket {
     var storage: Io.Threaded.PosixAddress = undefined;
     const length = Io.Threaded.addressToPosix(address, &storage);
-    const mode_protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
-    const created = posix.system.socket(storage.any.family, @intCast(mode_protocol[0]), @intCast(mode_protocol[1]));
+
+    const mode_protocol = try Io.Threaded.posixSocketModeProtocol(
+        storage.any.family,
+        options.mode,
+        options.protocol,
+    );
+
+    const created = posix.system.socket(
+        storage.any.family,
+        @intCast(mode_protocol[0]),
+        @intCast(mode_protocol[1]),
+    );
+
     switch (posix.errno(created)) {
         .SUCCESS => {},
         .MFILE => return error.ProcessFdQuotaExceeded,
@@ -20,12 +35,18 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
         .ACCES => return error.AccessDenied,
         else => |err| return posix.unexpectedErrno(err),
     }
+
     const fd: posix.fd_t = @intCast(created);
     errdefer Io.Threaded.closeFd(fd);
+
     nonblocking(fd) catch return error.Unexpected;
 
     _ = fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
-    if (options.mode == .stream) sendImmediately(fd);
+
+    if (options.mode == .stream) {
+        sendImmediately(fd);
+    }
+
     const deadline = options.timeout.toTimestamp(self.io());
 
     var err = posix.errno(posix.system.connect(fd, &storage.any, length));
@@ -44,11 +65,27 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
             .AFNOSUPPORT => return error.AddressFamilyUnsupported,
             else => return posix.unexpectedErrno(err),
         }
-        try parkSocket(self, .{ .fd = fd, .interest = .write }, if (deadline) |timestamp| .{ .deadline = timestamp } else .none);
-        if (deadline) |timestamp| if (timestamp.durationFromNow(self.io()).raw.nanoseconds <= 0) return error.Timeout;
+
+        try parkSocket(
+            self,
+            .{ .fd = fd, .interest = .write },
+            if (deadline) |timestamp| .{ .deadline = timestamp } else .none,
+        );
+
+        if (deadline) |timestamp| {
+            if (timestamp.durationFromNow(self.io()).raw.nanoseconds <= 0) return error.Timeout;
+        }
+
         var socket_error: i32 = 0;
         var error_length: posix.socklen_t = @sizeOf(i32);
-        const result = posix.system.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&socket_error), &error_length);
+        const result = posix.system.getsockopt(
+            fd,
+            posix.SOL.SOCKET,
+            posix.SO.ERROR,
+            @ptrCast(&socket_error),
+            &error_length,
+        );
+
         if (posix.errno(result) != .SUCCESS) {
             return posix.unexpectedErrno(posix.errno(result));
         }
@@ -60,23 +97,42 @@ pub fn connect(self: anytype, address: *const Io.net.IpAddress, options: Io.net.
 /// Opens a nonblocking listener. `reuse_address` only permits rebinding while old
 /// connections linger in TIME_WAIT. Unlike the standard library it never sets
 /// `SO_REUSEPORT`, which would let a second process share the port unnoticed.
-pub fn listen(_: anytype, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ListenOptions) Io.net.IpAddress.ListenError!Io.net.Socket {
+pub fn listen(
+    _: anytype,
+    address: *const Io.net.IpAddress,
+    options: Io.net.IpAddress.ListenOptions,
+) Io.net.IpAddress.ListenError!Io.net.Socket {
     var storage: Io.Threaded.PosixAddress = undefined;
     var length = Io.Threaded.addressToPosix(address, &storage);
-    const mode, const protocol = try Io.Threaded.posixSocketModeProtocol(storage.any.family, options.mode, options.protocol);
+
+    const mode, const protocol = try Io.Threaded.posixSocketModeProtocol(
+        storage.any.family,
+        options.mode,
+        options.protocol,
+    );
+
     const created = posix.system.socket(storage.any.family, @intCast(mode), @intCast(protocol));
     if (posix.errno(created) != .SUCCESS) {
         return listenError(posix.errno(created));
     }
+
     const fd: posix.fd_t = @intCast(created);
     errdefer Io.Threaded.closeFd(fd);
+
     nonblocking(fd) catch return error.Unexpected;
 
     _ = fcntl(fd, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
 
     if (options.reuse_address) {
         const enabled: c_int = 1;
-        const result = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&enabled), @sizeOf(c_int));
+        const result = posix.system.setsockopt(
+            fd,
+            posix.SOL.SOCKET,
+            posix.SO.REUSEADDR,
+            @ptrCast(&enabled),
+            @sizeOf(c_int),
+        );
+
         if (posix.errno(result) != .SUCCESS) return listenError(posix.errno(result));
     }
 
@@ -109,20 +165,27 @@ fn listenError(err: posix.E) Io.net.IpAddress.ListenError {
     };
 }
 
-pub fn accept(self: anytype, fd: Io.net.Socket.Handle, _: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
+pub fn accept(
+    self: anytype,
+    fd: Io.net.Socket.Handle,
+    _: Io.net.Server.AcceptOptions,
+) Io.net.Server.AcceptError!Io.net.Socket {
     var address: Io.Threaded.PosixAddress = undefined;
     var length: posix.socklen_t = @sizeOf(Io.Threaded.PosixAddress);
     while (true) {
         Scheduler.yieldReady(self);
         try Scheduler.checkCancel(self);
+
         const result = posix.system.accept(fd, &address.any, &length);
         switch (posix.errno(result)) {
             .SUCCESS => {
                 const incoming: posix.fd_t = @intCast(result);
                 errdefer Io.Threaded.closeFd(incoming);
+
                 nonblocking(incoming) catch return error.Unexpected;
                 _ = fcntl(incoming, posix.F.SETFD, posix.FD_CLOEXEC) catch return error.Unexpected;
                 sendImmediately(incoming);
+
                 return .{ .handle = incoming, .address = Io.Threaded.addressFromPosix(&address) };
             },
             .INTR => continue,
@@ -139,7 +202,11 @@ pub fn accept(self: anytype, fd: Io.net.Socket.Handle, _: Io.net.Server.AcceptOp
     }
 }
 
-pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
+pub fn readSocket(
+    self: anytype,
+    operation: Io.Operation.NetRead,
+    deadline: Io.Timeout,
+) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetRead.Error)!Io.net.Stream.ReadResult {
     var buffers: [8]posix.iovec = undefined;
     var count: usize = 0;
     for (operation.data) |bytes| {
@@ -149,6 +216,7 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.T
         buffers[count] = .{ .base = bytes.ptr, .len = bytes.len };
         count += 1;
     }
+
     if (count == 0) return .{ .data_len = 0 };
 
     var message: posix.msghdr = .{
@@ -160,26 +228,52 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.T
         .controllen = @intCast(operation.control.len),
         .flags = 0,
     };
+
     const fiber = self.scheduler.current;
     if (fiber.drained == operation.socket_handle) {
         fiber.drained = null;
         try parkSocket(self, .{ .fd = operation.socket_handle, .interest = .read }, deadline);
     }
+
     var wanted: usize = 0;
-    for (buffers[0..count]) |buffer| wanted += buffer.len;
+    for (buffers[0..count]) |buffer| {
+        wanted += buffer.len;
+    }
+
     while (true) {
         try Scheduler.checkCancel(self);
+
         const result = if (count == 1 and operation.control.len == 0)
-            posix.system.recvfrom(operation.socket_handle, buffers[0].base, buffers[0].len, 0, null, null)
+            posix.system.recvfrom(
+                operation.socket_handle,
+                buffers[0].base,
+                buffers[0].len,
+                0,
+                null,
+                null,
+            )
         else
             posix.system.recvmsg(operation.socket_handle, &message, 0);
-        if (result > 0 and @as(usize, @intCast(result)) < wanted) fiber.drained = operation.socket_handle;
+
+        if (result > 0 and @as(usize, @intCast(result)) < wanted) {
+            fiber.drained = operation.socket_handle;
+        }
+
         switch (posix.errno(result)) {
-            .SUCCESS => return .{ .data_len = @intCast(result), .control_len = @intCast(message.controllen), .control_truncated = message.flags & posix.MSG.CTRUNC != 0 },
+            .SUCCESS => return .{
+                .data_len = @intCast(result),
+                .control_len = @intCast(message.controllen),
+                .control_truncated = message.flags & posix.MSG.CTRUNC != 0,
+            },
             .INTR => continue,
             .AGAIN => {
                 if (Scheduler.expired(self, deadline)) return error.Timeout;
-                try parkSocket(self, .{ .fd = operation.socket_handle, .interest = .read }, deadline);
+
+                try parkSocket(
+                    self,
+                    .{ .fd = operation.socket_handle, .interest = .read },
+                    deadline,
+                );
             },
             .NOBUFS, .NOMEM => return error.SystemResources,
             .NOTCONN, .PIPE => return error.SocketUnconnected,
@@ -191,7 +285,11 @@ pub fn readSocket(self: anytype, operation: Io.Operation.NetRead, deadline: Io.T
     }
 }
 
-pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io.Timeout) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetWrite.Error)!usize {
+pub fn writeSocket(
+    self: anytype,
+    operation: Io.Operation.NetWrite,
+    deadline: Io.Timeout,
+) (Io.Cancelable || Io.Timeout.Error || Io.Operation.NetWrite.Error)!usize {
     // A pipeline of large values takes two buffers for each of them.
     var buffers: [64]posix.iovec_const = undefined;
     var count: usize = 0;
@@ -200,6 +298,7 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io
             .base = operation.header.ptr,
             .len = operation.header.len,
         };
+
         count += 1;
     }
 
@@ -214,6 +313,7 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io
 
         if (count == buffers.len) break;
     }
+
     if (count == 0) return 0;
 
     const message: posix.msghdr_const = .{
@@ -225,18 +325,33 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io
         .controllen = @intCast(operation.control.len),
         .flags = 0,
     };
+
     while (true) {
         try Scheduler.checkCancel(self);
+
         const result = if (count == 1 and operation.control.len == 0)
-            posix.system.sendto(operation.socket_handle, buffers[0].base, buffers[0].len, posix.MSG.NOSIGNAL, null, 0)
+            posix.system.sendto(
+                operation.socket_handle,
+                buffers[0].base,
+                buffers[0].len,
+                posix.MSG.NOSIGNAL,
+                null,
+                0,
+            )
         else
             posix.system.sendmsg(operation.socket_handle, &message, posix.MSG.NOSIGNAL);
+
         switch (posix.errno(result)) {
             .SUCCESS => return @intCast(result),
             .INTR => continue,
             .AGAIN => {
                 if (Scheduler.expired(self, deadline)) return error.Timeout;
-                try parkSocket(self, .{ .fd = operation.socket_handle, .interest = .write }, deadline);
+
+                try parkSocket(
+                    self,
+                    .{ .fd = operation.socket_handle, .interest = .write },
+                    deadline,
+                );
             },
             .NOBUFS, .NOMEM => return error.SystemResources,
             .NOTCONN, .PIPE => return error.SocketUnconnected,
@@ -251,7 +366,11 @@ pub fn writeSocket(self: anytype, operation: Io.Operation.NetWrite, deadline: Io
     }
 }
 
-fn parkSocket(self: anytype, key: @import("../reactor.zig").Key, timeout: Io.Timeout) (Io.Cancelable || error{ SystemResources, Unexpected })!void {
+fn parkSocket(
+    self: anytype,
+    key: @import("../reactor.zig").Key,
+    timeout: Io.Timeout,
+) (Io.Cancelable || error{ SystemResources, Unexpected })!void {
     Scheduler.parkSocket(self, key, timeout) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.OutOfMemory, error.SystemResources => return error.SystemResources,
@@ -267,7 +386,13 @@ fn parkSocket(self: anytype, key: @import("../reactor.zig").Key, timeout: Io.Tim
 /// Failure only costs latency, and is normal for sockets that do not use TCP.
 fn sendImmediately(fd: posix.fd_t) void {
     const enabled: c_int = 1;
-    _ = posix.system.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&enabled), @sizeOf(c_int));
+    _ = posix.system.setsockopt(
+        fd,
+        posix.IPPROTO.TCP,
+        posix.TCP.NODELAY,
+        @ptrCast(&enabled),
+        @sizeOf(c_int),
+    );
 }
 
 fn nonblocking(fd: posix.fd_t) !void {

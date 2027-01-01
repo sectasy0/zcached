@@ -3,6 +3,7 @@
 //! EV_ONESHOT at oven-sh/bun e14a3af491ece8d1b0309e76ae3022b4fad91f16/src/io.
 //! That Bun revision is MIT-licensed (README.md, "License"). This is an
 //! independent implementation using std APIs; no Bun source is copied.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
@@ -11,6 +12,7 @@ const Reactor = @This();
 
 /// Read or write readiness requested for a descriptor.
 pub const Interest = enum(u1) { read, write };
+
 /// Identifies one descriptor's readiness direction in this reactor.
 pub const Key = struct {
     fd: std.Io.net.Socket.Handle,
@@ -46,17 +48,21 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         key: usize,
         threads: u32,
     ) callconv(.winapi) ?windows.HANDLE;
+
     extern "kernel32" fn CloseHandle(handle: windows.HANDLE) callconv(.winapi) windows.BOOL;
+
     extern "kernel32" fn CancelIoEx(
         file: windows.HANDLE,
         overlapped: *winsock.WSAOVERLAPPED,
     ) callconv(.winapi) windows.BOOL;
+
     extern "kernel32" fn PostQueuedCompletionStatus(
         port: windows.HANDLE,
         bytes: u32,
         key: usize,
         overlapped: ?*winsock.WSAOVERLAPPED,
     ) callconv(.winapi) windows.BOOL;
+
     extern "kernel32" fn GetQueuedCompletionStatus(
         port: windows.HANDLE,
         bytes: *u32,
@@ -69,12 +75,14 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         overlapped: winsock.WSAOVERLAPPED = .{},
         key: Key,
         accepted: ?winsock.SOCKET = null,
+
         /// Private copy of the bytes being sent: a cancelled send may still read them
         /// after the caller has freed its buffer.
         write_bytes: []u8 = &.{},
         buffer: [128]u8 = undefined,
         byte: u8 = undefined,
     };
+
     /// Upper bound for one overlapped send, and therefore for its copy.
     const max_write_bytes = 64 * 1024;
     const ConnectAddress = struct { bytes: [128]u8, length: usize };
@@ -94,11 +102,13 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
     pub fn init(allocator: std.mem.Allocator) !Self {
         try winsock.startup();
         errdefer winsock.cleanup();
+
         const invalid_handle: windows.HANDLE = @ptrFromInt(std.math.maxInt(usize));
         const completion = CreateIoCompletionPort(invalid_handle, null, 0, 1) orelse {
             std.log.err("IOCP creation failed: {t}", .{windows.GetLastError()});
             return error.IocpCreationFailed;
         };
+
         return .{ .allocator = allocator, .completion = completion };
     }
 
@@ -135,12 +145,17 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
         if (!self.associated.contains(key.fd)) {
             try self.associated.ensureUnusedCapacity(self.allocator, 1);
+
             if (CreateIoCompletionPort(key.fd, self.completion, 0, 0) == null) {
                 std.log.err("IOCP association failed for socket {d} ({s}): {t}", .{
-                    @intFromPtr(key.fd), @tagName(key.interest), windows.GetLastError(),
+                    @intFromPtr(key.fd),
+                    @tagName(key.interest),
+                    windows.GetLastError(),
                 });
+
                 return error.IocpAssociationFailed;
             }
+
             self.associated.putAssumeCapacity(key.fd, {});
         }
 
@@ -151,6 +166,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
         const pending = try self.allocator.create(Pending);
         pending.* = .{ .key = key };
+
         var armed = false;
         defer if (!armed) {
             _ = self.active.remove(key);
@@ -158,6 +174,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
         };
 
         self.active.putAssumeCapacity(key, pending);
+
         if (key.interest == .write) {
             if (self.connects.fetchRemove(key)) |address| {
                 @memcpy(
@@ -172,10 +189,19 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
                     &pending.overlapped,
                 );
             } else if (self.writes.fetchRemove(key)) |bytes| {
-                pending.write_bytes = try self.allocator.dupe(u8, bytes.value[0..@min(bytes.value.len, max_write_bytes)]);
+                pending.write_bytes = try self.allocator.dupe(
+                    u8,
+                    bytes.value[0..@min(bytes.value.len, max_write_bytes)],
+                );
 
-                try winsock.sendPendingBuffer(winsock.fromHandle(key.fd), &pending.overlapped, pending.write_bytes);
-            } else return error.MissingWindowsWrite;
+                try winsock.sendPendingBuffer(
+                    winsock.fromHandle(key.fd),
+                    &pending.overlapped,
+                    pending.write_bytes,
+                );
+            } else {
+                return error.MissingWindowsWrite;
+            }
         } else if (winsock.isListener(winsock.fromHandle(key.fd))) {
             const family = try winsock.socketFamily(winsock.fromHandle(key.fd));
             pending.accepted = try winsock.makeSocket(family, 1, 6);
@@ -204,6 +230,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
     pub fn disarm(self: *Self, key: Key) void {
         // Keep read and accept requests alive so timeout does not cancel socket I/O.
         if (key.interest == .read) return;
+
         if (self.active.fetchRemove(key)) |entry| {
             _ = CancelIoEx(key.fd, &entry.value.overlapped);
         }
@@ -211,11 +238,16 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
     pub fn forgetSocket(self: *Self, handle: std.Io.net.Socket.Handle) void {
         _ = self.associated.remove(handle);
+
         const read: Key = .{ .fd = handle, .interest = .read };
         const write: Key = .{ .fd = handle, .interest = .write };
         _ = self.active.remove(read);
         _ = self.active.remove(write);
-        if (self.accepted.fetchRemove(read)) |entry| winsock.close(entry.value);
+
+        if (self.accepted.fetchRemove(read)) |entry| {
+            winsock.close(entry.value);
+        }
+
         _ = self.completion_errors.remove(read);
         _ = self.completion_errors.remove(write);
         _ = self.connects.remove(write);
@@ -230,7 +262,10 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
             const timeout_ms: u32 = if (deadline) |end| blk: {
                 const remaining = end -| try Self.monotonic();
                 break :blk @intCast(
-                    @min((remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms, std.math.maxInt(u32) - 1),
+                    @min(
+                        (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms,
+                        std.math.maxInt(u32) - 1,
+                    ),
                 );
             } else std.math.maxInt(u32);
 
@@ -252,6 +287,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
             if (ok == .FALSE and overlapped == null) {
                 if (windows.GetLastError() == .WAIT_TIMEOUT) return 0;
+
                 return error.IocpWaitFailed;
             }
 
@@ -259,31 +295,44 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
 
             const pending: *Pending = @fieldParentPtr("overlapped", overlapped.?);
             self.pending_operations -= 1;
+
             const active = self.active.get(pending.key);
             if (active == null or active.? != pending) {
-                if (pending.accepted) |accepted| winsock.close(accepted);
+                if (pending.accepted) |accepted| {
+                    winsock.close(accepted);
+                }
+
                 self.destroy(pending);
+
                 continue;
             }
+
             _ = self.active.remove(pending.key);
 
             if (pending.accepted) |accepted| {
-                if (completion_error != null) winsock.close(accepted) else {
+                if (completion_error != null) {
+                    winsock.close(accepted);
+                } else {
                     self.accepted.putAssumeCapacity(pending.key, accepted);
                 }
             }
 
             if (completion_error) |code| {
                 const err = winsock.errorFromCode(code);
-                if (err == error.Unexpected) std.log.err("IOCP operation failed with code {d}", .{code});
+                if (err == error.Unexpected) {
+                    std.log.err("IOCP operation failed with code {d}", .{code});
+                }
+
                 self.completion_errors.putAssumeCapacity(pending.key, err);
             }
 
             if (pending.key.interest == .write and bytes > 0) {
                 self.completed_writes.putAssumeCapacity(pending.key, bytes);
             }
+
             events[0] = pending.key;
             self.destroy(pending);
+
             return 1;
         }
     }
@@ -343,7 +392,9 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
             const entry = overlapped orelse continue;
             const pending: *Pending = @fieldParentPtr("overlapped", entry);
 
-            if (pending.accepted) |accepted| winsock.close(accepted);
+            if (pending.accepted) |accepted| {
+                winsock.close(accepted);
+            }
 
             self.destroy(pending);
             self.pending_operations -= 1;
@@ -353,6 +404,7 @@ const Overlapped = if (builtin.os.tag == .windows) struct {
     pub fn monotonic() !u64 {
         var counter: windows.LARGE_INTEGER = undefined;
         var frequency: windows.LARGE_INTEGER = undefined;
+
         if (!windows.ntdll.RtlQueryPerformanceCounter(&counter).toBool()) {
             return error.ClockUnavailable;
         }
@@ -375,6 +427,7 @@ const Native = switch (builtin.os.tag) {
     .windows => void,
     else => @compileError("The native reactor supports macOS, Linux, and Windows"),
 };
+
 const PendingChanges = if (builtin.os.tag == .macos) struct {
     items: [64]std.c.Kevent = undefined,
     len: usize = 0,
@@ -382,12 +435,16 @@ const PendingChanges = if (builtin.os.tag == .macos) struct {
 
 /// Allocator used for watch and generation maps for this reactor's lifetime.
 allocator: std.mem.Allocator,
+
 /// Native kqueue or io_uring handle owned by this reactor.
 native: Native,
+
 /// Descriptor interests that `wait` has not reported yet.
 watches: Watches = .empty,
+
 /// Completions taken from the kernel to make room for submissions.
 backlog: std.ArrayListUnmanaged(Token) = .empty,
+
 /// Generation of the last registration. A stale completion could only be taken for a
 /// current one if it stayed queued while this counter wrapped around.
 generation: u32 = 0,
@@ -409,7 +466,10 @@ pub fn init(allocator: std.mem.Allocator) !Reactor {
     } else if (builtin.os.tag == .linux) blk: {
         // Without this flag, every completion interrupts the thread, although it looks
         // for completions only when it waits. Linux before 5.19 does not know the flag.
-        var ring = linux.IoUring.init(256, linux.IORING_SETUP_COOP_TASKRUN) catch |err| switch (err) {
+        var ring = linux.IoUring.init(
+            256,
+            linux.IORING_SETUP_COOP_TASKRUN,
+        ) catch |err| switch (err) {
             error.ArgumentsInvalid => try linux.IoUring.init(256, 0),
             else => return err,
         };
@@ -429,6 +489,7 @@ pub fn init(allocator: std.mem.Allocator) !Reactor {
     } else blk: {
         break :blk {};
     };
+
     return .{
         .allocator = allocator,
         .native = native,
@@ -466,6 +527,7 @@ pub fn arm(self: *Reactor, key: Key) !void {
         try self.watches.ensureUnusedCapacity(self.allocator, 1);
         try self.overlapped.arm(key);
         self.watches.putAssumeCapacity(key, {});
+
         return;
     }
 
@@ -473,13 +535,18 @@ pub fn arm(self: *Reactor, key: Key) !void {
 
     const index: usize = @intCast(key.fd);
     if (index >= self.watches.items.len) {
-        try self.watches.appendNTimes(self.allocator, .{ 0, 0 }, index + 1 - self.watches.items.len);
+        try self.watches.appendNTimes(
+            self.allocator,
+            .{ 0, 0 },
+            index + 1 - self.watches.items.len,
+        );
     }
 
     const watch = &self.watches.items[index][@backingInt(key.interest)];
     if (watch.* != 0) return;
 
     self.generation = if (self.generation == std.math.maxInt(u32)) 1 else self.generation + 1;
+
     const token: Token = .init(key, self.generation);
 
     if (builtin.os.tag == .macos) {
@@ -487,10 +554,13 @@ pub fn arm(self: *Reactor, key: Key) !void {
         if (self.pending_changes.len < self.pending_changes.items.len) {
             self.pending_changes.items[self.pending_changes.len] = native_change;
             self.pending_changes.len += 1;
-        } else try self.applyChange(native_change);
+        } else {
+            try self.applyChange(native_change);
+        }
     } else {
-        const mask: u32 = (if (key.interest == .read) @as(u32, linux.POLL.IN) else @as(u32, linux.POLL.OUT)) |
-            linux.POLL.ERR | linux.POLL.HUP;
+        const wanted: u32 = if (key.interest == .read) linux.POLL.IN else linux.POLL.OUT;
+        const mask = wanted | linux.POLL.ERR | linux.POLL.HUP;
+
         while (true) {
             _ = self.native.poll_add(@bitCast(token), key.fd, mask) catch |err| switch (err) {
                 error.SubmissionQueueFull => {
@@ -498,6 +568,7 @@ pub fn arm(self: *Reactor, key: Key) !void {
                     continue;
                 },
             };
+
             break;
         }
     }
@@ -508,7 +579,10 @@ pub fn arm(self: *Reactor, key: Key) !void {
 /// Cancels a registration if present. An already-ready event is simply removed.
 pub fn disarm(self: *Reactor, key: Key) !void {
     if (builtin.os.tag == .windows) {
-        if (self.watches.remove(key)) self.overlapped.disarm(key);
+        if (self.watches.remove(key)) {
+            self.overlapped.disarm(key);
+        }
+
         return;
     }
 
@@ -517,6 +591,7 @@ pub fn disarm(self: *Reactor, key: Key) !void {
 
     const watch = &self.watches.items[index][@backingInt(key.interest)];
     if (watch.* == 0) return;
+
     const token: Token = .init(key, watch.*);
 
     if (builtin.os.tag == .macos) {
@@ -535,6 +610,7 @@ pub fn disarm(self: *Reactor, key: Key) !void {
                     continue;
                 },
             };
+
             break;
         }
     }
@@ -553,6 +629,7 @@ fn finish(self: *Reactor, token: Token) ?Key {
     if (!self.isCurrent(token)) return null;
 
     self.watches.items[token.fd][@backingInt(token.interest)] = 0;
+
     return .{ .fd = token.fd, .interest = token.interest };
 }
 
@@ -571,6 +648,7 @@ pub fn waitBusy(self: *Reactor, events: []Key, timeout_ns: ?u64, busy_ns: u64) !
         if (timeout_ns) |timeout| {
             if (elapsed >= timeout) return 0;
         }
+
         if (elapsed >= busy_ns) {
             return self.wait(events, if (timeout_ns) |timeout| timeout - elapsed else null);
         }
@@ -594,7 +672,11 @@ pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
     }
 
     // A poll that has to be repeated needs no clock, because no time may pass.
-    const deadline: ?u64 = if (timeout_ns) |ns| (if (ns == 0) 0 else try monotonic() +| ns) else null;
+    const deadline: ?u64 = if (timeout_ns) |ns| switch (ns) {
+        0 => 0,
+        else => try monotonic() +| ns,
+    } else null;
+
     if (builtin.os.tag == .macos) return self.waitKqueue(events, timeout_ns, deadline);
 
     var remaining = timeout_ns;
@@ -602,6 +684,7 @@ pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
     while (true) {
         const count = try self.drain(events);
         if (count != 0) return count;
+
         if (entered) {
             remaining = try timeLeft(deadline);
             if (remaining == 0) return 0;
@@ -611,10 +694,12 @@ pub fn wait(self: *Reactor, events: []Key, timeout_ns: ?u64) !usize {
         const outcome = self.enterWait(submitted, remaining) catch |err| switch (err) {
             error.CompletionQueueOvercommitted, error.SystemResources => {
                 if (try self.setAside() == 0) return err;
+
                 continue;
             },
             else => return err,
         };
+
         switch (outcome) {
             .completed => entered = true,
             .interrupted => {},
@@ -647,7 +732,9 @@ pub fn completionError(self: *Reactor, key: Key) ?anyerror {
 }
 
 pub fn forgetSocket(self: *Reactor, handle: std.Io.net.Socket.Handle) void {
-    if (builtin.os.tag == .windows) self.overlapped.forgetSocket(handle);
+    if (builtin.os.tag == .windows) {
+        self.overlapped.forgetSocket(handle);
+    }
 }
 
 pub fn prepareConnect(self: *Reactor, handle: std.Io.net.Socket.Handle, address: []const u8) !void {
@@ -675,8 +762,10 @@ fn removePendingChange(self: *Reactor, token: Token) bool {
 
         self.pending_changes.len -= 1;
         self.pending_changes.items[index] = self.pending_changes.items[self.pending_changes.len];
+
         return true;
     }
+
     return false;
 }
 
@@ -693,6 +782,7 @@ fn applyChange(self: *Reactor, native_change: std.c.Kevent) !void {
             0,
             null,
         );
+
         if (rc >= 0) return;
 
         const err = std.posix.errno(rc);
@@ -733,13 +823,16 @@ fn waitKqueue(self: *Reactor, events: []Key, timeout_ns: ?u64, deadline: ?u64) !
 
             return nativeError(err);
         }
+
         self.pending_changes.len = 0;
+
         var count: usize = 0;
         for (native_events[0..@intCast(rc)]) |event| {
             // EV_EOF and EV_ERROR are deliberately not filtered out.
             events[count] = self.finish(@bitCast(event.udata)) orelse continue;
             count += 1;
         }
+
         if (count != 0 or rc == 0 or remaining == 0) return count;
     }
 }
@@ -754,6 +847,7 @@ fn flush(self: *Reactor) !void {
             error.CompletionQueueOvercommitted, error.SystemResources => {
                 // Preserve readiness under CQ pressure rather than discarding it.
                 if (try self.setAside() == 0) return err;
+
                 continue;
             },
             else => return err,
@@ -782,6 +876,7 @@ fn drain(self: *Reactor, events: []Key) !usize {
 
         if (count < room) break;
     }
+
     return total;
 }
 
@@ -791,9 +886,12 @@ fn setAside(self: *Reactor) !usize {
     var total: usize = 0;
     while (true) {
         try self.backlog.ensureUnusedCapacity(self.allocator, cqes.len);
+
         const count = try self.copyCompletions(&cqes);
         for (cqes[0..count]) |cqe| {
-            if (try self.classify(cqe)) |token| self.backlog.appendAssumeCapacity(token);
+            if (try self.classify(cqe)) |token| {
+                self.backlog.appendAssumeCapacity(token);
+            }
         }
 
         total += count;
@@ -833,11 +931,16 @@ fn classify(self: *const Reactor, cqe: linux.io_uring_cqe) !?Token {
         std.log.err("reactor poll completion for descriptor {d}: {d}", .{ token.fd, cqe.res });
         return error.PollFailed;
     }
+
     return if (current) token else null;
 }
 
 /// Enters io_uring once to submit queued SQEs and wait for a completion.
-fn enterWait(self: *Reactor, to_submit: u32, remaining: ?u64) !enum { completed, interrupted, timed_out } {
+fn enterWait(
+    self: *Reactor,
+    to_submit: u32,
+    remaining: ?u64,
+) !enum { completed, interrupted, timed_out } {
     var ts: linux.kernel_timespec = undefined;
     var arg: linux.io_uring_getevents_arg = .{ .sigmask = 0, .sigmask_sz = 0, .pad = 0, .ts = 0 };
     var flags: u32 = linux.IORING_ENTER_GETEVENTS;
@@ -846,6 +949,7 @@ fn enterWait(self: *Reactor, to_submit: u32, remaining: ?u64) !enum { completed,
             .sec = @intCast(ns / std.time.ns_per_s),
             .nsec = @intCast(ns % std.time.ns_per_s),
         };
+
         arg.ts = @intFromPtr(&ts);
         flags |= linux.IORING_ENTER_EXT_ARG;
     }
@@ -859,6 +963,7 @@ fn enterWait(self: *Reactor, to_submit: u32, remaining: ?u64) !enum { completed,
         if (remaining != null) @intFromPtr(&arg) else 0,
         if (remaining != null) @sizeOf(linux.io_uring_getevents_arg) else 0,
     );
+
     switch (linux.errno(rc)) {
         .SUCCESS => return .completed,
         .INTR => return .interrupted,
@@ -875,8 +980,10 @@ fn monotonic() !u64 {
     while (true) {
         const rc = std.c.clock_gettime(.MONOTONIC, &ts);
         if (rc == 0) break;
+
         const err = std.posix.errno(rc);
         if (err == .INTR) continue;
+
         return nativeError(err);
     }
 

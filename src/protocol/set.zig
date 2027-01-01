@@ -25,6 +25,7 @@ pub fn SetUnordered(comptime T: type) type {
 
         /// Map storage for the unique values.
         hash_map: SetHashMap,
+
         /// Sum of the element hashes, so hashing a nested set does not visit its elements.
         content_hash: u64 = 0,
 
@@ -51,6 +52,7 @@ pub fn SetUnordered(comptime T: type) type {
         pub fn insert(self: *Self, value: T) !void {
             const gop = try self.hash_map.getOrPut(value);
             if (gop.found_existing) return;
+
             gop.key_ptr.* = value;
             self.content_hash +%= context.ztypeHash(value);
         }
@@ -65,6 +67,7 @@ pub fn SetUnordered(comptime T: type) type {
         pub fn remove(self: *Self, value: T) ?KV {
             const removed = self.hash_map.fetchRemove(value) orelse return null;
             self.content_hash -%= context.ztypeHash(removed.key);
+
             return removed;
         }
 
@@ -89,21 +92,28 @@ pub fn SetUnordered(comptime T: type) type {
         pub fn clone(self: *Self) !Self {
             var cloned = self.*;
             cloned.hash_map = try self.hash_map.clone();
+
             return cloned;
         }
 
         /// Creates a copy of this set, using a specified allocator.
         /// The returned copy owns its storage through `new_allocator`.
-        pub fn cloneWithAllocator(self: *Self, new_allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {
+        pub fn cloneWithAllocator(
+            self: *Self,
+            new_allocator: std.mem.Allocator,
+        ) std.mem.Allocator.Error!Self {
             // Since we're borrowing the internal map allocator, temporarily back it up.
             const prev_allocator = self.hash_map.allocator;
+
             // Restore it at the end of the func, because the self.map should use the
             // original allocator.
             defer self.hash_map.allocator = prev_allocator;
 
             // The cloned map must use and refer to the new allocator only.
             self.hash_map.allocator = new_allocator;
+
             const cloned = try self.clone();
+
             return cloned;
         }
     };
@@ -129,8 +139,10 @@ pub fn Set(comptime T: type) type {
 
         /// Allocator used for all backing-map allocations.
         allocator_: std.mem.Allocator,
+
         /// Map storage whose entries remain in insertion order.
         hash_map: SetHashMap,
+
         /// Sum of the element hashes, so hashing a nested set does not visit its elements.
         content_hash: u64 = 0,
 
@@ -157,6 +169,7 @@ pub fn Set(comptime T: type) type {
         pub fn insert(self: *Self, value: T) !void {
             const gop = try self.hash_map.getOrPut(self.allocator_, value);
             if (gop.found_existing) return;
+
             gop.key_ptr.* = value;
             self.content_hash +%= context.ztypeHash(value);
         }
@@ -171,6 +184,7 @@ pub fn Set(comptime T: type) type {
         pub fn remove(self: *Self, value: T) ?KV {
             const removed = self.hash_map.fetchOrderedRemove(value) orelse return null;
             self.content_hash -%= context.ztypeHash(removed.key);
+
             return removed;
         }
 
@@ -201,7 +215,10 @@ pub fn Set(comptime T: type) type {
 
         /// Creates a copy of this set, using a specified allocator.
         /// The returned copy owns its storage through `new_allocator`.
-        pub fn cloneWithAllocator(self: *Self, new_allocator: std.mem.Allocator) std.mem.Allocator.Error!Self {
+        pub fn cloneWithAllocator(
+            self: *Self,
+            new_allocator: std.mem.Allocator,
+        ) std.mem.Allocator.Error!Self {
             return .{
                 .allocator_ = new_allocator,
                 .hash_map = try self.hash_map.clone(new_allocator),

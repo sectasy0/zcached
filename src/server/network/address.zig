@@ -1,4 +1,5 @@
 //! IPv4/IPv6 address value helpers used by the network server.
+
 const std = @import("std");
 
 const IpAddress = std.Io.net.IpAddress;
@@ -58,6 +59,7 @@ pub const Address = struct {
             .ip4 => return self,
             .ip6 => |ip6| {
                 if (!std.mem.eql(u8, ip6.bytes[0..12], &mapped_prefix)) return self;
+
                 return initIp4(ip6.bytes[12..16].*, ip6.port);
             },
         }
@@ -74,6 +76,7 @@ pub const Address = struct {
         var b_ip = b.unmapped().ip;
         a_ip.setPort(0);
         b_ip.setPort(0);
+
         return a_ip.eql(&b_ip);
     }
 };

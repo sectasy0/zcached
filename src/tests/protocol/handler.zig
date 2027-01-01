@@ -1,4 +1,5 @@
 const stdlib = @import("std");
+
 const std = struct {
     pub const testing = stdlib.testing;
     pub const array_list = stdlib.array_list;
@@ -10,7 +11,9 @@ const types = @import("../../protocol/types.zig");
 
 // Verifies the handler parses one command array into its typed arguments.
 test "serialize" {
-    var stream = fixed_buffer_stream.fixedBufferStream("*3\r\n$3\r\nSET\r\n$9\r\nmycounter\r\n:42\r\n");
+    var stream = fixed_buffer_stream.fixedBufferStream(
+        "*3\r\n$3\r\nSET\r\n$9\r\nmycounter\r\n:42\r\n",
+    );
 
     const reader = stream.reader();
 
@@ -46,14 +49,21 @@ test "deserialize" {
 test "requests reject error values that clients accept" {
     const Reader = fixed_buffer_stream.FixedBufferStream.Reader;
     const Parser = @import("../../protocol/serializer.zig").SerializerT(Reader);
-    for ([_][]const u8{ "-x\r\n", "~1\r\n-x\r\n", "/1\r\n-x\r\n", "*1\r\n%1\r\n+k\r\n-x\r\n" }) |encoded| {
+    for ([_][]const u8{
+        "-x\r\n",
+        "~1\r\n-x\r\n",
+        "/1\r\n-x\r\n",
+        "*1\r\n%1\r\n+k\r\n-x\r\n",
+    }) |encoded| {
         var handler = try ProtocolHandlerT(Reader).init(std.testing.allocator);
         defer handler.deinit();
+
         var request = fixed_buffer_stream.fixedBufferStream(encoded);
         try std.testing.expectError(error.Unprocessable, handler.serialize(request.reader()));
 
         var parser = try Parser.init(std.testing.allocator);
         defer parser.deinit();
+
         var response = fixed_buffer_stream.fixedBufferStream(encoded);
         _ = try parser.process(response.reader());
     }

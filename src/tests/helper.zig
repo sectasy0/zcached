@@ -22,6 +22,7 @@ pub fn setup_array(allocator: std.mem.Allocator) !std.array_list.Managed(types.Z
     try array.append(.{ .float = 47.47 });
     try array.append(.{ .bool = false });
     try array.append(.{ .null = {} });
+
     return array;
 }
 
@@ -33,6 +34,7 @@ pub fn setup_map(allocator: std.mem.Allocator) !types.ZType.Map {
     try map.put("test2", .{ .float = 88.45 });
     try map.put("test3", .{ .bool = true });
     try map.put("test4", .{ .null = {} });
+
     return map;
 }
 
@@ -48,7 +50,9 @@ pub fn setup_storage(storage: *Memory) !void {
 /// Checks two protocol values for deep equality, including element order and map keys.
 pub fn expectEqualZTypes(first: types.ZType, second: types.ZType) !void {
     if (equalZTypes(first, second)) return;
+
     std.debug.print("values differ:\n  first: {any}\n  second: {any}\n", .{ first, second });
+
     return error.NotEqual;
 }
 
@@ -59,37 +63,45 @@ fn equalZTypes(first: types.ZType, second: types.ZType) bool {
     switch (first) {
         .array => |array| {
             if (array.items.len != second.array.items.len) return false;
+
             for (array.items, second.array.items) |fitem, sitem| {
                 if (!equalZTypes(fitem, sitem)) return false;
             }
+
             return true;
         },
         .map => |map| {
             if (map.count() != second.map.count()) return false;
+
             var iter = map.iterator();
             while (iter.next()) |entry| {
                 const other = second.map.get(entry.key_ptr.*) orelse return false;
                 if (!equalZTypes(entry.value_ptr.*, other)) return false;
             }
+
             return true;
         },
         .set => |set| {
             if (set.count() != second.set.count()) return false;
+
             var fiter = set.iterator();
             var siter = second.set.iterator();
             while (fiter.next()) |fitem| {
                 const sitem = siter.next() orelse return false;
                 if (!equalZTypes(fitem.key_ptr.*, sitem.key_ptr.*)) return false;
             }
+
             return true;
         },
         .uset => |uset| {
             var other = second.uset;
             if (uset.count() != other.count()) return false;
+
             var iter = uset.iterator();
             while (iter.next()) |item| {
                 if (!other.contains(item.*)) return false;
             }
+
             return true;
         },
         .str => return std.mem.eql(u8, first.str, second.str),
@@ -112,6 +124,7 @@ test "expectEqualZTypes compares array order" {
         .{ .array = Array.fromOwnedSlice(allocator, &first) },
         .{ .array = Array.fromOwnedSlice(allocator, &first) },
     );
+
     try std.testing.expect(!equalZTypes(
         .{ .array = Array.fromOwnedSlice(allocator, &first) },
         .{ .array = Array.fromOwnedSlice(allocator, &second) },
@@ -121,10 +134,13 @@ test "expectEqualZTypes compares array order" {
 test "expectEqualZTypes compares map keys" {
     var first = types.ZType.Map.init(std.testing.allocator);
     defer first.deinit();
+
     try first.put("a", .{ .int = 1 });
     try first.put("b", .{ .int = 2 });
+
     var second = types.ZType.Map.init(std.testing.allocator);
     defer second.deinit();
+
     try second.put("a", .{ .int = 1 });
     try second.put("c", .{ .int = 2 });
 
@@ -135,12 +151,16 @@ test "expectEqualZTypes compares map keys" {
 test "expectEqualZTypes compares set members" {
     var first = types.ZType.Set.init(std.testing.allocator);
     defer first.deinit();
+
     var second = types.ZType.Set.init(std.testing.allocator);
     defer second.deinit();
+
     var unordered = types.ZType.USet.init(std.testing.allocator);
     defer unordered.deinit();
+
     var reversed = types.ZType.USet.init(std.testing.allocator);
     defer reversed.deinit();
+
     for ([_]i64{ 1, 2 }, [_]i64{ 2, 1 }) |value, other| {
         try first.insert(.{ .int = value });
         try second.insert(.{ .int = other });

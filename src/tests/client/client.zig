@@ -19,6 +19,7 @@ fn listen(io: Io) !Io.net.Server {
 fn connectPair(io: Io, listener: *Io.net.Server) !Pair {
     var accepted = try io.concurrent(Io.net.Server.accept, .{ listener, io });
     errdefer if (accepted.cancel(io)) |stream| stream.close(io) else |_| {};
+
     var client = try zcached.Client.connect(
         std.testing.allocator,
         io,
@@ -28,6 +29,7 @@ fn connectPair(io: Io, listener: *Io.net.Server) !Pair {
         .{ .reconnect_attempts = 0 },
     );
     errdefer client.deinit();
+
     return .{
         .client = client,
         .peer = try accepted.await(io),
@@ -36,30 +38,36 @@ fn connectPair(io: Io, listener: *Io.net.Server) !Pair {
 
 fn reply(io: Io, stream: Io.net.Stream, delay_ms: u32) !void {
     defer stream.close(io);
+
     var read_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io, &read_buffer);
     const request = try reader.interface.takeDelimiterInclusive('\x03');
     try std.testing.expectEqualStrings(ping_request, request);
     try io.sleep(.fromMilliseconds(delay_ms), .awake);
+
     var writer = stream.writer(io, &.{});
     try writer.interface.writeAll(pong_response);
 }
 
 fn expectPing(io: Io, client: *zcached.Client) !void {
     _ = io;
+
     var response = try client.ping();
     defer response.deinit();
+
     try std.testing.expectEqualStrings("PONG", (try response.expectValue()).sstr);
 }
 
 fn expectOk(response: zcached.Response) !void {
     var owned = response;
     defer owned.deinit();
+
     try std.testing.expectEqualStrings("OK", (try owned.expectValue()).sstr);
 }
 
 fn replyCommands(io: Io, stream: Io.net.Stream, requests: []const []const u8) !void {
     defer stream.close(io);
+
     var read_buffer: [8192]u8 = undefined;
     var reader = stream.reader(io, &read_buffer);
     var writer = stream.writer(io, &.{});
@@ -74,21 +82,26 @@ test "separate clients execute concurrently on the evented loop" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
     var listener = try listen(io);
     defer listener.deinit(io);
 
     var first = try connectPair(io, &listener);
     defer first.client.deinit();
+
     var second = try connectPair(io, &listener);
     defer second.client.deinit();
 
     var first_server = try io.concurrent(reply, .{ io, first.peer, 15 });
     defer first_server.cancel(io) catch {};
+
     var second_server = try io.concurrent(reply, .{ io, second.peer, 5 });
     defer second_server.cancel(io) catch {};
+
     var first_ping = try io.concurrent(expectPing, .{ io, &first.client });
     defer first_ping.cancel(io) catch {};
+
     var second_ping = try io.concurrent(expectPing, .{ io, &second.client });
     defer second_ping.cancel(io) catch {};
 
@@ -100,16 +113,20 @@ test "separate clients execute concurrently on the evented loop" {
 
 fn replyPipeline(io: Io, stream: Io.net.Stream) !void {
     defer stream.close(io);
+
     var read_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io, &read_buffer);
+
     const requests = [_][]const u8{
         "*3\r\n$3\r\nSET\r\n$6\r\nanswer\r\n:42\r\n\x03",
         "*2\r\n$3\r\nGET\r\n$6\r\nanswer\r\n\x03",
     };
+
     const responses = [_][]const u8{
         "+OK\r\n\x03",
         "$5\r\nvalue\r\n\x03",
     };
+
     var writer = stream.writer(io, &.{});
     for (requests, responses) |request, response| {
         const received = try reader.interface.takeDelimiterInclusive('\x03');
@@ -123,11 +140,14 @@ test "pipeline preserves request and response order on the evented loop" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
     var listener = try listen(io);
     defer listener.deinit(io);
+
     var pair = try connectPair(io, &listener);
     defer pair.client.deinit();
+
     var server = try io.concurrent(replyPipeline, .{ io, pair.peer });
     defer server.cancel(io) catch {};
 
@@ -136,7 +156,10 @@ test "pipeline preserves request and response order on the evented loop" {
         .{ .command = "GET", .arguments = &.{.{ .str = "answer" }} },
     });
     defer {
-        for (responses) |*response| response.deinit();
+        for (responses) |*response| {
+            response.deinit();
+        }
+
         std.testing.allocator.free(responses);
     }
 
@@ -149,9 +172,11 @@ test "client methods encode every supported public command" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
     var listener = try listen(io);
     defer listener.deinit(io);
+
     var pair = try connectPair(io, &listener);
     defer pair.client.deinit();
 
@@ -197,6 +222,7 @@ test "client methods encode every supported public command" {
         "*3\r\n$4\r\nCOPY\r\n$3\r\nold\r\n$3\r\nnew\r\n\x03",
         "*4\r\n$4\r\nCOPY\r\n$3\r\nold\r\n$3\r\nnew\r\n$7\r\nREPLACE\r\n\x03",
     };
+
     var server = try io.concurrent(replyCommands, .{ io, pair.peer, &requests });
     defer server.cancel(io) catch {};
 
@@ -225,10 +251,12 @@ test "client methods encode every supported public command" {
     try expectOk(try pair.client.delete("key"));
     try expectOk(try pair.client.flush());
     try expectOk(try pair.client.mget(&.{ "a", "b" }));
+
     const pairs = [_]zcached.KeyValue{
         .{ .key = "a", .value = .{ .int = 1 } },
         .{ .key = "b", .value = .{ .str = "two" } },
     };
+
     try expectOk(try pair.client.mset(&pairs));
     try expectOk(try pair.client.msetnx(&pairs));
     try expectOk(try pair.client.incr("counter"));
@@ -251,9 +279,11 @@ test "canceling a pending client read releases the fiber and connection" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
     var listener = try listen(io);
     defer listener.deinit(io);
+
     var pair = try connectPair(io, &listener);
     defer pair.client.deinit();
 
@@ -268,25 +298,39 @@ test "connect failures use exponential reconnect backoff" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const Mock = struct {
         threadlocal var attempts: usize = 0;
         threadlocal var timestamps: [3]Io.Timestamp = undefined;
         threadlocal var io: Io = undefined;
 
-        fn connect(_: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
-            if (attempts < timestamps.len) timestamps[attempts] = .now(io, .awake);
+        fn connect(
+            _: ?*anyopaque,
+            _: *const Io.net.IpAddress,
+            _: Io.net.IpAddress.ConnectOptions,
+        ) Io.net.IpAddress.ConnectError!Io.net.Socket {
+            if (attempts < timestamps.len) {
+                timestamps[attempts] = .now(io, .awake);
+            }
+
             attempts += 1;
+
             return error.ConnectionRefused;
         }
     };
+
     Mock.attempts = 0;
+
     const base = backend.io();
     Mock.io = base;
+
     var vtable = base.vtable.*;
     vtable.netConnectIp = Mock.connect;
+
     const io: Io = .{ .userdata = base.userdata, .vtable = &vtable };
 
     const started = Io.Clock.awake.now(io);
+
     try std.testing.expectError(
         error.ConnectionRefused,
         zcached.Client.connect(
@@ -303,9 +347,17 @@ test "connect failures use exponential reconnect backoff" {
             },
         ),
     );
+
     try std.testing.expectEqual(@as(usize, 3), Mock.attempts);
-    try std.testing.expect(Mock.timestamps[1].nanoseconds - Mock.timestamps[0].nanoseconds >= 10 * std.time.ns_per_ms);
-    try std.testing.expect(Mock.timestamps[2].nanoseconds - Mock.timestamps[1].nanoseconds >= 20 * std.time.ns_per_ms);
+
+    try std.testing.expect(
+        Mock.timestamps[1].nanoseconds - Mock.timestamps[0].nanoseconds >= 10 * std.time.ns_per_ms,
+    );
+
+    try std.testing.expect(
+        Mock.timestamps[2].nanoseconds - Mock.timestamps[1].nanoseconds >= 20 * std.time.ns_per_ms,
+    );
+
     try std.testing.expect(started.untilNow(io, .awake).toMilliseconds() >= 30);
 }
 
@@ -313,6 +365,7 @@ test "TLS and reconnect options are validated before connecting" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
 
     try std.testing.expectError(
@@ -321,6 +374,7 @@ test "TLS and reconnect options are validated before connecting" {
             .tls = .{ .enabled = true },
         }),
     );
+
     try std.testing.expectError(
         error.InvalidConfiguration,
         zcached.Client.connect(std.testing.allocator, io, "127.0.0.1", 7556, null, .{
@@ -333,30 +387,41 @@ test "TLS and reconnect options are validated before connecting" {
 test "delimiter bytes inside values do not split requests or replies" {
     const payload = "a\x03*1\r\n$5\r\nFLUSH\r\n\x03z";
     const encoded = std.fmt.comptimePrint("${d}\r\n{s}\r\n", .{ payload.len, payload });
+
     const request = try zcached.encodeRequest(std.testing.allocator, .{
         .command = "SET",
         .arguments = &.{ .{ .str = "k" }, .{ .str = payload }, .{ .sstr = "x\r\n+y" } },
     });
     defer std.testing.allocator.free(request);
-    try std.testing.expectEqualStrings("*4\r\n$3\r\nSET\r\n$1\r\nk\r\n" ++ encoded ++ "$5\r\nx\r\n+y\r\n\x03", request);
+
+    try std.testing.expectEqualStrings(
+        "*4\r\n$3\r\nSET\r\n$1\r\nk\r\n" ++ encoded ++ "$5\r\nx\r\n+y\r\n\x03",
+        request,
+    );
 
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
     var listener = try listen(io);
     defer listener.deinit(io);
+
     var pair = try connectPair(io, &listener);
     defer pair.client.deinit();
     defer pair.peer.close(io);
 
     var writer = pair.peer.writer(io, &.{});
     try writer.interface.writeAll(encoded ++ "\x03" ++ pong_response);
+
     var value = try pair.client.get("k");
     defer value.deinit();
+
     try std.testing.expectEqualStrings(payload, (try value.expectValue()).str);
+
     var pong = try pair.client.ping();
     defer pong.deinit();
+
     try std.testing.expectEqualStrings("PONG", (try pong.expectValue()).sstr);
 }
 
@@ -364,18 +429,22 @@ test "a malformed reply closes the connection instead of shifting later replies"
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const io = backend.io();
     var listener = try listen(io);
     defer listener.deinit(io);
+
     var pair = try connectPair(io, &listener);
     defer pair.client.deinit();
     defer pair.peer.close(io);
 
     var writer = pair.peer.writer(io, &.{});
     try writer.interface.writeAll("?\r\n\x03" ++ "$5\r\nstale\r\n\x03");
+
     if (pair.client.pipeline(&.{ .{ .command = "PING" }, .{ .command = "PING" } })) |_| {
         return error.MalformedReplyAccepted;
     } else |_| {}
+
     try std.testing.expect(pair.client.socket == null);
     try std.testing.expectEqual(@as(usize, 0), pair.client.incoming.items.len);
 }
@@ -396,26 +465,40 @@ fn replyLarge(io: Io, stream: Io.net.Stream, count: usize) !void {
 fn expectLargePipeline(io: Io) !void {
     var listener = try listen(io);
     defer listener.deinit(io);
+
     var pair = try connectPair(io, &listener);
     defer pair.client.deinit();
     defer pair.peer.close(io);
+
     pair.client.options.write_timeout_ms = 3_000;
 
     // Both directions exceed what the socket buffers hold.
     const key: [1024]u8 = @splat('k');
-    const requests: [8_000]zcached.Request = @splat(.{ .command = "GET", .arguments = &.{.{ .str = &key }} });
+    const requests: [8_000]zcached.Request = @splat(.{
+        .command = "GET",
+        .arguments = &.{.{ .str = &key }},
+    });
+
     var server = try io.concurrent(replyLarge, .{ io, pair.peer, requests.len + 1 });
     defer server.cancel(io) catch {};
+
     const responses = try pair.client.pipeline(&requests);
     defer {
-        for (responses) |*response| response.deinit();
+        for (responses) |*response| {
+            response.deinit();
+        }
+
         std.testing.allocator.free(responses);
     }
-    for (responses) |response| try std.testing.expectEqual(@as(usize, 4096), (try response.expectValue()).str.len);
+
+    for (responses) |response| {
+        try std.testing.expectEqual(@as(usize, 4096), (try response.expectValue()).str.len);
+    }
 
     // The connection is still aligned with the requests.
     var next = try pair.client.get("k");
     defer next.deinit();
+
     try std.testing.expectEqual(@as(usize, 4096), (try next.expectValue()).str.len);
     try std.testing.expectEqual(pair.client.incoming.items.len, pair.client.consumed);
     try server.await(io);
@@ -425,11 +508,13 @@ test "a pipeline larger than the socket buffers completes on the evented loop" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     try expectLargePipeline(backend.io());
 }
 
 test "a pipeline larger than the socket buffers completes on threads" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
     try expectLargePipeline(std.testing.io);
 }
 
@@ -437,17 +522,25 @@ test "a connection established together with the deadline is closed" {
     var backend: Evented = undefined;
     try backend.init(std.testing.allocator);
     defer backend.deinit();
+
     const Mock = struct {
         threadlocal var base: Io = undefined;
         threadlocal var opened: usize = 0;
         threadlocal var closed: usize = 0;
 
-        fn connect(userdata: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+        fn connect(
+            userdata: ?*anyopaque,
+            address: *const Io.net.IpAddress,
+            options: Io.net.IpAddress.ConnectOptions,
+        ) Io.net.IpAddress.ConnectError!Io.net.Socket {
             const socket = try base.vtable.netConnectIp(userdata, address, options);
             opened += 1;
+
             const previous = base.swapCancelProtection(.blocked);
             defer _ = base.swapCancelProtection(previous);
+
             base.sleep(.fromMilliseconds(30), .awake) catch unreachable;
+
             return socket;
         }
 
@@ -456,14 +549,18 @@ test "a connection established together with the deadline is closed" {
             base.vtable.netClose(userdata, sockets);
         }
     };
+
     Mock.base = backend.io();
     Mock.opened = 0;
     Mock.closed = 0;
+
     var listener = try listen(Mock.base);
     defer listener.deinit(Mock.base);
+
     var vtable = Mock.base.vtable.*;
     vtable.netConnectIp = Mock.connect;
     vtable.netClose = Mock.close;
+
     try std.testing.expectError(error.Timeout, zcached.Client.connect(
         std.testing.allocator,
         .{ .userdata = Mock.base.userdata, .vtable = &vtable },
@@ -472,6 +569,7 @@ test "a connection established together with the deadline is closed" {
         null,
         .{ .connect_timeout_ms = 5, .reconnect_attempts = 0 },
     ));
+
     try std.testing.expectEqual(@as(usize, 1), Mock.opened);
     try std.testing.expectEqual(@as(usize, 1), Mock.closed);
 }

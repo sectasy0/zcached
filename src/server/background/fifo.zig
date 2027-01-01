@@ -1,4 +1,5 @@
 //! Ring-buffer FIFO with fixed, caller-provided, or allocator-managed storage.
+
 const std = @import("std");
 const math = std.math;
 const mem = std.mem;
@@ -8,8 +9,10 @@ const assert = std.debug.assert;
 pub const LinearFifoBufferType = union(enum) {
     /// The buffer is internal to the fifo; it is of the specified size.
     Static: usize,
+
     /// The buffer is passed as a slice to the initialiser.
     Slice,
+
     /// The buffer is managed dynamically using a `mem.Allocator`.
     Dynamic,
 };
@@ -27,15 +30,19 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
     return struct {
         /// Allocator retained only by dynamically growing instances.
         allocator: if (buffer_type == .Dynamic) Allocator else void,
+
         /// Ring storage; statically embedded, borrowed, or dynamically owned.
         buf: if (buffer_type == .Static) [buffer_type.Static]T else []T,
+
         /// Index of the first readable item in the ring.
         head: usize,
+
         /// Number of initialized items currently queued.
         count: usize,
 
         /// Concrete FIFO type produced by this generic specialization.
         const Self = @This();
+
         /// Reader convenience wrapper borrowing a FIFO for incremental reads.
         pub const Reader = struct {
             /// FIFO accessed by this reader; must outlive the wrapper.
@@ -51,10 +58,15 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 var index: usize = 0;
                 while (index < buffer.len) : (index += 1) {
                     var byte: [1]u8 = undefined;
-                    if (try self.read(&byte) == 0) return if (index == 0) null else buffer[0..index];
+                    if (try self.read(&byte) == 0) {
+                        return if (index == 0) null else buffer[0..index];
+                    }
+
                     if (byte[0] == delimiter) return buffer[0..index];
+
                     buffer[index] = byte[0];
                 }
+
                 return error.StreamTooLong;
             }
         };
@@ -81,8 +93,10 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                     self.context.allocator
                 else
                     std.heap.page_allocator;
+
                 const bytes = try std.fmt.allocPrint(allocator, format, args);
                 defer allocator.free(bytes);
+
                 try self.context.write(bytes);
             }
         };
@@ -103,6 +117,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Initializes an empty FIFO with embedded static storage.
         fn initStatic() Self {
             comptime assert(buffer_type == .Static);
+
             return .{
                 .allocator = {},
                 .buf = undefined,
@@ -110,9 +125,11 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 .count = 0,
             };
         }
+
         /// Initializes an empty FIFO borrowing the caller's slice without owning it.
         fn initSlice(buf: []T) Self {
             comptime assert(buffer_type == .Slice);
+
             return .{
                 .allocator = {},
                 .buf = buf,
@@ -120,9 +137,11 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 .count = 0,
             };
         }
+
         /// Initializes an empty FIFO that grows using the supplied allocator.
         fn initDynamic(allocator: Allocator) Self {
             comptime assert(buffer_type == .Dynamic);
+
             return .{
                 .allocator = allocator,
                 .buf = &.{},
@@ -133,7 +152,9 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
 
         /// Frees dynamic storage; static and caller-owned slice storage are untouched.
         pub fn deinit(self: Self) void {
-            if (buffer_type == .Dynamic) self.allocator.free(self.buf);
+            if (buffer_type == .Dynamic) {
+                self.allocator.free(self.buf);
+            }
         }
 
         /// Moves queued items to the start of storage, preserving FIFO order.
@@ -153,6 +174,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                     self.head -= n;
                 }
             }
+
             { // set unused area to undefined
                 const unused = mem.sliceAsBytes(self.buf[self.count..]);
                 @memset(unused, undefined);
@@ -163,8 +185,10 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Dynamic realloc failure is ignored, leaving the previous capacity intact.
         pub fn shrink(self: *Self, size: usize) void {
             assert(size >= self.count);
+
             if (buffer_type == .Dynamic) {
                 self.realign();
+
                 self.buf = self.allocator.realloc(self.buf, size) catch |e| switch (e) {
                     error.OutOfMemory => return, // no problem, capacity is still correct then.
                 };
@@ -175,9 +199,15 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Dynamic storage may grow; fixed storage returns `OutOfMemory` if too small.
         pub fn ensureTotalCapacity(self: *Self, size: usize) !void {
             if (self.buf.len >= size) return;
+
             if (buffer_type == .Dynamic) {
                 self.realign();
-                const new_size = if (powers_of_two) math.ceilPowerOfTwo(usize, size) catch return error.OutOfMemory else size;
+
+                const new_size = if (powers_of_two)
+                    math.ceilPowerOfTwo(usize, size) catch return error.OutOfMemory
+                else
+                    size;
+
                 self.buf = try self.allocator.realloc(self.buf, new_size);
             } else {
                 return error.OutOfMemory;
@@ -189,7 +219,9 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         pub fn ensureUnusedCapacity(self: *Self, size: usize) error{OutOfMemory}!void {
             if (self.writableLength() >= size) return;
 
-            return try self.ensureTotalCapacity(math.add(usize, self.count, size) catch return error.OutOfMemory);
+            return try self.ensureTotalCapacity(
+                math.add(usize, self.count, size) catch return error.OutOfMemory,
+            );
         }
 
         /// Returns number of items currently in fifo
@@ -222,6 +254,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Returns `len` contiguous readable items, realigning the ring if it wraps.
         pub fn readableSliceOfLen(self: *Self, len: usize) []const T {
             assert(len <= self.count);
+
             const buf = self.readableSlice(0);
             if (buf.len >= len) {
                 return buf[0..len];
@@ -235,6 +268,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Asserts that the requested count does not exceed the current queue length.
         pub fn discard(self: *Self, count: usize) void {
             assert(count <= self.count);
+
             { // set old range to undefined. Note: may be wrapped around
                 const slice = self.readableSliceMut(0);
                 if (slice.len >= count) {
@@ -243,10 +277,15 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 } else {
                     const unused = mem.sliceAsBytes(slice[0..]);
                     @memset(unused, undefined);
-                    const unused2 = mem.sliceAsBytes(self.readableSliceMut(slice.len)[0 .. count - slice.len]);
+
+                    const unused2 = mem.sliceAsBytes(
+                        self.readableSliceMut(slice.len)[0 .. count - slice.len],
+                    );
+
                     @memset(unused2, undefined);
                 }
             }
+
             if (autoalign and self.count == count) {
                 self.head = 0;
                 self.count = 0;
@@ -259,6 +298,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 } else {
                     head %= self.buf.len;
                 }
+
                 self.head = head;
                 self.count -= count;
             }
@@ -271,6 +311,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
 
             const c = self.buf[self.head];
             self.discard(1);
+
             return c;
         }
 
@@ -282,6 +323,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
             while (dst_left.len > 0) {
                 const slice = self.readableSlice(0);
                 if (slice.len == 0) break;
+
                 const n = @min(slice.len, dst_left.len);
                 @memcpy(dst_left[0..n], slice[0..n]);
                 self.discard(n);
@@ -328,10 +370,12 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 self.realign();
                 slice = self.writableSlice(0);
             }
+
             return slice;
         }
 
-        /// Update the tail location of the buffer (usually follows use of writable/writableWithSize)
+        /// Update the tail location of the buffer (usually follows use of
+        /// writable/writableWithSize).
         /// Marks `count` previously writable items as initialized and queued.
         pub fn update(self: *Self, count: usize) void {
             assert(self.count + count <= self.buf.len);
@@ -348,6 +392,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
             while (src_left.len > 0) {
                 const writable_slice = self.writableSlice(0);
                 assert(writable_slice.len != 0);
+
                 const n = @min(writable_slice.len, src_left.len);
                 @memcpy(writable_slice[0..n], src_left[0..n]);
                 self.update(n);
@@ -370,6 +415,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
             } else {
                 tail %= self.buf.len;
             }
+
             self.buf[tail] = item;
             self.update(1);
         }
@@ -399,6 +445,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
             } else {
                 head %= self.buf.len;
             }
+
             self.head = head;
             self.count += count;
         }
@@ -415,6 +462,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
                 @memcpy(slice[0..src.len], src);
             } else {
                 @memcpy(slice, src[0..slice.len]);
+
                 const slice2 = self.readableSliceMut(slice.len);
                 @memcpy(slice2[0 .. src.len - slice.len], src[slice.len..]);
             }
@@ -432,6 +480,7 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
             } else {
                 index %= self.buf.len;
             }
+
             return self.buf[index];
         }
 
@@ -441,16 +490,20 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Writes all buffered data before reading further and propagates writer errors.
         pub fn pump(self: *Self, src_reader: anytype, dest_writer: anytype) !void {
             assert(self.buf.len > 0);
+
             while (true) {
                 if (self.writableLength() > 0) {
                     const n = src_reader.read(self.writableSlice(0));
                     if (n == 0) break; // EOF
+
                     self.update(n);
                 }
+
                 const readable = self.readableSlice(0);
                 try dest_writer.writeAll(readable);
                 self.discard(readable.len);
             }
+
             // flush remaining data
             while (self.readableLength() > 0) {
                 const readable = self.readableSlice(0);
@@ -462,18 +515,25 @@ pub fn LinearFifo(comptime T: type, comptime buffer_type: LinearFifoBufferType) 
         /// Transfers queued items to a newly owned allocation and resets this FIFO.
         /// Dynamic FIFOs transfer or duplicate storage; use is unsupported for fixed storage.
         pub fn toOwnedSlice(self: *Self) Allocator.Error![]T {
-            if (self.head != 0) self.realign();
+            if (self.head != 0) {
+                self.realign();
+            }
+
             assert(self.head == 0);
             assert(self.count <= self.buf.len);
+
             const allocator = self.allocator;
             if (allocator.resize(self.buf, self.count)) {
                 const result = self.buf[0..self.count];
                 self.* = Self.init(allocator);
+
                 return result;
             }
+
             const new_memory = try allocator.dupe(T, self.buf[0..self.count]);
             allocator.free(self.buf);
             self.* = Self.init(allocator);
+
             return new_memory;
         }
     };

@@ -9,6 +9,7 @@ const ZType = @import("types.zig").ZType;
 const ContextType = enum {
     /// Use a context suitable for insertion-ordered sets.
     ordered,
+
     /// Use a context suitable for hash sets with arbitrary iteration order.
     unordered,
 };
@@ -83,16 +84,19 @@ pub fn ztypeHash(value: ZType) u64 {
                 pair.update(std.mem.asBytes(&ztypeHash(entry.value_ptr.*)));
                 sum +%= pair.finalInt();
             }
+
             hasher.update(std.mem.asBytes(&sum));
         },
         inline .set, .uset => |set| hasher.update(std.mem.asBytes(&set.content_hash)),
     }
+
     return hasher.finalInt();
 }
 
 /// Maps both zeros to one value and every NaN to another, matching `ztypeEql`.
 fn canonicalFloat(value: f64) f64 {
     if (std.math.isNan(value)) return std.math.nan(f64);
+
     return if (value == 0) 0 else value;
 }
 
@@ -111,33 +115,45 @@ fn ztypeEql(a: ZType, b: ZType) bool {
         .null => return true,
         .array => |array| {
             if (array.items.len != b.array.items.len) return false;
+
             for (array.items, b.array.items) |item, other| {
                 if (!ztypeEql(item, other)) return false;
             }
+
             return true;
         },
         .map => |map| {
             if (map.count() != b.map.count()) return false;
+
             var entries = map.iterator();
             while (entries.next()) |entry| {
                 const other = b.map.get(entry.key_ptr.*) orelse return false;
                 if (!ztypeEql(entry.value_ptr.*, other)) return false;
             }
+
             return true;
         },
         .set => |set| {
-            if (set.count() != b.set.count() or set.content_hash != b.set.content_hash) return false;
+            if (set.count() != b.set.count() or set.content_hash != b.set.content_hash) {
+                return false;
+            }
+
             for (set.hash_map.keys()) |item| {
                 if (!b.set.hash_map.contains(item)) return false;
             }
+
             return true;
         },
         .uset => |set| {
-            if (set.count() != b.uset.count() or set.content_hash != b.uset.content_hash) return false;
+            if (set.count() != b.uset.count() or set.content_hash != b.uset.content_hash) {
+                return false;
+            }
+
             var items = set.iterator();
             while (items.next()) |item| {
                 if (!b.uset.hash_map.contains(item.*)) return false;
             }
+
             return true;
         },
     }

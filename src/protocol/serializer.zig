@@ -48,10 +48,13 @@ pub fn SerializerT(comptime GenericReader: type) type {
 
         /// Owns nested values and slices produced while parsing.
         arena: std.heap.ArenaAllocator,
+
         /// Collections currently being parsed.
         depth: usize = 0,
+
         /// Deepest nesting accepted.
         max_depth: usize = MAX_DEPTH,
+
         /// Whether error values are accepted. Only servers send them.
         accept_errors: bool = true,
 
@@ -79,13 +82,17 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 '*', '%', '~', '/' => true,
                 else => false,
             };
+
             if (nested) {
                 if (self.depth == self.max_depth) return error.Unprocessable;
+
                 self.depth += 1;
             }
+
             defer if (nested) {
                 self.depth -= 1;
             };
+
             switch (request_type) {
                 '+' => return try self.serializeSimpleString(reader),
                 '$' => return try self.serializeString(reader),
@@ -137,6 +144,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
             }
 
             reader.context.pos = terminator_end;
+
             return .{ .str = buffer[start..end] };
         }
 
@@ -162,6 +170,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
             if (std.mem.eql(u8, value, "t") or std.mem.eql(u8, value, "T")) {
                 return .{ .bool = true };
             }
+
             if (std.mem.eql(u8, value, "f") or std.mem.eql(u8, value, "F")) {
                 return .{ .bool = false };
             }
@@ -191,8 +200,10 @@ pub fn SerializerT(comptime GenericReader: type) type {
             const array_len = std.fmt.parseInt(usize, bytes, 10) catch {
                 return error.InvalidLength;
             };
-            if (array_len > reader.context.buffer.len - reader.context.pos)
+
+            if (array_len > reader.context.buffer.len - reader.context.pos) {
                 return error.InvalidLength;
+            }
 
             var result = try std.array_list.Managed(types.ZType).initCapacity(
                 self.arena.allocator(),
@@ -203,12 +214,14 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 const item = try self.process(reader);
                 try result.append(item);
             }
+
             return .{ .array = result };
         }
 
         /// Consumes the null marker's remaining CRLF bytes and returns null.
         fn serializeNull(self: *Self, reader: GenericReader) SerializerError!types.ZType {
             _ = self;
+
             const buffer = reader.context.buffer;
             const pos = reader.context.pos;
             if (pos + 2 > buffer.len or
@@ -217,13 +230,16 @@ pub fn SerializerT(comptime GenericReader: type) type {
             {
                 return error.Unprocessable;
             }
+
             reader.context.pos += 2;
+
             return .{ .null = {} };
         }
 
         /// Parses an error reply; rejected unless `accept_errors` is set.
         fn serializeError(self: *Self, reader: GenericReader) SerializerError!types.ZType {
             if (!self.accept_errors) return error.Unprocessable;
+
             const error_message = try self.takeLineSlice(reader);
 
             if (error_message.len < 1) return error.Unprocessable;
@@ -246,8 +262,10 @@ pub fn SerializerT(comptime GenericReader: type) type {
             };
 
             if (entries == 0) return error.Unprocessable;
-            if (entries > (reader.context.buffer.len - reader.context.pos) / 2)
+
+            if (entries > (reader.context.buffer.len - reader.context.pos) / 2) {
                 return error.InvalidLength;
+            }
 
             var result = types.ZType.Map.init(self.arena.allocator());
 
@@ -262,6 +280,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
                     else => return error.InvalidKey,
                 }
             }
+
             return .{ .map = result };
         }
 
@@ -274,8 +293,10 @@ pub fn SerializerT(comptime GenericReader: type) type {
             const set_len = std.fmt.parseInt(usize, bytes, 10) catch {
                 return error.InvalidLength;
             };
-            if (set_len > reader.context.buffer.len - reader.context.pos)
+
+            if (set_len > reader.context.buffer.len - reader.context.pos) {
                 return error.InvalidLength;
+            }
 
             var set = types.sets.Set(types.ZType).init(
                 self.arena.allocator(),
@@ -285,6 +306,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 const item = try self.process(reader);
                 try set.insert(item);
             }
+
             return .{ .set = set };
         }
 
@@ -297,8 +319,10 @@ pub fn SerializerT(comptime GenericReader: type) type {
             const set_len = std.fmt.parseInt(usize, bytes, 10) catch {
                 return error.InvalidLength;
             };
-            if (set_len > reader.context.buffer.len - reader.context.pos)
+
+            if (set_len > reader.context.buffer.len - reader.context.pos) {
                 return error.InvalidLength;
+            }
 
             var uset = types.sets.SetUnordered(types.ZType).init(
                 self.arena.allocator(),
@@ -308,6 +332,7 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 const item = try self.process(reader);
                 try uset.insert(item);
             }
+
             return .{ .uset = uset };
         }
 
@@ -315,14 +340,18 @@ pub fn SerializerT(comptime GenericReader: type) type {
         /// Missing newlines are reported as malformed input.
         fn takeLineSlice(self: *Self, reader: GenericReader) SerializerError![]const u8 {
             _ = self;
+
             const buf = reader.context.buffer;
             const start_pos = reader.context.pos;
 
             const end_pos = std.mem.indexOfScalarPos(u8, buf, start_pos, '\n') orelse {
                 return error.Unprocessable;
             };
+
             if (end_pos == start_pos or buf[end_pos - 1] != '\r') return error.Unprocessable;
+
             reader.context.pos = end_pos + 1;
+
             return buf[start_pos .. end_pos - 1];
         }
     };

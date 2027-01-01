@@ -43,13 +43,16 @@ test "config default values ipv4" {
 test "config loads fiber stack pool capacity including zero" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
+
     for ([_]struct { source: []const u8, capacity: usize }{
         .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = 0 } }", .capacity = 0 },
         .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = 5 } }", .capacity = 5 },
     }) |case| {
         try file.create(std.testing.allocator, case.source);
+
         var config = try Config.load(std.testing.allocator, file.path, null);
         defer config.deinit();
+
         try std.testing.expectEqual(case.capacity, config.io.fiber_stack_pool_capacity);
     }
 }
@@ -57,16 +60,28 @@ test "config loads fiber stack pool capacity including zero" {
 test "config loads byte sizes from numbers and unit strings" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
+
     for ([_]struct { source: []const u8, expected: usize }{
         .{ .source = ".{ .io = .{ .fiber_stack_size = 2097152 } }", .expected = 2 * 1024 * 1024 },
         .{ .source = ".{ .io = .{ .fiber_stack_size = \"2 MiB\" } }", .expected = 2 * 1024 * 1024 },
-        .{ .source = ".{ .max_memory = \"1GiB\", .max_request_size = \"10 MiB\", .client_buffer = \"4KiB\" }", .expected = 1024 * 1024 * 1024 },
-        .{ .source = ".{ .memory = .{ .limit = \"512MiB\" }, .network = .{ .max_pending_response_bytes = \"1MiB\", .max_response_bytes = \"8MiB\" } }", .expected = 512 * 1024 * 1024 },
-        .{ .source = ".{ .aof = .{ .rewrite_min_size = \"64MiB\", .rewrite_buffer_size = \"64KiB\", .rewrite_buffer_max_size = \"256KiB\" } }", .expected = 64 * 1024 * 1024 },
+        .{
+            .source = ".{ .max_memory = \"1GiB\", .max_request_size = \"10 MiB\", .client_buffer = \"4KiB\" }",
+            .expected = 1024 * 1024 * 1024,
+        },
+        .{
+            .source = ".{ .memory = .{ .limit = \"512MiB\" }, .network = .{ .max_pending_response_bytes = \"1MiB\", .max_response_bytes = \"8MiB\" } }",
+            .expected = 512 * 1024 * 1024,
+        },
+        .{
+            .source = ".{ .aof = .{ .rewrite_min_size = \"64MiB\", .rewrite_buffer_size = \"64KiB\", .rewrite_buffer_max_size = \"256KiB\" } }",
+            .expected = 64 * 1024 * 1024,
+        },
     }) |case| {
         try file.create(std.testing.allocator, case.source);
+
         var config = try Config.load(std.testing.allocator, file.path, null);
         defer config.deinit();
+
         if (std.mem.indexOf(u8, case.source, ".fiber_stack_size") != null) {
             try std.testing.expectEqual(case.expected, config.io.fiber_stack_size);
         } else if (std.mem.indexOf(u8, case.source, ".max_memory") != null) {
@@ -75,8 +90,16 @@ test "config loads byte sizes from numbers and unit strings" {
             try std.testing.expectEqual(@as(usize, 4 * 1024), config.client_buffer);
         } else if (std.mem.indexOf(u8, case.source, ".memory") != null) {
             try std.testing.expectEqual(case.expected, config.memory.limit);
-            try std.testing.expectEqual(@as(usize, 1024 * 1024), config.network.max_pending_response_bytes);
-            try std.testing.expectEqual(@as(usize, 8 * 1024 * 1024), config.network.max_response_bytes);
+
+            try std.testing.expectEqual(
+                @as(usize, 1024 * 1024),
+                config.network.max_pending_response_bytes,
+            );
+
+            try std.testing.expectEqual(
+                @as(usize, 8 * 1024 * 1024),
+                config.network.max_response_bytes,
+            );
         } else {
             try std.testing.expectEqual(case.expected, config.aof.rewrite_min_size);
             try std.testing.expectEqual(@as(usize, 64 * 1024), config.aof.rewrite_buffer_size);
@@ -88,36 +111,64 @@ test "config loads byte sizes from numbers and unit strings" {
 test "config rejects invalid byte size strings" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
+
     for ([_][]const u8{
         ".{ .max_request_size = \"10MB\" }",
         ".{ .io = .{ .fiber_stack_size = \"four MiB\" } }",
         ".{ .memory = .{ .limit = \"18446744073709551615GiB\" } }",
     }) |source| {
         try file.create(std.testing.allocator, source);
-        try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, file.path, null));
+
+        try std.testing.expectError(
+            error.ParseZon,
+            Config.load(std.testing.allocator, file.path, null),
+        );
     }
 }
 
 test "config loads per-shard allocator pool size" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
+
     try file.create(std.testing.allocator, ".{ .memory = .{ .allocator_pool_size = \"1MiB\" } }");
+
     var config = try Config.load(std.testing.allocator, file.path, null);
     defer config.deinit();
+
     try std.testing.expectEqual(@as(usize, 1024 * 1024), config.memory.allocator_pool_size);
 }
 
 test "config loads maintenance, daemon, log and network extensions" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
-    try file.create(std.testing.allocator,
+
+    try file.create(
+        std.testing.allocator,
         \\.{
         \\    .io = .{ .busy_poll_us = 50 },
         \\    .network = .{ .write_timeout_ms = 2500, .accept_backlog = 256 },
-        \\    .maintenance = .{ .expired_key_purge_interval_ms = 250, .shutdown_timeout_ms = 8000, .save_on_shutdown = false, .flush_aof_on_shutdown = false },
-        \\    .daemon = .{ .enabled = true, .pid_path = "./tmp/zcached.pid", .working_directory = "./tmp" },
-        \\    .log = .{ .level = .warning, .path = "./tmp/zcached.log", .stdout = true, .flush_interval_ms = 250, .buffer_size = "8KiB", .batch_size = "32KiB", .max_buffer_size = "128KiB" },
+        \\    .maintenance = .{
+        \\        .expired_key_purge_interval_ms = 250,
+        \\        .shutdown_timeout_ms = 8000,
+        \\        .save_on_shutdown = false,
+        \\        .flush_aof_on_shutdown = false,
+        \\    },
+        \\    .daemon = .{
+        \\        .enabled = true,
+        \\        .pid_path = "./tmp/zcached.pid",
+        \\        .working_directory = "./tmp",
+        \\    },
+        \\    .log = .{
+        \\        .level = .warning,
+        \\        .path = "./tmp/zcached.log",
+        \\        .stdout = true,
+        \\        .flush_interval_ms = 250,
+        \\        .buffer_size = "8KiB",
+        \\        .batch_size = "32KiB",
+        \\        .max_buffer_size = "128KiB",
+        \\    },
         \\}
+        ,
     );
 
     var config = try Config.load(std.testing.allocator, file.path, null);
@@ -144,6 +195,7 @@ test "config loads maintenance, daemon, log and network extensions" {
 
 test "config can enable network payload logging explicitly" {
     var config_file = try ConfigFile.init(testPath(@src().line));
+
     const override: []const u8 =
         \\ .{
         \\     .log_network_payloads = true,
@@ -166,15 +218,32 @@ test "TLS config requires server credentials and a CA for client verification" {
         .cert_path = "server-chain.pem",
         .key_path = "server-key.pem",
     };
+
     try valid_encryption.validate();
 
     const invalid_configs = [_]TLSConfig{
         .{ .enabled = true },
         .{ .enabled = true, .cert_path = "", .key_path = "server-key.pem" },
-        .{ .enabled = true, .cert_path = "server-chain.pem", .key_path = "server-key.pem", .verify_mode = .peer },
-        .{ .enabled = true, .cert_path = "server-chain.pem", .key_path = "server-key.pem", .verify_mode = .fail_if_no_peer_cert },
-        .{ .enabled = true, .cert_path = "server-chain.pem", .key_path = "server-key.pem", .ca_path = "" },
+        .{
+            .enabled = true,
+            .cert_path = "server-chain.pem",
+            .key_path = "server-key.pem",
+            .verify_mode = .peer,
+        },
+        .{
+            .enabled = true,
+            .cert_path = "server-chain.pem",
+            .key_path = "server-key.pem",
+            .verify_mode = .fail_if_no_peer_cert,
+        },
+        .{
+            .enabled = true,
+            .cert_path = "server-chain.pem",
+            .key_path = "server-key.pem",
+            .ca_path = "",
+        },
     };
+
     for (invalid_configs) |config| {
         try std.testing.expectError(error.InvalidTLSConfig, config.validate());
     }
@@ -186,20 +255,26 @@ test "TLS config requires server credentials and a CA for client verification" {
         .ca_path = "client-ca.pem",
         .verify_mode = .fail_if_no_peer_cert,
     };
+
     try mutual_tls.validate();
 }
 
 test "config loads memory sharding settings alongside legacy memory limit" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     defer config_file.deinit();
-    try config_file.create(std.testing.allocator,
+
+    try config_file.create(
+        std.testing.allocator,
         \\.{
         \\    .max_memory = 4096,
         \\    .memory = .{ .shard_count = 3, .default_capacity = 8, .limit = 8192 },
         \\}
+        ,
     );
+
     var config = try Config.load(std.testing.allocator, config_file.path, null);
     defer config.deinit();
+
     try std.testing.expectEqual(@as(usize, 3), config.memory.shard_count);
     try std.testing.expectEqual(@as(usize, 8), config.memory.default_capacity);
     try std.testing.expectEqual(@as(usize, 8192), config.memory.limit);
@@ -209,8 +284,10 @@ test "config loads memory sharding settings alongside legacy memory limit" {
 test "config loads typed network, snapshot and logging sections" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
+
     const allocator = std.testing.allocator;
-    try file.create(allocator,
+    try file.create(
+        allocator,
         \\.{
         \\    .network = .{
         \\        .idle_timeout_ms = 30000,
@@ -230,9 +307,12 @@ test "config loads typed network, snapshot and logging sections" {
         \\    .snapshot = .{ .path = "./tmp/snapshots", .interval_secs = 60, .keep_last = 3 },
         \\    .log = .{ .level = .@"error" },
         \\}
+        ,
     );
+
     var config = try Config.load(allocator, file.path, null);
     defer config.deinit();
+
     try std.testing.expectEqual(@as(u32, 30000), config.network.idle_timeout_ms);
     try std.testing.expectEqual(@as(u32, 5000), config.network.request_timeout_ms);
     try std.testing.expectEqual(@as(usize, 64), config.network.max_pipeline_commands);
@@ -253,28 +333,66 @@ test "config loads typed network, snapshot and logging sections" {
 test "config rejects invalid operational settings" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
+
     const allocator = std.testing.allocator;
     for ([_]struct { source: []const u8, failure: anyerror }{
         .{ .source = ".{ .network = .{ .request_timeout_ms = -1 } }", .failure = error.ParseZon },
         .{ .source = ".{ .io = .{ .fiber_stack_pool_capacity = -1 } }", .failure = error.ParseZon },
         .{ .source = ".{ .io = .{ .busy_poll_us = -1 } }", .failure = error.ParseZon },
-        .{ .source = ".{ .network = .{ .idle_timeout_ms = 4294967296 } }", .failure = error.ParseZon },
+        .{
+            .source = ".{ .network = .{ .idle_timeout_ms = 4294967296 } }",
+            .failure = error.ParseZon,
+        },
         .{ .source = ".{ .snapshot = .{ .path = \"\" } }", .failure = error.InvalidSnapshotPath },
         .{ .source = ".{ .auth = .{ .path = \"\" } }", .failure = error.InvalidAuthPath },
-        .{ .source = ".{ .memory = .{ .allocator_pool_size = \"513KiB\" } }", .failure = error.InvalidAllocatorPoolSize },
-        .{ .source = ".{ .memory = .{ .pool_growth_chunk = \"127KiB\" } }", .failure = error.InvalidPoolGrowthChunk },
-        .{ .source = ".{ .memory = .{ .pool_shrink_threshold = 1.1 } }", .failure = error.InvalidPoolShrinkSettings },
-        .{ .source = ".{ .memory = .{ .pool_shrink_threshold = 0.5, .pool_shrink_factor = 0 } }", .failure = error.InvalidPoolShrinkSettings },
-        .{ .source = ".{ .memory = .{ .allocator_pool_size = \"512KiB\", .pool_growth_chunk = \"128KiB\", .huge_pages = true } }", .failure = error.InvalidHugePageConfiguration },
-        .{ .source = ".{ .network = .{ .accept_backlog = 0 } }", .failure = error.InvalidAcceptBacklog },
-        .{ .source = ".{ .log = .{ .buffer_size = \"0B\" } }", .failure = error.InvalidLogBufferSettings },
-        .{ .source = ".{ .maintenance = .{ .expired_key_purge_interval_ms = 0 } }", .failure = error.InvalidMaintenanceSettings },
-        .{ .source = ".{ .aof = .{ .buffer_size = \"0B\" } }", .failure = error.InvalidAOFBufferSettings },
-        .{ .source = ".{ .snapshot = .{ .path = \"./persist\" }, .log = .{ .level = .verbose } }", .failure = error.ParseZon },
+        .{
+            .source = ".{ .memory = .{ .allocator_pool_size = \"513KiB\" } }",
+            .failure = error.InvalidAllocatorPoolSize,
+        },
+        .{
+            .source = ".{ .memory = .{ .pool_growth_chunk = \"127KiB\" } }",
+            .failure = error.InvalidPoolGrowthChunk,
+        },
+        .{
+            .source = ".{ .memory = .{ .pool_shrink_threshold = 1.1 } }",
+            .failure = error.InvalidPoolShrinkSettings,
+        },
+        .{
+            .source = ".{ .memory = .{ .pool_shrink_threshold = 0.5, .pool_shrink_factor = 0 } }",
+            .failure = error.InvalidPoolShrinkSettings,
+        },
+        .{
+            .source = ".{ .memory = .{ .allocator_pool_size = \"512KiB\", .pool_growth_chunk = \"128KiB\", .huge_pages = true } }",
+            .failure = error.InvalidHugePageConfiguration,
+        },
+        .{
+            .source = ".{ .network = .{ .accept_backlog = 0 } }",
+            .failure = error.InvalidAcceptBacklog,
+        },
+        .{
+            .source = ".{ .log = .{ .buffer_size = \"0B\" } }",
+            .failure = error.InvalidLogBufferSettings,
+        },
+        .{
+            .source = ".{ .maintenance = .{ .expired_key_purge_interval_ms = 0 } }",
+            .failure = error.InvalidMaintenanceSettings,
+        },
+        .{
+            .source = ".{ .aof = .{ .buffer_size = \"0B\" } }",
+            .failure = error.InvalidAOFBufferSettings,
+        },
+        .{
+            .source = ".{ .snapshot = .{ .path = \"./persist\" }, .log = .{ .level = .verbose } }",
+            .failure = error.ParseZon,
+        },
     }) |case| {
         try file.create(allocator, case.source);
+
         const result = Config.load(allocator, file.path, null);
-        if (result) |config| config.deinit() else |_| {}
+        if (result) |config| {
+            config.deinit();
+        } else |_| {}
+
         try std.testing.expectError(case.failure, result);
     }
 }
@@ -322,6 +440,7 @@ test "config load custom values ipv6" {
         0xf8, 0x82, 0x70, 0x6d,
         0x15, 0xeb, 0x1f, 0xd1,
     };
+
     const address = Address.initIp6(addr, 1234, 0, 0);
 
     try std.testing.expect(config.address.eql(address));
@@ -335,6 +454,7 @@ test "config load custom values ipv6" {
 test "config rejects empty port" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     config_file.address = "1fa7:68c4:a912:a3a7:f882:706d:15eb:1fd1";
+
     // in case there is empty port or another integer value
     // parsing will fail and default values will be loaded.
     config_file.port = "";
@@ -342,11 +462,15 @@ test "config rejects empty port" {
     try config_file.create(std.testing.allocator, null);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects empty address" {
     var config_file = try ConfigFile.init(testPath(@src().line));
+
     // address will be ignored and port will be loaded
     config_file.address = "";
     config_file.port = "1234";
@@ -354,12 +478,16 @@ test "config rejects empty address" {
     try config_file.create(std.testing.allocator, null);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseFailed, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseFailed,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects empty workers" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     config_file.address = "1fa7:68c4:a912:a3a7:f882:706d:15eb:1fd1";
+
     // in case there is empty port or another integer value
     // parsing will fail and default values will be loaded.
     config_file.workers = "";
@@ -367,7 +495,10 @@ test "config rejects empty workers" {
     try config_file.create(std.testing.allocator, null);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config load custom values whitelist" {
@@ -427,7 +558,10 @@ test "config rejects object whitelist" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects string whitelist" {
@@ -449,7 +583,10 @@ test "config rejects string whitelist" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects integer whitelist" {
@@ -472,7 +609,10 @@ test "config rejects integer whitelist" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config load custom values only root" {
@@ -505,7 +645,10 @@ test "config rejects empty file" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects malformed partial config" {
@@ -523,24 +666,39 @@ test "config rejects malformed partial config" {
     try config_file.create(std.testing.allocator, override);
     defer config_file.deinit();
 
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects unknown root fields" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     try config_file.create(std.testing.allocator, ".{ .unknown_option = 1 }");
     defer config_file.deinit();
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config rejects overflowing port and zero workers" {
     var config_file = try ConfigFile.init(testPath(@src().line));
     try config_file.create(std.testing.allocator, ".{ .port = 70000 }");
     defer config_file.deinit();
-    try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, config_file.path, null));
+
+    try std.testing.expectError(
+        error.ParseZon,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 
     try config_file.create(std.testing.allocator, ".{ .workers = 0 }");
-    try std.testing.expectError(error.InvalidWorkerCount, Config.load(std.testing.allocator, config_file.path, null));
+
+    try std.testing.expectError(
+        error.InvalidWorkerCount,
+        Config.load(std.testing.allocator, config_file.path, null),
+    );
 }
 
 test "config loads AOF strategy path and rewrite thresholds" {
@@ -575,15 +733,28 @@ test "config rejects a named file that does not exist without creating its direc
         error.FileNotFound,
         Config.load(std.testing.allocator, directory ++ "/zcached.conf.zon", null),
     );
+
     try std.testing.expectError(error.FileNotFound, fs.cwd().statFile(directory));
 }
 
 test "config rejects text that is not ZON" {
     var file = try ConfigFile.init(testPath(@src().line));
     defer file.deinit();
-    for ([_][]const u8{ "garbage", "{}", ".{ .port = }", ".{ .port = 1 + 1 }", "\x00", ".{ .a = .{} } }" }) |source| {
+
+    for ([_][]const u8{
+        "garbage",
+        "{}",
+        ".{ .port = }",
+        ".{ .port = 1 + 1 }",
+        "\x00",
+        ".{ .a = .{} } }",
+    }) |source| {
         try file.create(std.testing.allocator, source);
-        try std.testing.expectError(error.ParseZon, Config.load(std.testing.allocator, file.path, null));
+
+        try std.testing.expectError(
+            error.ParseZon,
+            Config.load(std.testing.allocator, file.path, null),
+        );
     }
 }
 
@@ -595,6 +766,7 @@ test "startup warnings name ignored options, defaults, and an exposed auth file"
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = auth_path, .data = ".{}" });
     defer fs.cwd().deleteFile(auth_path) catch {};
     defer fs.cwd().deleteFile(log_path) catch {};
+
     var logger = try Logger.init(std.testing.allocator, log_path, false);
     defer logger.deinit();
 
@@ -605,36 +777,56 @@ test "startup warnings name ignored options, defaults, and an exposed auth file"
 
     config.missing_file = true;
     config.auth = .{ .enabled = true, .path = auth_path };
+
     if (builtin.os.tag != .windows) {
         const file = try fs.cwd().openFile(auth_path, .{});
         defer file.close();
+
         try file.inner.setPermissions(std.testing.io, .fromMode(0o640));
     }
+
     config.logWarnings(&logger);
 
     var buffer: [2048]u8 = undefined;
     const file = try fs.cwd().openFile(log_path, .{});
     defer file.close();
+
     const text = buffer[0..try file.readAll(buffer[0..@min(buffer.len, (try file.stat()).size)])];
-    for ([_][]const u8{ "event=config_missing", "without authentication" }) |expected|
+    for ([_][]const u8{ "event=config_missing", "without authentication" }) |expected| {
         try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
-    if (builtin.os.tag != .windows)
-        try std.testing.expect(std.mem.indexOf(u8, text, "event=auth_file_exposed path=./tmp/exposed-auth.zon mode=640;") != null);
+    }
+
+    if (builtin.os.tag != .windows) {
+        try std.testing.expect(
+            std.mem.indexOf(
+                u8,
+                text,
+                "event=auth_file_exposed path=./tmp/exposed-auth.zon mode=640;",
+            ) != null,
+        );
+    }
 }
 
 test "client_buffer must be positive and at most 16 MiB" {
     const path = "./tmp/client-buffer.zon";
     try fs.cwd().makePath("./tmp");
     defer fs.cwd().deleteFile(path) catch {};
+
     for ([_]struct { size: []const u8, valid: bool }{
         .{ .size = "0", .valid = false },
         .{ .size = "1", .valid = true },
         .{ .size = "\"16MiB\"", .valid = true },
         .{ .size = "16777217", .valid = false },
     }) |case| {
-        const source = try std.fmt.allocPrint(std.testing.allocator, ".{{ .client_buffer = {s} }}", .{case.size});
+        const source = try std.fmt.allocPrint(
+            std.testing.allocator,
+            ".{{ .client_buffer = {s} }}",
+            .{case.size},
+        );
         defer std.testing.allocator.free(source);
+
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = source });
+
         if (Config.load(std.testing.allocator, path, null)) |loaded| {
             var config = loaded;
             config.deinit();

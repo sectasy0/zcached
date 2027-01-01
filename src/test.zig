@@ -1,3 +1,5 @@
+//! Collects the unit tests of the server and its modules.
+
 comptime {
     _ = @import("tests/helper.zig");
     _ = @import("tests/protocol/handler.zig");
@@ -13,7 +15,10 @@ comptime {
     _ = @import("tests/server/logger.zig");
     _ = @import("tests/server/record_queue.zig");
     _ = @import("tests/server/journal_queue.zig");
-    if (@import("builtin").os.tag != .windows) _ = @import("tests/server/daemon.zig");
+    if (@import("builtin").os.tag != .windows) {
+        _ = @import("tests/server/daemon.zig");
+    }
+
     _ = @import("tests/server/utils.zig");
 
     _ = @import("tests/background/fifo.zig");

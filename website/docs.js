@@ -16,6 +16,7 @@ const documents = [
   { id: "commands", title: "Commands", section: "Develop", path: "../docs/internals/commands.md" },
   { id: "network-architecture", title: "Network architecture", section: "Internals", path: "../docs/internals/network_architecture.md" },
   { id: "persistence-formats", title: "Persistence formats", section: "Internals", path: "../docs/internals/persistence_formats.md" },
+  { id: "contributing", title: "Contributing", section: "Project", path: "../docs/contributing.md" },
   { id: "benchmarking", title: "Benchmarking", section: "Project", path: "../docs/benchmarking.md" },
   { id: "roadmap", title: "Roadmap", section: "Project", path: "../docs/roadmap.md" },
   { id: "release-history", title: "Release history", section: "Project", path: "../docs/release_history.md" },

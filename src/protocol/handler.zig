@@ -17,8 +17,10 @@ pub fn ProtocolHandlerT(comptime GenericReader: type) type {
         const Self = @This();
 
         const Serializer = SerializerT(GenericReader);
+
         /// Parses incoming wire data using the configured reader type.
         serializer: Serializer,
+
         /// Encodes typed values into protocol wire data.
         deserializer: Deserializer,
 
@@ -30,6 +32,7 @@ pub fn ProtocolHandlerT(comptime GenericReader: type) type {
         pub fn init(allocator: std.mem.Allocator) !Self {
             var serializer = try Serializer.init(allocator);
             serializer.accept_errors = false;
+
             return Self{
                 .serializer = serializer,
                 .deserializer = Deserializer.init(allocator),

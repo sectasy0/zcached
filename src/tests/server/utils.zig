@@ -8,6 +8,7 @@ test "enumTypeFromStr" {
         a,
         b,
     };
+
     const str = "A";
     const expected = Tag.a;
     const actual = utils.enumTypeFromStr(Tag, str).?;
@@ -17,10 +18,12 @@ test "enumTypeFromStr" {
 test "createPath creates missing parent directories" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+
     var buffer: [128]u8 = undefined;
     const parent = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/a/b", .{&tmp.sub_path});
 
     try expectCreatesParent(parent);
+
     // An existing directory is not an error.
     try expectCreatesParent(parent);
 }
@@ -28,10 +31,12 @@ test "createPath creates missing parent directories" {
 test "createPath accepts an absolute path" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+
     var buffer: [128]u8 = undefined;
     const base = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
     const absolute = try fs.cwd().realpathAlloc(std.testing.allocator, base);
     defer std.testing.allocator.free(absolute);
+
     const parent = try fs.path.join(std.testing.allocator, &.{ absolute, "a", "b" });
     defer std.testing.allocator.free(parent);
 

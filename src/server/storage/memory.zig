@@ -1,4 +1,5 @@
 //! Storage facade over the sharded in-memory fabric and snapshot persistence.
+
 const std = @import("std");
 const types = @import("../../protocol/types.zig");
 const snapshot = @import("snapshot.zig");
@@ -15,7 +16,10 @@ config: Config,
 
 pub fn init(allocator: std.mem.Allocator, config: Config, persister: *snapshot.Handler) !Memory {
     var settings = config.memory;
-    if (settings.limit == 0) settings.limit = config.max_memory;
+    if (settings.limit == 0) {
+        settings.limit = config.max_memory;
+    }
+
     return .{
         .fabric = try Fabric.init(allocator, settings),
         .allocator = allocator,
@@ -70,7 +74,12 @@ pub fn getCopy(self: *Memory, key: []const u8, allocator: std.mem.Allocator) !ty
 
 /// Returns null if absent, or an owned value copy; free result.value with
 /// types.ztype_free using allocator.
-pub fn getEx(self: *Memory, key: []const u8, action: Fabric.GetExAction, allocator: std.mem.Allocator) !?Fabric.GetExResult {
+pub fn getEx(
+    self: *Memory,
+    key: []const u8,
+    action: Fabric.GetExAction,
+    allocator: std.mem.Allocator,
+) !?Fabric.GetExResult {
     return self.fabric.getEx(key, action, allocator);
 }
 
@@ -83,7 +92,12 @@ pub fn append(self: *Memory, key: []const u8, suffix: []const u8) !Fabric.Update
 }
 
 /// Returns an owned value copy; free result.value with types.ztype_free using allocator.
-pub fn getOrSet(self: *Memory, key: []const u8, fallback: types.ZType, allocator: std.mem.Allocator) !Fabric.GetOrSetResult {
+pub fn getOrSet(
+    self: *Memory,
+    key: []const u8,
+    fallback: types.ZType,
+    allocator: std.mem.Allocator,
+) !Fabric.GetOrSetResult {
     return self.fabric.getOrSet(key, fallback, allocator);
 }
 
@@ -156,6 +170,7 @@ pub fn iterator(self: *Memory) Fabric.Iterator {
 pub fn historicalIterator(self: *Memory) Fabric.Iterator {
     var result = self.fabric.iterator();
     result.now = 0;
+
     return result;
 }
 

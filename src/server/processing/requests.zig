@@ -28,8 +28,10 @@ const Protocol = proto.ProtocolHandlerT(fixed_buffer_stream.FixedBufferStream.Re
 
 /// Command executor whose allocator is switched to the protocol arena per request.
 cmd_handler: commands.Handler,
+
 /// Shared configuration and server resources used for logging, storage, and errors.
 context: Context,
+
 /// Serializer/deserializer state reused across requests and reset after processing.
 protocol: Protocol,
 
@@ -60,9 +62,12 @@ pub fn deframe(self: *Processor, connection: *Connection) void {
 fn deframeUncommitted(self: *Processor, connection: *Connection) void {
     const watermark = self.context.config.network.max_pending_response_bytes;
     const max_commands = self.context.config.network.max_pipeline_commands;
+
     // GET and SET are the most frequent commands. They need no parsed values unless the
     // request must be authorized or logged.
-    const plain_requests = !self.context.config.auth.enabled and !self.context.config.log_network_payloads;
+    const plain_requests = !self.context.config.auth.enabled and
+        !self.context.config.log_network_payloads;
+
     var processed: usize = 0;
 
     while ((watermark == 0 or connection.pendingOutput() < watermark) and
@@ -73,6 +78,7 @@ fn deframeUncommitted(self: *Processor, connection: *Connection) void {
                 self.cmd_handler.unreported.commands += 1;
                 self.processGet(connection, key);
                 processed += 1;
+
                 continue;
             }
 
@@ -80,13 +86,16 @@ fn deframeUncommitted(self: *Processor, connection: *Connection) void {
                 self.cmd_handler.unreported.commands += 1;
                 self.processPlainSet(connection, set);
                 processed += 1;
+
                 continue;
             }
         }
+
         if (connection.hasForeignInput()) {
             self.sendError(connection, error.Unprocessable);
             connection.discardInput();
             connection.closing = true;
+
             return;
         }
 
@@ -113,6 +122,7 @@ pub fn process(self: *Processor, connection: *Connection, request: []u8) void {
 /// would acknowledge lost data: one error replaces them, and the connection must be closed.
 fn commit(self: *Processor, connection: *Connection, start: usize) void {
     defer self.cmd_handler.reportMetrics();
+
     self.cmd_handler.commit() catch |err| {
         connection.truncateOutput(start);
         self.sendError(connection, err);
@@ -122,8 +132,10 @@ fn commit(self: *Processor, connection: *Connection, start: usize) void {
 
 fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) void {
     defer self.protocol.reset();
+
     self.cmd_handler.unreported.commands += 1;
     self.cmd_handler.allocator = self.protocol.serializer.arena.allocator();
+
     var stream = fixed_buffer_stream.fixedBufferStream(request);
     const reader = stream.reader();
 
@@ -132,6 +144,7 @@ fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) 
         self.sendError(connection, if (err == error.EndOfStream) error.Unprocessable else err);
         return;
     };
+
     if (stream.pos != request.len) {
         self.sendError(connection, error.Unprocessable);
         return;
@@ -144,17 +157,25 @@ fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) 
 
     const command_set = &result.array;
     defer command_set.deinit();
+
     const max_response = self.context.config.network.max_response_bytes;
+
     const is_auth = command_set.items.len > 0 and command_set.items[0] == .str and
         std.ascii.eqlIgnoreCase(command_set.items[0].str, "AUTH");
+
     if (is_auth) {
         self.authenticate(connection, command_set);
         return;
     }
+
     if (self.context.config.auth.enabled) {
         self.context.resources.auth.authorize(&connection.auth, command_set.items) catch |err| {
-            if (err == error.NoPermission) self.context.resources.metrics.authorizationDenied();
+            if (err == error.NoPermission) {
+                self.context.resources.metrics.authorizationDenied();
+            }
+
             self.sendError(connection, err);
+
             return;
         };
     }
@@ -169,7 +190,10 @@ fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) 
             self.failCommand(connection, error.InvalidCommand);
         } else if (args[0] != .str) {
             self.failCommand(connection, error.KeyNotString);
-        } else self.processGet(connection, args[0].str);
+        } else {
+            self.processGet(connection, args[0].str);
+        }
+
         return;
     }
 
@@ -185,6 +209,7 @@ fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) 
         self.sendError(connection, err);
         return;
     };
+
     if (max_response != 0 and encoded_len > max_response -| 1) {
         self.sendError(connection, error.ResponseTooLarge);
         return;
@@ -194,16 +219,22 @@ fn processUncommitted(self: *Processor, connection: *Connection, request: []u8) 
     Deserializer.write(&connection.tx_accumulator, cmd_result.ok) catch |err| {
         connection.tx_accumulator.shrinkRetainingCapacity(start);
         self.sendError(connection, err);
+
         return;
     };
+
     connection.tx_accumulator.append(consts.EXT_CHAR) catch |err| {
         connection.tx_accumulator.shrinkRetainingCapacity(start);
         self.sendError(connection, err);
+
         return;
     };
 
     if (self.context.config.log_network_payloads) {
-        self.context.resources.logger.logEvent(.Response, connection.tx_accumulator.items[start .. connection.tx_accumulator.items.len - 1]);
+        self.context.resources.logger.logEvent(
+            .Response,
+            connection.tx_accumulator.items[start .. connection.tx_accumulator.items.len - 1],
+        );
     }
 }
 
@@ -216,37 +247,49 @@ fn authenticate(
         self.sendError(connection, error.InvalidCommand);
         return;
     }
+
     if (command_set.items.len != 2 or command_set.items[1] != .str) {
         self.sendError(connection, error.InvalidCommand);
         return;
     }
+
     if (std.ascii.eqlIgnoreCase(command_set.items[1].str, "RELOAD")) {
         self.context.resources.auth.reload(&connection.auth, self.context.config.auth) catch |err| {
             if (err == error.NoPermission) {
                 self.sendError(connection, err);
                 return;
             }
+
             self.context.resources.metrics.authReloadFailed();
             self.sendError(connection, error.AuthReloadFailed);
+
             return;
         };
+
         self.context.resources.metrics.authReloaded();
         self.sendSimple(connection, "OK");
+
         return;
     }
+
     self.context.resources.auth.authenticate(
         &connection.auth,
         command_set.items[1].str,
         self.context.config.auth,
     ) catch |err| {
         const auth = self.context.resources.auth;
-        if (auth.failure_log.admit()) |suppressed| self.context.resources.logger.warn(
-            "event=auth_failed address={f} error={s} suppressed={d}",
-            .{ connection.address, @errorName(err), suppressed },
-        );
+        if (auth.failure_log.admit()) |suppressed| {
+            self.context.resources.logger.warn(
+                "event=auth_failed address={f} error={s} suppressed={d}",
+                .{ connection.address, @errorName(err), suppressed },
+            );
+        }
+
         self.sendError(connection, err);
+
         return;
     };
+
     self.sendSimple(connection, "OK");
 }
 
@@ -255,8 +298,10 @@ fn sendSimple(self: *Processor, connection: *Connection, text: []const u8) void 
     Deserializer.write(&connection.tx_accumulator, .{ .sstr = text }) catch |err| {
         connection.tx_accumulator.shrinkRetainingCapacity(start);
         self.sendError(connection, err);
+
         return;
     };
+
     connection.tx_accumulator.append(consts.EXT_CHAR) catch |err| {
         connection.tx_accumulator.shrinkRetainingCapacity(start);
         self.sendError(connection, err);
@@ -276,28 +321,35 @@ fn processGet(self: *Processor, connection: *Connection, key: []const u8) void {
         .max_response = self.context.config.network.max_response_bytes,
         .share = connection.canInsert(),
     };
+
     fabric.withNode(key, &output, appendNode) catch |err| {
         connection.truncateOutput(output_start);
         self.failCommand(connection, err);
+
         return;
     };
 
     connection.tx_accumulator.append(consts.EXT_CHAR) catch |err| {
         connection.truncateOutput(output_start);
         self.sendError(connection, err);
+
         return;
     };
 
     if (self.context.config.log_network_payloads) {
         const logger = self.context.resources.logger;
-        const reply = connection.tx_accumulator.items[output_start .. connection.tx_accumulator.items.len - 1];
+        const output_end = connection.tx_accumulator.items.len - 1;
+        const reply = connection.tx_accumulator.items[output_start..output_end];
         if (connection.insertions.items.len == insertions_start) {
             logger.logEvent(.Response, reply);
         } else {
             // The connection keeps the value until it has sent the reply.
             const insertion = connection.insertions.items[insertions_start];
             const split = insertion.position - output_start;
-            logger.logEventParts(.Response, &.{ reply[0..split], insertion.shared.text, reply[split..] });
+            logger.logEventParts(
+                .Response,
+                &.{ reply[0..split], insertion.shared.text, reply[split..] },
+            );
         }
     }
 }
@@ -315,6 +367,7 @@ fn processPlainSet(self: *Processor, connection: *Connection, set: Connection.Pl
         self.sendError(connection, error.ResponseTooLarge);
         return;
     }
+
     connection.tx_accumulator.appendSlice(reply) catch |err| {
         self.sendError(connection, err);
     };
@@ -332,6 +385,7 @@ fn failCommand(
 /// Reports whether a request may carry a token, even if its name has a type that AUTH rejects.
 fn namesAuth(command_set: []const ZType) bool {
     if (command_set.len == 0) return false;
+
     return switch (command_set[0]) {
         .str, .sstr => |name| std.ascii.eqlIgnoreCase(name, "AUTH"),
         else => false,
@@ -350,6 +404,7 @@ const ValueOutput = struct {
     connection: *Connection,
     fabric: *Fabric,
     max_response: usize,
+
     /// Whether large strings are sent from the storage. Otherwise they are copied.
     share: bool,
 };
@@ -357,28 +412,36 @@ const ValueOutput = struct {
 fn appendNode(output: *const ValueOutput, node: *Fabric.Shard.Node) !void {
     const value = node.value();
     const encoded_len = try Deserializer.encodedLen(value);
-    if (output.max_response != 0 and encoded_len > output.max_response -| 1)
+    if (output.max_response != 0 and encoded_len > output.max_response -| 1) {
         return error.ResponseTooLarge;
+    }
 
     const connection = output.connection;
     if (output.share) {
         if (output.fabric.share(node)) |shared| {
             errdefer shared.cancel();
+
             try connection.tx_accumulator.print("${d}\r\n", .{shared.text.len});
             try connection.tx_accumulator.ensureUnusedCapacity(2);
             try connection.insert(shared);
             connection.tx_accumulator.appendSliceAssumeCapacity("\r\n");
+
             return;
         }
     }
+
     try Deserializer.write(&connection.tx_accumulator, value);
 }
 
 /// Writes an error response; failures to write are logged because this path cannot return them.
 fn sendError(self: *Processor, connection: *Connection, err: anyerror) void {
     self.context.resources.metrics.commandFailed(&self.cmd_handler.unreported, err);
+
     errors.handle(connection.out(), err, self.context.resources.logger) catch |write_error| {
-        self.context.resources.logger.err("event=error_response_write_failed error={s}", .{@errorName(write_error)});
+        self.context.resources.logger.err(
+            "event=error_response_write_failed error={s}",
+            .{@errorName(write_error)},
+        );
     };
 }
 

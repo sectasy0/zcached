@@ -8,6 +8,7 @@ const consts = @import("consts.zig");
 pub fn main() !void {
     var threaded_io = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer threaded_io.deinit();
+
     const io = threaded_io.io();
 
     const address = try std.Io.net.IpAddress.parse(consts.HOST, consts.PORT);

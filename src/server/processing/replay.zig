@@ -20,24 +20,32 @@ pub fn replay(aof: *AOF) !void {
 
     const bytes = try aof.recover();
     defer allocator.free(bytes);
+
     if (bytes.len == 0) return;
 
     var staged = try Memory.init(allocator, memory.config, memory.persister);
     defer staged.deinit();
+
     staged.fabric.replaying = true;
+
     {
         var iterator = memory.historicalIterator();
         defer iterator.deinit();
-        while (iterator.next()) |entry|
+
+        while (iterator.next()) |entry| {
             try staged.putExpiring(entry.key, entry.value, entry.expired_at);
+        }
     }
 
     var protocol: Protocol = try .init(allocator);
     defer protocol.deinit();
+
     protocol.serializer.max_depth = @TypeOf(protocol.serializer).MAX_STORED_DEPTH;
+
     var context = aof.context;
     context.resources.aof = null;
     context.resources.memory = &staged;
+
     var handler: Commands.Handler = .init(allocator, context);
     handler.replaying = true;
 
@@ -45,20 +53,24 @@ pub fn replay(aof: *AOF) !void {
     var records: AOF.Records = .{ .bytes = bytes };
     while (records.next()) |record| : (replayed += 1) {
         defer protocol.reset();
+
         var stream = fixed_buffer_stream.fixedBufferStream(record);
         const command = protocol.serialize(stream.reader()) catch {
             logger.err("# malformed complete record in AOF replay", .{});
             return error.InvalidFile;
         };
+
         if (command != .array or stream.pos != record.len) {
             logger.err("# invalid record in AOF replay", .{});
             return error.InvalidFile;
         }
+
         var result = handler.process(&command.array);
         if (result != .ok) {
             logger.err("# invalid command in AOF replay: {any}", .{result.err});
             return error.InvalidFile;
         }
+
         handler.free(&command.array, &result);
     }
 

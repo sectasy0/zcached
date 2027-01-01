@@ -1,4 +1,5 @@
 //! TCP listener lifecycle, accepted connections, and optional TLS upgrades.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const Address = @import("address.zig").Address;
@@ -12,12 +13,16 @@ const StreamServer = @This();
 
 /// Listener and TLS configuration chosen at initialization.
 options: Options,
+
 /// I/O backend used by the listener and TLS setup.
 io: std.Io,
+
 /// Shared server TLS context, when TLS support is compiled in and configured.
 tls_ctx: if (build_options.tls_enabled) ?secure.Context else ?void = null,
+
 /// Actual bound address, populated by `listen`.
 listen_address: Address = undefined,
+
 /// Active listener; null before listening and after `close`.
 listener: ?std.Io.net.Server = null,
 
@@ -25,8 +30,10 @@ listener: ?std.Io.net.Server = null,
 pub const Options = struct {
     /// Kernel queue length for pending TCP accepts.
     kernel_backlog: u31 = 1024,
+
     /// Whether the operating system may reuse the listening address.
     reuse_address: bool = false,
+
     /// TLS credentials and verification settings used when TLS is enabled.
     tls: Config.TLSConfig = .{},
 };
@@ -55,9 +62,13 @@ pub fn init(io: std.Io, options: Options) !StreamServer {
 /// Closes the listener, frees TLS state, and invalidates this server value.
 pub fn deinit(self: *StreamServer) void {
     self.close();
+
     if (comptime build_options.tls_enabled) {
-        if (self.tls_ctx) |*ctx| ctx.deinit();
+        if (self.tls_ctx) |*ctx| {
+            ctx.deinit();
+        }
     }
+
     self.* = undefined;
 }
 
@@ -95,6 +106,7 @@ pub fn close(self: *StreamServer) void {
 pub const Connection = struct {
     /// Connected transport owned by the connection holder.
     stream: Stream,
+
     /// Remote endpoint captured when the socket was accepted.
     address: Address,
 };

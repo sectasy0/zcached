@@ -4,7 +4,8 @@ const sets = @import("../../protocol/set.zig");
 const ZType = @import("../../protocol/types.zig").ZType;
 const helpers = @import("../helper.zig");
 
-// Checks that cloning preserves membership and later insertions to the original do not affect the ordered set copy.
+// Checks that cloning preserves membership and later insertions to the original do not
+// affect the ordered set copy.
 test "Set clone" {
     const allocator = std.testing.allocator;
     var set = sets.Set(ZType).init(allocator);
@@ -82,10 +83,12 @@ test "Set insertion and removal" {
     defer set.deinit();
 
     try set.insert(ZType{ .int = 42 });
+
     try helpers.expectEqualZTypes(
         set.remove(ZType{ .int = 42 }).?.key,
         ZType{ .int = 42 },
     );
+
     try std.testing.expect(!set.contains(ZType{ .int = 42 }));
 
     try std.testing.expectEqual(@as(usize, @intCast(0)), set.count());
@@ -110,6 +113,7 @@ test "Set iterator" {
         if (index >= items.len) {
             break;
         }
+
         items[index] = entry.key_ptr.*;
         index += 1;
     }
@@ -136,6 +140,7 @@ test "Set with ZType float" {
 
     try set.insert(ZType{ .float = 3.14 });
     try std.testing.expect(set.contains(ZType{ .float = 3.14 }));
+
     try std.testing.expectEqual(
         ZType{ .float = 3.14 },
         set.remove(ZType{ .float = 3.14 }).?.key,
@@ -150,6 +155,7 @@ test "Set with ZType str" {
 
     try set.insert(ZType{ .str = "hello" });
     try std.testing.expect(set.contains(ZType{ .str = "hello" }));
+
     try std.testing.expectEqual(
         ZType{ .str = "hello" },
         set.remove(ZType{ .str = "hello" }).?.key,
@@ -165,6 +171,7 @@ test "Set with ZType sstr" {
     try set.insert(ZType{ .sstr = "world" });
 
     try std.testing.expect(set.contains(ZType{ .sstr = "world" }));
+
     try std.testing.expectEqual(
         ZType{ .sstr = "world" },
         set.remove(ZType{ .sstr = "world" }).?.key,
@@ -179,6 +186,7 @@ test "Set with ZType bool" {
 
     try set.insert(ZType{ .bool = true });
     try std.testing.expect(set.contains(ZType{ .bool = true }));
+
     try std.testing.expectEqual(
         ZType{ .bool = true },
         set.remove(ZType{ .bool = true }).?.key,
@@ -193,12 +201,14 @@ test "Set with ZType array" {
 
     var arr = try ZType.Array.initCapacity(allocator, 2);
     defer arr.deinit();
+
     try arr.append(ZType{ .int = 1 });
     try arr.append(ZType{ .int = 2 });
 
     try set.insert(ZType{ .array = arr });
 
     try std.testing.expect(set.contains(ZType{ .array = arr }));
+
     try std.testing.expectEqual(
         ZType{ .array = arr },
         set.remove(ZType{ .array = arr }).?.key,
@@ -213,6 +223,7 @@ test "Set with ZType map" {
 
     var map = ZType.Map.init(allocator);
     defer map.deinit();
+
     try map.put("key1", ZType{ .int = 1 });
     try map.put("key2", ZType{ .int = 2 });
 
@@ -229,13 +240,18 @@ test "Set with ZType set" {
 
     var inner_set = ZType.Set.init(allocator);
     defer inner_set.deinit();
+
     try inner_set.insert(ZType{ .int = 1 });
     try inner_set.insert(ZType{ .int = 2 });
 
     try set.insert(ZType{ .set = inner_set });
 
     try std.testing.expect(set.contains(ZType{ .set = inner_set }));
-    try std.testing.expectEqual(ZType{ .set = inner_set }, set.remove(ZType{ .set = inner_set }).?.key);
+
+    try std.testing.expectEqual(
+        ZType{ .set = inner_set },
+        set.remove(ZType{ .set = inner_set }).?.key,
+    );
 }
 
 // Checks that ordered set lookup and removal use value equality for uset values.
@@ -246,11 +262,13 @@ test "Set with ZType uset" {
 
     var inner_uset = ZType.USet.init(allocator);
     defer inner_uset.deinit();
+
     try inner_uset.insert(ZType{ .int = 1 });
     try inner_uset.insert(ZType{ .int = 2 });
 
     try set.insert(ZType{ .uset = inner_uset });
     try std.testing.expect(set.contains(ZType{ .uset = inner_uset }));
+
     try std.testing.expectEqual(
         ZType{ .uset = inner_uset },
         set.remove(ZType{ .uset = inner_uset }).?.key,
@@ -265,13 +283,15 @@ test "Set with ZType null" {
 
     try set.insert(ZType{ .null = {} });
     try std.testing.expect(set.contains(ZType{ .null = {} }));
+
     try std.testing.expectEqual(
         ZType{ .null = {} },
         set.remove(ZType{ .null = {} }).?.key,
     );
 }
 
-// Checks that cloning preserves membership and later insertions to the original do not affect the unordered set copy.
+// Checks that cloning preserves membership and later insertions to the original do not
+// affect the unordered set copy.
 test "SetUnordered clone" {
     const allocator = std.testing.allocator;
     var set = sets.SetUnordered(ZType).init(allocator);
@@ -352,10 +372,12 @@ test "SetUnordered insertion and removal" {
     defer set.deinit();
 
     try set.insert(ZType{ .int = 42 });
+
     try helpers.expectEqualZTypes(
         set.remove(ZType{ .int = 42 }).?.key,
         ZType{ .int = 42 },
     );
+
     try std.testing.expect(!set.contains(ZType{ .int = 42 }));
 
     try std.testing.expectEqual(@as(usize, @intCast(0)), set.count());
@@ -380,6 +402,7 @@ test "SetUnordered iterator" {
         if (index >= items.len) {
             break;
         }
+
         items[index] = entry.*;
         index += 1;
     }
@@ -406,6 +429,7 @@ test "SetUnordered with ZType float" {
 
     try set.insert(ZType{ .float = 3.14 });
     try std.testing.expect(set.contains(ZType{ .float = 3.14 }));
+
     try std.testing.expectEqual(
         ZType{ .float = 3.14 },
         set.remove(ZType{ .float = 3.14 }).?.key,
@@ -420,6 +444,7 @@ test "SetUnordered with ZType str" {
 
     try set.insert(ZType{ .str = "hello" });
     try std.testing.expect(set.contains(ZType{ .str = "hello" }));
+
     try std.testing.expectEqual(
         ZType{ .str = "hello" },
         set.remove(ZType{ .str = "hello" }).?.key,
@@ -435,6 +460,7 @@ test "SetUnordered with ZType sstr" {
     try set.insert(ZType{ .sstr = "world" });
 
     try std.testing.expect(set.contains(ZType{ .sstr = "world" }));
+
     try std.testing.expectEqual(
         ZType{ .sstr = "world" },
         set.remove(ZType{ .sstr = "world" }).?.key,
@@ -449,6 +475,7 @@ test "SetUnordered with ZType bool" {
 
     try set.insert(ZType{ .bool = true });
     try std.testing.expect(set.contains(ZType{ .bool = true }));
+
     try std.testing.expectEqual(
         ZType{ .bool = true },
         set.remove(ZType{ .bool = true }).?.key,
@@ -463,12 +490,14 @@ test "SetUnordered with ZType array" {
 
     var arr = try ZType.Array.initCapacity(allocator, 2);
     defer arr.deinit();
+
     try arr.append(ZType{ .int = 1 });
     try arr.append(ZType{ .int = 2 });
 
     try set.insert(ZType{ .array = arr });
 
     try std.testing.expect(set.contains(ZType{ .array = arr }));
+
     try std.testing.expectEqual(
         ZType{ .array = arr },
         set.remove(ZType{ .array = arr }).?.key,
@@ -483,6 +512,7 @@ test "SetUnordered with ZType map" {
 
     var map = ZType.Map.init(allocator);
     defer map.deinit();
+
     try map.put("key1", ZType{ .int = 1 });
     try map.put("key2", ZType{ .int = 2 });
 
@@ -499,13 +529,18 @@ test "SetUnordered with ZType set" {
 
     var inner_set = ZType.Set.init(allocator);
     defer inner_set.deinit();
+
     try inner_set.insert(ZType{ .int = 1 });
     try inner_set.insert(ZType{ .int = 2 });
 
     try set.insert(ZType{ .set = inner_set });
 
     try std.testing.expect(set.contains(ZType{ .set = inner_set }));
-    try std.testing.expectEqual(ZType{ .set = inner_set }, set.remove(ZType{ .set = inner_set }).?.key);
+
+    try std.testing.expectEqual(
+        ZType{ .set = inner_set },
+        set.remove(ZType{ .set = inner_set }).?.key,
+    );
 }
 
 // Checks that unordered set lookup and removal use value equality for uset values.
@@ -516,12 +551,17 @@ test "SetUnordered with ZType uset" {
 
     var inner_uset = ZType.USet.init(allocator);
     defer inner_uset.deinit();
+
     try inner_uset.insert(ZType{ .int = 1 });
     try inner_uset.insert(ZType{ .int = 2 });
 
     try set.insert(ZType{ .uset = inner_uset });
     try std.testing.expect(set.contains(ZType{ .uset = inner_uset }));
-    try std.testing.expectEqual(ZType{ .uset = inner_uset }, set.remove(ZType{ .uset = inner_uset }).?.key);
+
+    try std.testing.expectEqual(
+        ZType{ .uset = inner_uset },
+        set.remove(ZType{ .uset = inner_uset }).?.key,
+    );
 }
 
 // Checks that unordered set lookup and removal use value equality for null values.
@@ -536,13 +576,18 @@ test "SetUnordered with ZType null" {
 }
 
 const fixed_buffer_stream = @import("../../protocol/fixed_buffer_stream.zig");
-const Parser = @import("../../protocol/serializer.zig").SerializerT(fixed_buffer_stream.FixedBufferStream.Reader);
+
+const Parser = @import("../../protocol/serializer.zig").SerializerT(
+    fixed_buffer_stream.FixedBufferStream.Reader,
+);
 
 /// Parses a set and returns how many of its elements are distinct.
 fn distinctElements(encoded: []const u8) !usize {
     var parser = try Parser.init(std.testing.allocator);
     defer parser.deinit();
+
     var stream = fixed_buffer_stream.fixedBufferStream(encoded);
+
     return switch (try parser.process(stream.reader())) {
         inline .set, .uset => |set| set.count(),
         else => error.NotASet,
@@ -571,6 +616,7 @@ test "sets compare nested values by content" {
         .{ "-A\r\n-A\r\n", 1 },
         .{ "-A\r\n-B\r\n", 2 },
     };
+
     inline for (cases) |case| {
         try std.testing.expectEqual(case[1], try distinctElements("~2\r\n" ++ case[0]));
         try std.testing.expectEqual(case[1], try distinctElements("/2\r\n" ++ case[0]));
@@ -583,14 +629,23 @@ test "comparing large nested collections is not quadratic" {
     for ("*~/") |marker| {
         var encoded: std.array_list.Managed(u8) = .init(allocator);
         defer encoded.deinit();
+
         try encoded.appendSlice("~2\r\n");
+
         for (0..2) |_| {
             try encoded.print("{c}{d}\r\n", .{ marker, count });
-            for (0..count) |number| try encoded.print(":{d}\r\n", .{number});
+
+            for (0..count) |number| {
+                try encoded.print(":{d}\r\n", .{number});
+            }
         }
+
         const started = std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds();
         try std.testing.expectEqual(@as(usize, 1), try distinctElements(encoded.items));
+
         // Comparing every pair of elements takes several seconds in any build mode.
-        try std.testing.expect(std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds() - started < 2000);
+        try std.testing.expect(
+            std.Io.Clock.cpu_process.now(std.testing.io).toMilliseconds() - started < 2000,
+        );
     }
 }

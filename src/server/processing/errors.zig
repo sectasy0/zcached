@@ -1,5 +1,6 @@
 //! Converts command-processing errors into the server's wire-format error replies.
 //! Client-facing error replies contain stable codes only, never request text.
+
 const Logger = @import("../logger.zig");
 const consts = @import("../network/consts.zig");
 
@@ -13,7 +14,12 @@ pub fn handle(out: anytype, err: anyerror, logger: *Logger) !void {
         error.ServerShuttingDown => false,
         else => reply == null,
     };
-    logger.log(if (server_failure) .Warning else .Debug, "event=command_failed error={s}", .{@errorName(err)});
+
+    logger.log(
+        if (server_failure) .Warning else .Debug,
+        "event=command_failed error={s}",
+        .{@errorName(err)},
+    );
 
     try out.writeByte('-');
     try out.writeAll(reply orelse "INTERNAL_ERROR");

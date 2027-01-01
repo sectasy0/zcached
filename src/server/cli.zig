@@ -8,17 +8,22 @@ const version = @import("../version.zig").string;
 pub const Args = struct {
     /// Optional path to the configuration file.
     @"config-path": ?[]const u8 = null,
+
     /// Optional path to the log file.
     @"log-path": ?[]const u8 = null,
 
     /// Whether to mirror log output to standard output.
     sout: bool = false,
+
     /// Whether to detach the server into the background.
     daemon: bool = false,
+
     /// Optional path for the daemon process ID file.
     pid: ?[]const u8 = null,
+
     /// Whether to print the version and exit.
     version: bool = false,
+
     /// Whether to print command-line help and exit.
     help: bool = false,
 
@@ -41,6 +46,7 @@ pub const Args = struct {
 pub const ParserResult = struct {
     /// Parser whose argument slice must be released with `deinit`.
     parser: Parser,
+
     /// Parsed command-line options.
     args: Args,
 };
@@ -49,6 +55,7 @@ pub const ParserResult = struct {
 pub const Parser = struct {
     /// Sentinel-terminated arguments owned by the parser allocator.
     _process_args: []const [:0]const u8 = undefined,
+
     /// Allocator used for the retained process-argument slice.
     _allocator: std.mem.Allocator,
 
@@ -80,6 +87,7 @@ pub const Parser = struct {
             \\  zcached --config-path /etc/zcached/zcached.conf.zon
             \\
             \\
+            ,
         );
     }
 
@@ -99,13 +107,17 @@ pub const Parser = struct {
 
         var copied_args = std.array_list.Managed([:0]const u8).init(allocator);
         errdefer {
-            for (copied_args.items) |arg| allocator.free(arg);
+            for (copied_args.items) |arg| {
+                allocator.free(arg);
+            }
+
             copied_args.deinit();
         }
 
         while (iterator.next()) |arg| {
             const owned = try allocator.dupeSentinel(u8, arg, 0);
             errdefer allocator.free(owned);
+
             try copied_args.append(owned);
         }
 
@@ -121,6 +133,7 @@ pub const Parser = struct {
                 },
                 rejected,
             });
+
             return err;
         };
 
@@ -138,6 +151,7 @@ pub const Parser = struct {
         next: while (index < process_args.len) : (index += 1) {
             const arg = process_args[index];
             rejected.* = arg;
+
             const fields = @typeInfo(Args).@"struct";
             inline for (fields.field_names, fields.field_types) |name, Field| {
                 if (matches(arg, name)) {
@@ -145,16 +159,25 @@ pub const Parser = struct {
                         @field(args, name) = true;
                     } else {
                         index += 1;
+
                         // An option in place of the value means that the value was forgotten.
-                        if (index >= process_args.len or process_args[index].len == 0 or process_args[index][0] == '-')
+                        if (index >= process_args.len or
+                            process_args[index].len == 0 or
+                            process_args[index][0] == '-')
+                        {
                             return error.MissingValue;
+                        }
+
                         @field(args, name) = process_args[index];
                     }
+
                     continue :next;
                 }
             }
+
             return error.UnknownOption;
         }
+
         return args;
     }
 
@@ -163,18 +186,21 @@ pub const Parser = struct {
         for (self._process_args) |arg| {
             self._allocator.free(arg);
         }
+
         self._allocator.free(self._process_args);
     }
 
     /// Whether `arg` is the long name, the alias, or the shorthand of an option.
     fn matches(arg: []const u8, comptime name: []const u8) bool {
         if (std.mem.eql(u8, arg, "--" ++ name)) return true;
+
         inline for (.{ .{ Args.shorthands, "-" }, .{ Args.aliases, "--" } }) |spellings| {
             inline for (@typeInfo(@TypeOf(spellings[0])).@"struct".field_names) |spelling| {
                 if (comptime !std.mem.eql(u8, @field(spellings[0], spelling), name)) continue;
                 if (std.mem.eql(u8, arg, spellings[1] ++ spelling)) return true;
             }
         }
+
         return false;
     }
 };

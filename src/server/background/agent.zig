@@ -1,4 +1,5 @@
 //! Concurrent task scheduler with FIFO immediate work and time-ordered delayed work.
+
 const std = @import("std");
 const runtime_io = @import("runtime_io");
 const sync = @import("sync");
@@ -10,17 +11,22 @@ const utils = @import("../utils.zig");
 const Cancellation = struct {
     /// Allocator used to free this state after both references are released.
     allocator: std.mem.Allocator,
+
     // One reference belongs to the handle, one to the queued task's lifetime.
     /// Number of live owners; the final release destroys this allocation.
     references: std.atomic.Value(usize) = .init(2),
+
     /// Serializes cancellation with callback execution.
     mutex: sync.Mutex = .{},
+
     /// Set while holding `mutex` to prevent a not-yet-started callback from running.
     canceled: bool = false,
 
     /// Drops one owner and frees the state when no handle or task retains it.
     fn release(self: *Cancellation) void {
-        if (self.references.fetchSub(1, .acq_rel) == 1) self.allocator.destroy(self);
+        if (self.references.fetchSub(1, .acq_rel) == 1) {
+            self.allocator.destroy(self);
+        }
     }
 };
 
@@ -35,6 +41,7 @@ pub const ScheduledTask = struct {
         const state = self.cancellation orelse return;
         state.mutex.lock();
         defer state.mutex.unlock();
+
         state.canceled = true;
     }
 
@@ -51,16 +58,19 @@ pub const ScheduledTask = struct {
 pub const Task = struct {
     /// Callback invoked for each execution; null marks the dequeue shutdown sentinel.
     run: ?*const fn (args: ?*const anyopaque) void,
+
     /// Cleanup for the cloned callback arguments, called when the task is destroyed.
     destroy: ?*const fn (allocator: std.mem.Allocator, args: ?*const anyopaque) void,
 
     /// Monotonic time in seconds when this execution becomes eligible.
     execute_at: i64 = 0,
+
     /// Repeat interval in timestamp units; zero denotes a one-shot task.
     interval: i64 = 0,
 
     /// Type-erased, queue-owned callback arguments.
     args: ?*const anyopaque,
+
     /// Optional shared cancellation state retained for the queued task.
     cancellation: ?*Cancellation = null,
 
@@ -70,6 +80,7 @@ pub const Task = struct {
             run(self.args);
             self.run = null;
         }
+
         self.deinit(allocator);
     }
 
@@ -84,7 +95,11 @@ pub const Task = struct {
         if (local_destroy) |destroy_fn| {
             destroy_fn(allocator, local_args);
         }
-        if (self.cancellation) |state| state.release();
+
+        if (self.cancellation) |state| {
+            state.release();
+        }
+
         self.cancellation = null;
     }
 
@@ -107,9 +122,11 @@ pub const Queue = struct {
     // FIFO for ready to execute tasks
     /// Tasks eligible now, dequeued in insertion order.
     ready: fifo.LinearFifo(Task, .Dynamic),
+
     // Priority queue for delayed tasks, ordered by execute_at.
     /// Future tasks, with the earliest execution timestamp at the head.
     delayed: std.PriorityQueue(Task, void, Task.compare),
+
     /// Allocator used by the delayed queue and owned queue storage.
     allocator: std.mem.Allocator,
 
@@ -122,6 +139,7 @@ pub const Queue = struct {
 
     /// Signals the drain thread after enqueue or stop.
     wakeup: std.Io.Event = .unset,
+
     /// Rejects new tasks and lets a waiting dequeue return its sentinel.
     stopping: bool = false,
 
@@ -139,6 +157,7 @@ pub const Queue = struct {
     pub const EnqueueOptions = struct {
         /// Repeat delay; zero schedules immediate, one-shot work.
         interval: i64 = 0,
+
         /// Shared cancellation state retained by each queued execution.
         cancellation: ?*Cancellation = null,
     };
@@ -157,6 +176,7 @@ pub const Queue = struct {
         const Wrapper = struct {
             /// Wrapper's concrete type, used only while constructing task callbacks.
             const Self = @This();
+
             /// Pointer to the callback argument tuple owned by the queue.
             args: *const @TypeOf(args),
 
@@ -201,12 +221,14 @@ pub const Queue = struct {
     pub fn enqueueTask(self: *Queue, task: Task) !void {
         self.lock.lock();
         defer self.lock.unlock();
+
         try self.enqueueInner(task);
     }
 
     /// Inserts a task into the immediate FIFO or timestamp-ordered delayed queue.
     fn enqueueInner(self: *Queue, task: Task) !void {
         if (self.stopping) return error.AgentStopped;
+
         if (self.capacity) |cap| {
             const queue_len = self.ready.count + self.delayed.count();
             if (queue_len >= cap and task.run != null) return error.QueueFull;
@@ -239,14 +261,17 @@ pub const Queue = struct {
                     }
                 }
             }
+
             if (self.ready.readItem()) |task| {
                 return task;
             }
+
             if (self.stopping) return .{ .run = null, .destroy = null, .args = null };
 
             // Reset under the queue lock so enqueue/stop cannot lose a wakeup.
             self.wakeup.reset();
             self.lock.unlock();
+
             const io = runtime_io.get();
             if (next) |task| {
                 self.wakeup.waitTimeout(io, .{
@@ -257,12 +282,14 @@ pub const Queue = struct {
                         std.log.err("Database queue wait canceled", .{});
                         self.lock.lock();
                         self.stopping = true;
+
                         return .{ .run = null, .destroy = null, .args = null };
                     },
                 };
             } else {
                 self.wakeup.waitUncancelable(io);
             }
+
             self.lock.lock();
         }
     }
@@ -272,15 +299,22 @@ pub const Queue = struct {
     /// - Duplicates any `[]u8` or `[]const u8` fields inside `args.args`.
     /// - On failure, frees already-allocated strings.
     /// Returns a pointer to the newly allocated clone.
-    /// Only tuple arguments containing a root `args` struct have their byte-slice fields duplicated.
-    fn takeOwnershipByCloning(allocator: std.mem.Allocator, args: anytype) error{OutOfMemory}!*@TypeOf(args) {
+    /// Only tuple arguments containing a root `args` struct have their byte-slice fields
+    /// duplicated.
+    fn takeOwnershipByCloning(
+        allocator: std.mem.Allocator,
+        args: anytype,
+    ) error{OutOfMemory}!*@TypeOf(args) {
         const T = @TypeOf(args);
         const res = try allocator.create(T);
         errdefer allocator.destroy(res);
+
         res.* = args;
         if (@typeInfo(T) != .@"struct") return res;
+
         const info = @typeInfo(T).@"struct";
         if (!info.is_tuple or info.field_names.len == 0) return res;
+
         const Root = @TypeOf(@field(res, "0"));
         if (@typeInfo(Root) != .@"struct" or !@hasField(Root, "args")) return res;
 
@@ -293,10 +327,15 @@ pub const Queue = struct {
                 }
             }
         }
+
         inline for (fields.field_names, fields.field_types, 0..) |name, Field, index| {
             if (Field == []const u8 or Field == []u8) {
-                @field(@field(res, "0").args, name) = try allocator.dupe(u8, @field(@field(res, "0").args, name));
+                @field(@field(res, "0").args, name) = try allocator.dupe(
+                    u8,
+                    @field(@field(res, "0").args, name),
+                );
             }
+
             initialized = index + 1;
         }
 
@@ -338,6 +377,7 @@ pub const Queue = struct {
             var owned_task = task;
             owned_task.deinit(allocator);
         }
+
         self.delayed.deinit(self.allocator);
 
         while (self.ready.readItem()) |task| {
@@ -355,23 +395,28 @@ const Self = @This();
 
 /// Queues immediate and timed callback tasks.
 queue: Queue,
+
 /// Drain thread, null until started or after it has joined.
 drain_thread: ?std.Thread = null,
 
 /// Number of attempts to enqueue a recurring task's next execution.
 reschedule_retries: usize = 5,
+
 /// Pause between recurring-task enqueue retries.
 reschedule_retry_delay_ms: u64 = 100,
 
 /// Allocator shared by queue storage and owned task arguments.
 allocator: std.mem.Allocator,
+
 /// External process-running flag retained for integration with application lifecycle.
 running: *std.atomic.Value(bool),
 
 /// Set by the drain thread once it has entered its worker loop.
 started: std.atomic.Value(bool) = .init(false),
+
 /// Protects startup notification.
 mutex: sync.Mutex = .{},
+
 /// Wakes `kickoff` after the drain thread sets `started`.
 cond: sync.Condition = .{},
 
@@ -391,23 +436,37 @@ pub fn kickoff(self: *Self) !void {
     });
 
     self.mutex.lock();
+
     while (!self.started.load(.seq_cst)) {
         self.cond.wait(&self.mutex);
     }
+
     self.mutex.unlock();
 }
 
 /// Schedules a callback with cloned arguments and optional repeat/cancellation settings.
-pub fn schedule(self: *Self, comptime func: anytype, args: anytype, options: ?Queue.EnqueueOptions) !void {
+pub fn schedule(
+    self: *Self,
+    comptime func: anytype,
+    args: anytype,
+    options: ?Queue.EnqueueOptions,
+) !void {
     try self.queue.enqueue(self.allocator, func, args, options);
 }
 
 /// Schedules cancelable work and returns a handle that synchronizes with its callback.
-pub fn scheduleCancelable(self: *Self, comptime func: anytype, args: anytype, interval: i64) !ScheduledTask {
+pub fn scheduleCancelable(
+    self: *Self,
+    comptime func: anytype,
+    args: anytype,
+    interval: i64,
+) !ScheduledTask {
     const state = try self.allocator.create(Cancellation);
     state.* = .{ .allocator = self.allocator };
     errdefer self.allocator.destroy(state);
+
     try self.schedule(func, args, .{ .interval = interval, .cancellation = state });
+
     return .{ .cancellation = state };
 }
 
@@ -440,15 +499,19 @@ fn drain(self: *Self) void {
         if (task.run == null) { // poison pill
             return;
         }
+
         const cancellation = task.cancellation;
         if (cancellation) |state| {
             state.mutex.lock();
+
             if (state.canceled) {
                 state.mutex.unlock();
                 task.deinit(self.allocator);
+
                 continue;
             }
         }
+
         defer if (cancellation) |state| state.mutex.unlock();
 
         // remember the previous scheduled time (we'll use it to compute the next one
@@ -496,11 +559,13 @@ fn rescheduleCyclic(self: *Self, task: *Task, prev_sched: i64, interval: i64) !v
 
     for (0..self.reschedule_retries) |i| {
         self.queue.lock.lock();
+
         const result = self.queue.enqueueInner(rescheduled);
         self.queue.lock.unlock();
 
         _ = result catch |err| {
             if (err == error.AgentStopped) return err;
+
             std.debug.print(
                 "# Failed to reschedule cyclic task (attempt {d}/{d}): {any}\n",
                 .{ i + 1, self.reschedule_retries, err },

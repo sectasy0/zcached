@@ -16,11 +16,15 @@ pub const Failures = struct {
     }
 
     pub fn record(self: *Failures, now: i64, policy: AuthConfig) void {
-        if (self.count == 0 or now - self.window_started > policy.rate_window_ms)
+        if (self.count == 0 or now - self.window_started > policy.rate_window_ms) {
             self.* = .{ .window_started = now };
+        }
+
         self.count +|= 1;
-        if (policy.max_attempts != 0 and self.count >= policy.max_attempts)
+
+        if (policy.max_attempts != 0 and self.count >= policy.max_attempts) {
             self.blocked_until = now + @as(i64, policy.rate_block_ms);
+        }
     }
 };
 
@@ -50,6 +54,7 @@ pub const Sources = struct {
             },
             .ip6 => |ip6| key[0..8].* = ip6.bytes[0..8].*,
         }
+
         return key;
     }
 
@@ -62,6 +67,7 @@ pub const Sources = struct {
         for (self.groupOf(&key)) |*slot| {
             if (std.mem.eql(u8, &slot.key, &key)) return slot.failures.isBlocked(now);
         }
+
         return false;
     }
 
@@ -73,11 +79,16 @@ pub const Sources = struct {
         } else blk: {
             var oldest = &group[0];
             for (group[1..]) |*candidate| {
-                if (lastRelevant(candidate.failures) < lastRelevant(oldest.failures)) oldest = candidate;
+                if (lastRelevant(candidate.failures) < lastRelevant(oldest.failures)) {
+                    oldest = candidate;
+                }
             }
+
             oldest.* = .{ .key = key };
+
             break :blk oldest;
         };
+
         slot.failures.record(now, policy);
     }
 

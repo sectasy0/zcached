@@ -4,6 +4,7 @@
 //! lock. After `start`, a dedicated thread writes queued records in batches, so a slow
 //! disk delays neither requests nor persistence work. A full queue drops records and
 //! reports how many were lost.
+
 const std = @import("std");
 const fs = @import("fs");
 const utils = @import("utils.zig");
@@ -18,11 +19,14 @@ pub const Logger = @This();
 
 /// Default file path used when the caller does not specify a log destination.
 pub const DEFAULT_PATH: []const u8 = "./log/zcached.log";
+
 /// Longest message or payload prefix kept in one record, before escaping.
 pub const max_text_bytes: usize = 4096;
 const queue_capacity = 4 * 1024 * 1024;
+
 /// Longest record: every byte escaped, the prefix, and the length of the whole text.
 const max_record_bytes = 4 * max_text_bytes + 128;
+
 /// Log files can contain stored data, so only the server account may read them.
 const file_permissions: std.Io.File.Permissions = if (builtin.os.tag == .windows)
     .default_file
@@ -33,10 +37,13 @@ else
 pub const LogLevel = enum {
     /// Diagnostic details useful during development.
     Debug,
+
     /// Normal lifecycle and operational events.
     Info,
+
     /// Recoverable problems that may need attention.
     Warning,
+
     /// Failures that prevent an operation from completing.
     Error,
 };
@@ -45,6 +52,7 @@ pub const LogLevel = enum {
 pub const EType = enum {
     /// Bytes received from a client.
     Request,
+
     /// Bytes sent to a client.
     Response,
 };
@@ -53,51 +61,67 @@ pub const EType = enum {
 const Activity = enum(u32) {
     /// Looks at the queue again before it sleeps.
     awake,
+
     /// Sleeps until there is a record.
     idle,
+
     /// Sleeps until a record is due or the flush interval ends.
     waiting,
 };
 
 /// Allocator for batches.
 allocator: std.mem.Allocator,
+
 /// Minimum operational severity; payload logging is configured separately.
 level: LogLevel = .Info,
+
 /// Longest time a payload record may wait for its batch to fill.
 flush_interval_ms: u32 = 1000,
+
 /// Queued bytes that make waiting payload records due.
 batch_size: usize = 64 * 1024,
+
 /// Most bytes written at once.
 max_batch_size: usize = 256 * 1024,
+
 /// Most bytes waiting to be written, up to `queue_capacity`. Warnings and errors may use
 /// all of them, other records only half.
 max_queued_bytes: usize = queue_capacity,
 
 /// Complete formatted lines waiting to be written.
 queue: RecordQueue,
+
 /// Records before this position should be written without waiting for more.
 due_until: std.atomic.Value(u64) = .init(0),
+
 /// Records lost since the last report in the log.
 dropped: std.atomic.Value(usize) = .init(0),
+
 /// Records lost since startup.
 dropped_total: std.atomic.Value(usize) = .init(0),
+
 /// Tells the writer thread to exit once the queue is empty.
 stopping: std.atomic.Value(bool) = .init(false),
 
 /// Held while taking records from the queue and writing them. Callers only take it before
 /// `start` and after `stop`, when they write their records themselves.
 write_mutex: sync.Mutex = .{},
+
 /// Batch being written.
 batch: std.array_list.Managed(u8),
+
 /// What the writer thread is doing; it sleeps on this value.
 activity: std.atomic.Value(Activity) = .init(.awake),
+
 /// Writer thread, present between `start` and `stop`.
 thread: ?std.Thread = null,
 
 /// Append-only log file.
 file: fs.File = undefined,
+
 /// Optional stderr mirror, disabled in tests and unless requested.
 stdout: ?fs.File = null,
+
 /// Destination path used to open `file`.
 log_path: []const u8 = DEFAULT_PATH,
 
@@ -105,8 +129,10 @@ log_path: []const u8 = DEFAULT_PATH,
 pub fn init(allocator: std.mem.Allocator, file_path: ?[]const u8, sout: bool) !Logger {
     var queue: RecordQueue = try .init(queue_capacity);
     errdefer queue.deinit();
+
     var batch: std.array_list.Managed(u8) = try .initCapacity(allocator, max_record_bytes);
     errdefer batch.deinit();
+
     var logger = Logger{
         .allocator = allocator,
         .queue = queue,
@@ -114,6 +140,7 @@ pub fn init(allocator: std.mem.Allocator, file_path: ?[]const u8, sout: bool) !L
         .log_path = file_path orelse DEFAULT_PATH,
         .stdout = if (sout and !builtin.is_test) fs.File.stderr() else null,
     };
+
     utils.createPath(logger.log_path);
 
     logger.file = try fs.cwd().createFile(
@@ -140,6 +167,7 @@ pub fn configure(self: *Logger, config: LogConfig) !void {
         .warning => .Warning,
         .@"error" => .Error,
     };
+
     self.flush_interval_ms = config.flush_interval_ms;
     self.batch_size = config.batch_size;
     self.max_batch_size = @max(config.max_buffer_size, max_record_bytes);
@@ -169,6 +197,7 @@ pub fn debug(self: *Logger, comptime format: []const u8, args: anytype) void {
 /// Moves writes to a dedicated thread. The logger must not move until `stop`.
 pub fn start(self: *Logger) !void {
     if (self.thread != null) return;
+
     self.stopping.store(false, .monotonic);
     self.thread = try std.Thread.spawn(.{}, writeLoop, .{self});
 }
@@ -186,7 +215,9 @@ pub fn stop(self: *Logger) void {
 /// Records a message at the given severity.
 pub fn log(self: *Logger, level: LogLevel, comptime format: []const u8, args: anytype) void {
     if (@backingInt(level) < @backingInt(self.level)) return;
-    const normalized_format = comptime if (std.mem.startsWith(u8, format, "# ") or std.mem.startsWith(u8, format, "* "))
+
+    const normalized_format = comptime if (std.mem.startsWith(u8, format, "# ") or
+        std.mem.startsWith(u8, format, "* "))
         format[2..]
     else
         format;
@@ -196,6 +227,7 @@ pub fn log(self: *Logger, level: LogLevel, comptime format: []const u8, args: an
         writer.end
     else |_|
         std.fmt.count(normalized_format, args);
+
     self.submit(level, scratch.format(level, "", &.{writer.buffered()}, length), true);
 }
 
@@ -208,11 +240,23 @@ pub fn logEvent(self: *Logger, etype: EType, payload: []const u8) void {
 /// returns, so the parts need not outlive the call.
 pub fn logEventParts(self: *Logger, etype: EType, payload: []const []const u8) void {
     var length: usize = 0;
-    for (payload) |part| length += part.len;
-    self.submit(.Info, scratch.format(.Info, switch (etype) {
-        .Request => "> request: ",
-        .Response => "< response: ",
-    }, payload, length), false);
+    for (payload) |part| {
+        length += part.len;
+    }
+
+    self.submit(
+        .Info,
+        scratch.format(
+            .Info,
+            switch (etype) {
+                .Request => "> request: ",
+                .Response => "< response: ",
+            },
+            payload,
+            length,
+        ),
+        false,
+    );
 }
 
 /// Memory for the record that a thread is formatting. Too large for a fiber stack;
@@ -223,6 +267,7 @@ const Scratch = struct {
     text: [max_text_bytes]u8 = undefined,
     record: [max_record_bytes]u8 = undefined,
     end: usize = 0,
+
     /// Cached timestamp text reused until the current second changes.
     timestamp: [40]u8 = undefined,
     timestamp_len: usize = 0,
@@ -230,7 +275,13 @@ const Scratch = struct {
 
     /// Returns the timestamped severity prefix and the escaped, bounded text as one line.
     /// It is valid until the next call.
-    fn format(self: *Scratch, level: LogLevel, label: []const u8, text: []const []const u8, length: usize) []const u8 {
+    fn format(
+        self: *Scratch,
+        level: LogLevel,
+        label: []const u8,
+        text: []const []const u8,
+        length: usize,
+    ) []const u8 {
         const second = runtime_io.timestamp();
         if (self.timestamp_second == null or self.timestamp_second.? != second) {
             self.timestamp_len = utils.timestampf(&self.timestamp);
@@ -238,12 +289,14 @@ const Scratch = struct {
         }
 
         self.end = 0;
+
         self.append(switch (level) {
             .Debug => "DEBUG [",
             .Info => "INFO [",
             .Warning => "WARN [",
             .Error => "ERROR [",
         });
+
         self.append(self.timestamp[0..self.timestamp_len]);
         self.append("] ");
         self.append(label);
@@ -254,8 +307,13 @@ const Scratch = struct {
             self.appendEscaped(kept);
             remaining -= kept.len;
         }
-        if (length > max_text_bytes) self.print("... ({d} bytes)", .{length});
+
+        if (length > max_text_bytes) {
+            self.print("... ({d} bytes)", .{length});
+        }
+
         self.append("\n");
+
         return self.record[0..self.end];
     }
 
@@ -274,8 +332,10 @@ const Scratch = struct {
         var start_index: usize = 0;
         for (text, 0..) |byte, index| {
             if (std.ascii.isPrint(byte)) continue;
+
             self.append(text[start_index..index]);
             start_index = index + 1;
+
             switch (byte) {
                 '\r' => self.append("\\r"),
                 '\n' => self.append("\\n"),
@@ -283,6 +343,7 @@ const Scratch = struct {
                 else => self.print("\\x{x:0>2}", .{byte}),
             }
         }
+
         self.append(text[start_index..]);
     }
 };
@@ -294,10 +355,14 @@ fn submit(self: *Logger, level: LogLevel, record: []const u8, urgent: bool) void
         self.drop(1);
         return;
     };
+
     if (self.thread == null) return self.flush();
 
     const due = urgent or self.queue.used() >= self.batch_size;
-    if (due) _ = self.due_until.fetchMax(end, .seq_cst);
+    if (due) {
+        _ = self.due_until.fetchMax(end, .seq_cst);
+    }
+
     // The writer announces its sleep before it looks at the queue for the last time, so
     // one that is awake here will still find this record.
     const activity = self.activity.load(.seq_cst);
@@ -316,6 +381,7 @@ fn wake(self: *Logger, activity: Activity) void {
     ) != null) {
         return;
     }
+
     runtime_io.get().futexWake(Activity, &self.activity.raw, 1);
 }
 
@@ -340,13 +406,16 @@ fn writeLoop(self: *Logger) void {
 
         const activity: Activity = if (self.queue.isReady()) .waiting else .idle;
         self.activity.store(activity, .seq_cst);
+
         // Look again: whoever saw this thread awake relies on it.
         const stopping = self.stopping.load(.seq_cst);
         const ready = self.queue.isReady();
         if (stopping or ready and (activity == .idle or self.isDue())) {
             self.activity.store(.awake, .seq_cst);
             if (!stopping) continue;
+
             self.flush();
+
             return;
         }
 
@@ -355,11 +424,18 @@ fn writeLoop(self: *Logger) void {
             .idle => io.futexWaitUncancelable(Activity, &self.activity.raw, activity),
             .waiting => {
                 io.futexWaitTimeout(Activity, &self.activity.raw, activity, .{
-                    .duration = .{ .raw = .fromMilliseconds(self.flush_interval_ms), .clock = .awake },
+                    .duration = .{
+                        .raw = .fromMilliseconds(self.flush_interval_ms),
+                        .clock = .awake,
+                    },
                 }) catch {};
-                if (self.activity.load(.seq_cst) == .waiting) self.flush();
+
+                if (self.activity.load(.seq_cst) == .waiting) {
+                    self.flush();
+                }
             },
         }
+
         self.activity.store(.awake, .seq_cst);
     }
 }
@@ -372,17 +448,29 @@ pub fn flush(self: *Logger) void {
     const end = self.queue.tail.load(.acquire);
     while (self.queue.head.raw < end) {
         // A smaller batch also works: there is always room for a record.
-        self.batch.ensureTotalCapacityPrecise(@min(self.max_batch_size, self.queue.used())) catch {};
+        self.batch.ensureTotalCapacityPrecise(@min(
+            self.max_batch_size,
+            self.queue.used(),
+        )) catch {};
+
         const records = self.queue.drain(&self.batch);
         if (records == 0) break;
+
         self.writeBatch() catch self.drop(records);
     }
 
     const dropped = self.dropped.swap(0, .monotonic);
     if (dropped == 0) return;
+
     var buffer: [64]u8 = undefined;
-    const report = std.fmt.bufPrint(&buffer, "event=log_records_dropped count={d}", .{dropped}) catch unreachable;
+    const report = std.fmt.bufPrint(
+        &buffer,
+        "event=log_records_dropped count={d}",
+        .{dropped},
+    ) catch unreachable;
+
     self.batch.appendSliceAssumeCapacity(scratch.format(.Warning, "", &.{report}, report.len));
+
     self.writeBatch() catch {
         _ = self.dropped.fetchAdd(dropped, .monotonic);
     };
@@ -391,9 +479,13 @@ pub fn flush(self: *Logger) void {
 /// Writes and clears `batch`.
 fn writeBatch(self: *Logger) !void {
     defer self.batch.clearRetainingCapacity();
-    if (self.stdout) |stdout| stdout.writeAll(self.batch.items) catch |e| {
-        std.log.err("# failed to mirror log records: {any}", .{e});
-    };
+
+    if (self.stdout) |stdout| {
+        stdout.writeAll(self.batch.items) catch |e| {
+            std.log.err("# failed to mirror log records: {any}", .{e});
+        };
+    }
+
     self.appendToFile() catch |e| {
         std.log.err("# failed to write log records: {any}", .{e});
         return e;
@@ -427,14 +519,18 @@ pub fn writePanic(path: []const u8, msg: []const u8, first_address: usize) !void
 
     var buffer: [4096]u8 = undefined;
     var file_writer = file.writer(io, &buffer);
+
     // Unlike `stat`, this needs no read access on Windows.
     try file_writer.seekTo(try file.length(io));
+
     const writer = &file_writer.interface;
     try writer.print("== PANIC ==\n{s}\n", .{msg});
+
     try std.debug.writeCurrentStackTrace(
         .{ .first_address = first_address },
         .{ .writer = writer, .mode = .no_color },
     );
+
     try writer.writeAll("== END OF ERROR TRACE ==\n");
     try writer.flush();
 }

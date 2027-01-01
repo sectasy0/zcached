@@ -1,4 +1,5 @@
 //! A shard owns its map, lock, and independently managed heap.
+
 const std = @import("std");
 const sync = @import("sync");
 const runtime_io = @import("runtime_io");
@@ -7,6 +8,7 @@ pub const Node = @import("node.zig");
 
 const Shard = @This();
 const PoolAllocator = @import("pool_allocator.zig").PoolAllocator;
+
 /// Safety builds detect leaks and invalid frees per shard. Release builds use the
 /// backing allocator directly, because the debug allocator never reuses freed
 /// slots within a page and records metadata for each allocation.
@@ -14,6 +16,7 @@ const checked_heap = switch (@import("builtin").mode) {
     .debug, .safe => true,
     else => false,
 };
+
 const Heap = if (checked_heap) std.heap.DebugAllocator(.{ .thread_safe = false }) else struct {
     backing_allocator: std.mem.Allocator,
 
@@ -36,14 +39,17 @@ pub const Budget = struct {
             _ = self.used.fetchAdd(bytes, .monotonic);
             return true;
         }
+
         var current = self.used.load(.monotonic);
         while (true) {
             const next = std.math.add(usize, current, bytes) catch return false;
             if (next > limit) return false;
+
             if (self.used.cmpxchgWeak(current, next, .monotonic, .monotonic)) |actual| {
                 current = actual;
                 continue;
             }
+
             return true;
         }
     }
@@ -82,7 +88,12 @@ pub const Map = struct {
     ctx: KeyContext,
     nodes: Nodes = .empty,
 
-    const Nodes = std.HashMapUnmanaged(*Node, void, NodeContext, std.hash_map.default_max_load_percentage);
+    const Nodes = std.HashMapUnmanaged(
+        *Node,
+        void,
+        NodeContext,
+        std.hash_map.default_max_load_percentage,
+    );
 
     const NodeContext = struct {
         keys: KeyContext,
@@ -171,8 +182,10 @@ pub const Map = struct {
 };
 
 map: Map,
+
 /// Capacity requested at startup; the map does not shrink below it.
 initial_capacity: u32,
+
 /// Removals since the map was last rebuilt, an upper bound on its tombstones.
 removals: u32 = 0,
 lock: sync.RwLock = .{},
@@ -180,6 +193,7 @@ heap: Heap,
 pool: PoolAllocator = undefined,
 budget: *Budget,
 expiring: usize = 0,
+
 /// No entry expires before this time. May be too early, never too late.
 next_expiry: i64 = std.math.maxInt(i64),
 
@@ -214,10 +228,12 @@ pub fn init(
         shrink_interval,
     );
     errdefer self.pool.deinit();
+
     var seed: u64 = undefined;
     runtime_io.get().random(std.mem.asBytes(&seed));
     self.map = .{ .allocator = self.allocator(), .ctx = .{ .seed = seed } };
     errdefer self.map.deinit();
+
     try self.map.ensureUnusedCapacity(capacity);
 }
 
@@ -236,34 +252,63 @@ const allocator_vtable: std.mem.Allocator.VTable = .{
 fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
     const self: *Shard = @ptrCast(@alignCast(context));
     if (!self.budget.reserve(len)) return null;
+
     const result = self.pool.allocator().rawAlloc(len, alignment, ret_addr);
-    if (result == null) self.budget.release(len);
+    if (result == null) {
+        self.budget.release(len);
+    }
+
     return result;
 }
 
-fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+fn resize(
+    context: *anyopaque,
+    memory: []u8,
+    alignment: std.mem.Alignment,
+    new_len: usize,
+    ret_addr: usize,
+) bool {
     const self: *Shard = @ptrCast(@alignCast(context));
     if (new_len <= memory.len) {
         if (!self.pool.allocator().rawResize(memory, alignment, new_len, ret_addr)) return false;
+
         self.budget.release(memory.len - new_len);
+
         return true;
     }
+
     if (!self.budget.reserve(new_len - memory.len)) return false;
     if (self.pool.allocator().rawResize(memory, alignment, new_len, ret_addr)) return true;
+
     self.budget.release(new_len - memory.len);
+
     return false;
 }
 
-fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+fn remap(
+    context: *anyopaque,
+    memory: []u8,
+    alignment: std.mem.Alignment,
+    new_len: usize,
+    ret_addr: usize,
+) ?[*]u8 {
     const self: *Shard = @ptrCast(@alignCast(context));
     if (new_len <= memory.len) {
         const result = self.pool.allocator().rawRemap(memory, alignment, new_len, ret_addr);
-        if (result != null) self.budget.release(memory.len - new_len);
+        if (result != null) {
+            self.budget.release(memory.len - new_len);
+        }
+
         return result;
     }
+
     if (!self.budget.reserve(new_len - memory.len)) return null;
+
     const result = self.pool.allocator().rawRemap(memory, alignment, new_len, ret_addr);
-    if (result == null) self.budget.release(new_len - memory.len);
+    if (result == null) {
+        self.budget.release(new_len - memory.len);
+    }
+
     return result;
 }
 
@@ -275,20 +320,25 @@ fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_add
 
 pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
     if (entry.value == .err) return error.InvalidValue;
+
     const slot = self.map.slot(key);
-    if (slot) |stored| if (stored.*.overwrite(entry.value)) {
-        self.setExpiry(stored.*, entry.expired_at);
-        return;
-    };
+    if (slot) |stored| {
+        if (stored.*.overwrite(entry.value)) {
+            self.setExpiry(stored.*, entry.expired_at);
+            return;
+        }
+    }
 
     const node = Node.create(self.allocator(), key, entry.value, entry.expired_at) catch |err|
         return classifyAllocation(self, err);
+
     if (slot) |stored| {
         self.replace(stored, node);
         return;
     }
 
     errdefer node.destroy(self.allocator());
+
     self.map.ensureUnusedCapacity(1) catch |err| return classifyAllocation(self, err);
     self.map.insertAssumeCapacity(node);
     self.trackExpiry(entry.expired_at);
@@ -297,19 +347,27 @@ pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
 fn replace(self: *Shard, slot: **Node, node: *Node) void {
     const old = slot.*;
     slot.* = node;
-    if (old.expired_at != 0) self.expiring -= 1;
+
+    if (old.expired_at != 0) {
+        self.expiring -= 1;
+    }
+
     self.trackExpiry(node.expired_at);
     old.destroy(self.allocator());
 }
 
 fn trackExpiry(self: *Shard, deadline: i64) void {
     if (deadline == 0) return;
+
     self.expiring += 1;
     self.next_expiry = @min(self.next_expiry, deadline);
 }
 
 pub fn setExpiry(self: *Shard, node: *Node, deadline: i64) void {
-    if (node.expired_at != 0) self.expiring -= 1;
+    if (node.expired_at != 0) {
+        self.expiring -= 1;
+    }
+
     node.expired_at = deadline;
     self.trackExpiry(deadline);
 }
@@ -321,6 +379,7 @@ pub fn install(self: *Shard, node: *Node) void {
         self.replace(slot, node);
         return;
     }
+
     self.map.insertAssumeCapacity(node);
     self.trackExpiry(node.expired_at);
 }
@@ -330,10 +389,15 @@ pub fn delete(self: *Shard, key: []const u8) bool {
     const slot = self.map.slot(key) orelse return false;
     const node = slot.*;
     self.map.nodes.removeByPtr(slot);
-    if (node.expired_at != 0) self.expiring -= 1;
+
+    if (node.expired_at != 0) {
+        self.expiring -= 1;
+    }
+
     node.destroy(self.allocator());
     self.removals += 1;
     self.rebuildIfSparse();
+
     return true;
 }
 
@@ -350,19 +414,24 @@ pub fn purgeExpired(self: *Shard, now: i64) usize {
         const slot = slots.next() orelse break;
         const node = slot.*;
         if (node.expired_at == 0) continue;
+
         remaining -= 1;
+
         if (node.expired_at > now) {
             next_expiry = @min(next_expiry, node.expired_at);
             continue;
         }
+
         self.map.nodes.removeByPtr(slot);
         node.destroy(self.allocator());
         purged += 1;
     }
+
     self.expiring -= purged;
     self.next_expiry = next_expiry;
     self.removals += @intCast(purged);
     self.rebuildIfSparse();
+
     return purged;
 }
 
@@ -371,8 +440,12 @@ pub fn purgeExpired(self: *Shard, now: i64) usize {
 /// share of its slots were removed bounds both at constant amortized cost.
 fn rebuildIfSparse(self: *Shard) void {
     if (self.removals < @max(self.map.capacity() / 8, 8)) return;
+
     self.removals = 0;
-    if (!self.shrinkMap()) self.map.rehash();
+
+    if (!self.shrinkMap()) {
+        self.map.rehash();
+    }
 }
 
 /// Moves the entries to a smaller map if they occupy little of the current one.
@@ -385,10 +458,15 @@ pub fn shrinkMap(self: *Shard) bool {
 
     var smaller: Map = .{ .allocator = self.map.allocator, .ctx = self.map.ctx };
     smaller.ensureUnusedCapacity(wanted) catch return false;
+
     var iter = self.map.iterator();
-    while (iter.next()) |node| smaller.insertAssumeCapacity(node);
+    while (iter.next()) |node| {
+        smaller.insertAssumeCapacity(node);
+    }
+
     self.map.deinit();
     self.map = smaller;
+
     return true;
 }
 
@@ -396,7 +474,9 @@ pub fn shrinkMap(self: *Shard) bool {
 pub fn flush(self: *Shard) void {
     const shard_allocator = self.allocator();
     var iter = self.map.iterator();
-    while (iter.next()) |node| node.destroy(shard_allocator);
+    while (iter.next()) |node| {
+        node.destroy(shard_allocator);
+    }
 
     self.map.nodes.clearRetainingCapacity();
     self.expiring = 0;
@@ -406,8 +486,10 @@ pub fn flush(self: *Shard) void {
 }
 
 fn classifyAllocation(self: *Shard, err: anyerror) anyerror {
-    if (err == error.OutOfMemory and self.budget.limit.load(.monotonic) != 0)
+    if (err == error.OutOfMemory and self.budget.limit.load(.monotonic) != 0) {
         return error.MemoryLimitExceeded;
+    }
+
     return err;
 }
 
@@ -415,6 +497,7 @@ pub fn deinit(self: *Shard) void {
     self.flush();
     self.map.deinit();
     self.pool.deinit();
+
     const status = self.heap.deinit();
     std.debug.assert(status == .ok);
 }
