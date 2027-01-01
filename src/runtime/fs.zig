@@ -216,6 +216,19 @@ pub const Dir = struct {
         };
     }
 
+    /// Creates a file that did not exist before, after removing one that did. Unlike
+    /// truncation, this never writes to the target of a symbolic link.
+    pub fn createFresh(self: Dir, path_arg: []const u8, options: CreateFileOptions) !File {
+        self.deleteFile(path_arg) catch |err| {
+            if (err != error.FileNotFound) return err;
+        };
+
+        var exclusive = options;
+        exclusive.exclusive = true;
+
+        return self.createFile(path_arg, exclusive);
+    }
+
     /// Opens a child directory relative to this directory.
     pub fn openDir(self: Dir, path_arg: []const u8, options: OpenOptions) !Dir {
         return .{

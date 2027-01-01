@@ -77,6 +77,12 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 
 ### Fixed
 
+- Startup no longer loads the whole AOF or snapshot into memory. Journals with commands
+  that the server never writes are rejected, and snapshots with error values fall back
+  to an older one.
+- A crash during a save no longer leaves files that accumulate, `.everysec` cannot stop
+  flushing silently and limits its buffer, and `.aof.rewrite_buffer_size = 0` is rejected
+  instead of blocking all writes.
 - Clients: pipelines of any length complete instead of stalling, failed connects
   release their resources, C handles used on another thread return
   `ZCACHED_RESULT_WRONG_THREAD` instead of hanging, and the C library leaves the
@@ -89,6 +95,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 
 ### Changed
 
+- `.snapshot.keep_last` defaults to 5 instead of keeping all snapshots: the first save
+  deletes older ones. Set it to `0` before upgrading to keep them.
 - `.network.write_timeout_ms` defaults to 30 seconds instead of no limit, so clients
   that do not read their replies are disconnected. `0` restores the old behavior.
 - The server rejects unknown command-line options and a missing `--config-path`
@@ -101,7 +109,7 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 
 ### Security
 
-- New log files are private to the server account, and every log record is one
+- New log files and directories are private to the server account, and every log record is one
   escaped line. `zcached-cli auth` keeps the mode and owner of `auth.zon` and
   accepts only what the server accepts; simultaneous edits are all kept.
 - TLS credentials and client verification requirements are validated at

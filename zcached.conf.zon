@@ -137,8 +137,10 @@
         .path = "./persist",
         // 0 disables scheduled saves; manual SAVE is still available.
         .interval_secs = 0,
-        // 0 keeps all snapshots.
-        .keep_last = 0,
+        // Newest snapshots to keep; each save deletes older ones. 0 keeps all of them, so
+        // scheduled saves or clients that repeat SAVE fill the disk. The server then stops
+        // if it uses the AOF, and can no longer save its data if it does not.
+        .keep_last = 5,
     },
     .whitelist = .{
         "127.0.0.1",

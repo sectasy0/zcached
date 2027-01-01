@@ -117,8 +117,9 @@ shared shard locks and must be released with `deinit()`, even on early exit.
   per connection. `0` disables the single-response cap.
 - `.snapshot.path` defaults to `./persist`. `.snapshot.interval_secs = 0` leaves
   snapshots manual (`SAVE`); a positive value schedules periodic saves.
-  `.snapshot.keep_last = 0` keeps all files; a positive value keeps the newest
-  timestamped snapshots after every successful manual or scheduled save. A
+  `.snapshot.keep_last` (default 5) keeps the newest timestamped snapshots after
+  every successful manual or scheduled save. `0` keeps all of them, which can
+  [fill the disk](docs/operations.md#risks-of-keep_last--0) and stop the server. A
   just-completed save is always retained, even if the system clock moved
   backwards or an existing filename has a future timestamp. Use a dedicated
   directory. On startup, the newest valid snapshot is restored first. When

@@ -244,9 +244,9 @@ pub fn closeCurrent(self: *Self) !void {
     self.replaceCurrent(self.takeFree() orelse try self.newChunk());
 }
 
-/// Whether chunks wait for `takeClosed`. The caller holds the mutex.
-pub fn hasClosed(self: *const Self) bool {
-    return self.first != null;
+/// Position after the last closed chunk. The caller holds the mutex.
+pub fn closedEnd(self: *const Self) u64 {
+    return self.current.raw.start;
 }
 
 /// Removes and returns the closed chunks as a list. The caller holds the mutex.

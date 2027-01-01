@@ -102,7 +102,8 @@ that much memory per connection. Both buffers grow on demand.
 `.agent` tunes the background scheduler: `.default_capacity` reserves queue
 space, and `.reschedule_retries` (at least one attempt is made) and
 `.reschedule_retry_delay_ms` (at most one minute) control how a recurring task
-is queued again after a failure.
+is queued again after a failure. A task that still cannot be queued runs again after
+short pauses; it is never dropped.
 
 ### Daemon mode
 
@@ -462,8 +463,9 @@ Snapshots are atomic `.zcpf` files in `.snapshot.path`:
   `LASTSAVE` only after the snapshot is installed. A concurrent `SAVE` or
   `ASAVE` returns `SAVE_IN_PROGRESS`.
 - `interval_secs = 0` leaves snapshots manual; a positive value schedules them.
-- `keep_last = 0` preserves every snapshot. A positive value applies retention
-  after every successful manual or scheduled save.
+- `keep_last` (default 5) is the number of snapshots kept after every successful
+  manual or scheduled save; older ones are deleted. Copy snapshots that must be kept
+  longer to another place: a few quick saves are enough to replace all of them.
 - A dedicated snapshot directory is recommended. Keep unrelated files out of
   it.
 - Snapshots validate their CRC and entries. Corrupt newer files fall back to
@@ -477,6 +479,27 @@ Snapshots are atomic `.zcpf` files in `.snapshot.path`:
 Snapshots are periodic point-in-time backups, not a substitute for AOF when
 recent acknowledged writes must survive a crash. Monitor free disk space and
 the time since a successful save.
+
+### Risks of `keep_last = 0`
+
+`0` keeps every snapshot, and nothing else limits their number. Each save writes a full
+copy of the data, so 2 GiB of data saved every 5 minutes need about 576 GiB per day.
+
+Clients can cause this as well. Without authentication, every client that can connect
+may send `SAVE` in a loop; with it, every principal that is allowed to use `SAVE` or
+`ASAVE`, such as one with the `.maintenance` group, may do so.
+
+Once the disk is full:
+
+- with the AOF, the next write to it fails and the server stops. After a restart this
+  happens again until there is free space;
+- without the AOF, the server continues, but every save fails, also the one during
+  shutdown. All changes since the last successful snapshot are then lost;
+- logs and other programs on the same disk are affected too.
+
+Use `0` only if something else removes old snapshots. Then also monitor free space, put
+the snapshots on a disk of their own, separate from the AOF, and allow `SAVE` only for
+trusted clients.
 
 ## Append-only file
 
@@ -494,7 +517,7 @@ Configure the journal with a durability strategy:
 | Strategy | Behavior |
 | --- | --- |
 | `.always` | Acknowledges a mutation after it was written and synced; strongest durability and highest I/O cost. Concurrent clients and the commands of a pipeline share syncs. |
-| `.everysec` | Writes records in the background in chunks of `buffer_size` (256 KiB by default), and syncs all of them once per second. Up to the pending interval can be lost on abrupt failure. |
+| `.everysec` | Writes records in the background in chunks of `buffer_size` (256 KiB by default), and syncs all of them once per second. Up to the pending interval can be lost on abrupt failure. Writers wait only while more than 128 MiB wait to be written. |
 | `.auto` | Flushes in the background when `auto_flush_threshold` bytes are pending; fewer bytes stay in memory until then. Writers wait only while more than 1 MiB (or twice the threshold, if larger) is not durable, so up to about that much can be lost on abrupt failure. |
 | `.no` | Disables AOF appends and replay. |
 
@@ -511,6 +534,16 @@ Records wait for the disk in chunks of `buffer_size`. Up to `buffer_max_size` (1
 default) of them are kept for reuse. Smaller chunks can slow down pipelined writes, so
 remove both options from configurations that still set the former defaults of 8 KiB and
 64 KiB.
+
+Startup reads the journal and snapshots in parts, so it needs little more memory than
+the restored data. A journal with a command that the server never writes to it, such as
+`SAVE`, is rejected.
+
+If startup reports a `damaged record length` at an offset, the records after it look
+intact, so the server does not guess what to drop. An interrupted write of a value that
+itself contains complete records can look the same. Keep a copy of the file. If the
+offset is in its last record, truncate the file to that offset; otherwise restore a
+backup.
 
 If a mutation cannot be journaled, for example because the disk is full, the
 server rejects it, stops, and exits with a non-zero status. The status is also

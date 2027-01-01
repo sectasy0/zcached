@@ -7,6 +7,9 @@ const sync = @import("sync");
 const fifo = @import("fifo.zig");
 const utils = @import("../utils.zig");
 
+/// Pause before a recurring task that could not be queued runs again.
+const unqueued_delay_ns = 100 * std.time.ns_per_ms;
+
 /// Shared state allowing a scheduled handle to cancel and synchronize with its task.
 const Cancellation = struct {
     /// Allocator used to free this state after both references are released.
@@ -500,43 +503,52 @@ fn drain(self: *Self) void {
             return;
         }
 
-        const cancellation = task.cancellation;
-        if (cancellation) |state| {
-            state.mutex.lock();
-
-            if (state.canceled) {
-                state.mutex.unlock();
-                task.deinit(self.allocator);
-
-                continue;
-            }
+        while (!self.runTask(&task)) {
+            runtime_io.sleepNanoseconds(unqueued_delay_ns);
         }
-
-        defer if (cancellation) |state| state.mutex.unlock();
-
-        // remember the previous scheduled time (we'll use it to compute the next one
-        // so that we get a "fixed-rate" schedule (less drift) instead of "fixed-delay")
-        const prev_sched = task.execute_at;
-        const interval = task.interval;
-
-        if (interval > 0) {
-            // if enqueue fails, we retry a few times with delay
-            // here: if we cannot reschedule, we assume the task will not be cyclic anymore
-            // and destroy its resources so they don't leak.
-            self.rescheduleCyclic(&task, prev_sched, interval) catch {
-                task.executeAndDestroy(self.allocator);
-                continue;
-            };
-
-            // execute the task (without clearing run)
-            task.execute();
-
-            continue;
-        }
-
-        // if non-cyclic -> execute and destroy resources
-        task.executeAndDestroy(self.allocator);
     }
+}
+
+/// Runs a task that is due and takes care of its resources. Returns false if it recurs
+/// but could not be queued again. It must then be run again later: dropping it would
+/// silently end, for example, the periodic AOF flush.
+fn runTask(self: *Self, task: *Task) bool {
+    const cancellation = task.cancellation;
+    if (cancellation) |state| {
+        state.mutex.lock();
+
+        if (state.canceled) {
+            state.mutex.unlock();
+            task.deinit(self.allocator);
+
+            return true;
+        }
+    }
+
+    defer if (cancellation) |state| state.mutex.unlock();
+
+    if (task.interval == 0) {
+        task.executeAndDestroy(self.allocator);
+        return true;
+    }
+
+    // remember the previous scheduled time (we'll use it to compute the next one
+    // so that we get a "fixed-rate" schedule (less drift) instead of "fixed-delay")
+    self.rescheduleCyclic(task, task.execute_at, task.interval) catch |err| {
+        if (err == error.AgentStopped) {
+            task.executeAndDestroy(self.allocator);
+            return true;
+        }
+
+        task.execute();
+
+        return false;
+    };
+
+    // execute the task (without clearing run)
+    task.execute();
+
+    return true;
 }
 
 /// Enqueues a recurring task at a fixed-rate deadline, retrying transient failures.

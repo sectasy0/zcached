@@ -20,6 +20,7 @@ const Context = @import("../context.zig");
 const Agent = @import("../background/agent.zig");
 const Capture = @import("capture.zig");
 const Queue = @import("journal_queue.zig");
+const FileWindow = @import("file_window.zig");
 
 const types = @import("../../protocol/types.zig");
 const frame = @import("../../protocol/frame.zig");
@@ -43,6 +44,10 @@ const FINAL_COPY_SIZE = 1024 * 1024;
 /// yet. It bounds both the memory used and the data that a crash can lose.
 pub const AUTO_PENDING_LIMIT = 1024 * 1024;
 
+/// With `.everysec`, mutations wait for the disk only while more than this waits to be
+/// written. It bounds the memory used if the disk is slower than the clients.
+pub const EVERYSEC_QUEUE_LIMIT = 128 * 1024 * 1024;
+
 /// Appended bytes between two checks whether a rewrite is due although the journal is
 /// large enough for one.
 const SIZE_CHECK_INTERVAL = 1024 * 1024;
@@ -59,8 +64,8 @@ journal: fs.File,
 /// Path of the journal file; borrowed from configuration or the static default.
 path: []const u8,
 
-/// Serializes flushes and journal replacement. Protects `journal`, `flushing`,
-/// `stored`, and `pending_flush_offset`.
+/// Serializes flushes and journal replacement. Protects `journal`, `flushing`, and
+/// `pending_flush_offset`.
 flush_mutex: sync.Mutex = .{},
 
 /// Protects `synced`, `base`, the commit thread's state, and `queue` except for appends
@@ -73,8 +78,15 @@ queue: Queue,
 /// Chunks being flushed; retained after a failure until a retry succeeds.
 flushing: ?*Queue.Chunk = null,
 
-/// Number of appended bytes that the journal file contains.
+/// Number of appended bytes that the journal file contains. Changing it needs both
+/// `flush_mutex` and `mutex`; either is enough to read it.
 stored: u64 = 0,
+
+/// With `.everysec`, set while `commit` has to wait until `queue_limit` is met again.
+behind: std.atomic.Value(bool) = .init(false),
+
+/// Bytes in full chunks that `.everysec` keeps before mutations wait. Tests lower it.
+queue_limit: u64 = EVERYSEC_QUEUE_LIMIT,
 
 /// File offset before a flush that has not yet been fully written and synced.
 pending_flush_offset: ?u64 = null,
@@ -273,6 +285,10 @@ fn appendLocked(self: *Self, command: []const u8, terminator: ?u8) !u64 {
     // The full chunk can be written before the next sync is due.
     if (self.strategy == .everysec) {
         self.commit_requested.signal();
+
+        if (self.unwritten() > self.queue_limit) {
+            self.behind.store(true, .monotonic);
+        }
     }
 
     return position;
@@ -333,7 +349,8 @@ fn checkSize(self: *Self) void {
 
 /// Applies the flush policy to everything appended before this call.
 /// For `.always` it returns once those records are on disk. For `.auto` it starts a
-/// flush at the threshold, and waits only if the disk falls behind. Call it without
+/// flush at the threshold, and waits only if the disk falls behind. For `.everysec` it
+/// only waits while too much memory holds records for the disk. Call it without
 /// holding a shard lock so that concurrent commits share one sync.
 pub fn commit(self: *Self) !void {
     switch (self.strategy) {
@@ -374,8 +391,32 @@ pub fn commit(self: *Self) !void {
             try self.waitSynced(self.queue.position() -| limit);
         },
         // Buffered data is flushed by the background task queue.
-        .everysec, .no => {},
+        .everysec => if (self.behind.load(.monotonic)) {
+            try self.waitWritten();
+        },
+        .no => {},
     }
+}
+
+/// Bytes in full chunks that are not in the journal file. The caller holds `mutex`.
+fn unwritten(self: *const Self) u64 {
+    return self.queue.closedEnd() - self.stored;
+}
+
+/// Waits until at most `queue_limit` bytes in full chunks wait to be written.
+fn waitWritten(self: *Self) !void {
+    self.mutex.lock();
+    defer self.mutex.unlock();
+
+    while (self.commit_thread != null and self.unwritten() > self.queue_limit) {
+        // The server stops, so the disk may never catch up.
+        if (self.failed.load(.acquire)) return error.PersistenceStopped;
+
+        self.commit_requested.signal();
+        self.commit_done.wait(&self.mutex);
+    }
+
+    self.behind.store(false, .monotonic);
 }
 
 /// Waits until the first `target` appended bytes are durable. The caller holds `mutex`.
@@ -390,7 +431,7 @@ fn waitSynced(self: *Self, target: u64) !void {
 /// Whether the commit thread has work. Counts records that a failed flush left
 /// behind, too. The caller holds `mutex`.
 fn flushDue(self: *Self) bool {
-    if (self.strategy == .everysec) return self.queue.hasClosed();
+    if (self.strategy == .everysec) return self.unwritten() != 0;
 
     const pending = self.queue.position() - self.synced;
 
@@ -476,40 +517,32 @@ pub fn ensureBaseline(self: *Self) !void {
     self.rewriteChecked() catch return error.AofBaselineFailed;
 }
 
-/// Reads the journal for replay and removes a record torn by an interrupted write.
-/// Returns only complete records, owned by the caller. A journal damaged anywhere
-/// else is rejected with `InvalidFile` and left untouched.
-pub fn recover(self: *Self) ![]u8 {
+/// Opens the journal for replay. The caller releases the result with `close`.
+pub fn openRecords(self: *Self) !Records {
+    const journal = try fs.cwd().openFile(self.path, .{ .mode = .read_only });
+    errdefer journal.close();
+
+    return .{
+        .window = try .init(self.allocator, journal, FileWindow.DEFAULT_SIZE),
+    };
+}
+
+/// Removes a record torn by an interrupted write, after `records` has returned all
+/// complete ones. A journal damaged anywhere else is rejected with `InvalidFile` and
+/// left untouched.
+pub fn removeTornTail(self: *Self, records: *const Records) !void {
+    const tail = records.window.unread();
+    const offset = records.window.offset();
+    if (tail.len == 0) return;
+
     self.flush_mutex.lock();
     defer self.flush_mutex.unlock();
-
-    const io = runtime_io.get();
-
-    const journal = try fs.cwd().openFile(self.path, .{ .mode = .read_only });
-    defer journal.close();
-
-    const file_size: usize = @intCast((try journal.stat()).size);
-    var bytes = try self.allocator.alloc(u8, file_size);
-    errdefer self.allocator.free(bytes);
-
-    if (try journal.readAll(bytes) != bytes.len) return error.InvalidFile;
-
-    var records: Records = .{ .bytes = bytes };
-    while (records.next()) |_| {
-        if (records.malformed) {
-            self.context.resources.logger.err("# malformed complete record in AOF replay", .{});
-            return error.InvalidFile;
-        }
-    }
-
-    const tail = bytes[records.offset..];
-    if (tail.len == 0) return bytes;
 
     // A damaged length makes intact records after it look like one torn payload.
     if (endsWithRecord(tail)) {
         self.context.resources.logger.err(
             "# damaged record length in AOF replay at offset {d}",
-            .{records.offset},
+            .{offset},
         );
 
         return error.InvalidFile;
@@ -520,7 +553,7 @@ pub fn recover(self: *Self) ![]u8 {
         try self.preserveTail(tail);
     }
 
-    try self.journal.inner.setLength(io, records.offset);
+    try self.journal.inner.setLength(runtime_io.get(), offset);
     try self.journal.sync();
     try self.journal.seekFromEnd(0);
     self.base -%= tail.len;
@@ -530,34 +563,35 @@ pub fn recover(self: *Self) ![]u8 {
         "# Truncated torn trailing AOF record ({d} bytes removed)",
         .{tail.len},
     );
-
-    if (self.allocator.remap(bytes, records.offset)) |shrunk| return shrunk;
-
-    const complete = try self.allocator.dupe(u8, bytes[0..records.offset]);
-    self.allocator.free(bytes);
-    bytes = complete;
-
-    return complete;
 }
 
-/// Iterates over delimiter-terminated records, following declared value lengths.
+/// Reads delimiter-terminated records, following declared value lengths. Afterwards
+/// the unread bytes of `window` are the torn tail.
 pub const Records = struct {
-    bytes: []u8,
-
-    /// Start of the next record; after the last one, start of the torn tail.
-    offset: usize = 0,
+    window: FileWindow,
 
     /// Whether the most recently returned record violates the encoding rules.
     malformed: bool = false,
 
-    pub fn next(self: *Records) ?[]u8 {
-        const rest = self.bytes[self.offset..];
+    /// Returns the next complete record without its delimiter. Valid until the next call.
+    pub fn next(self: *Records) !?[]u8 {
         var scanner: frame.Scanner = .{};
-        const length = scanner.scan(rest) orelse return null;
-        self.malformed = scanner.malformed;
-        self.offset += length + 1;
+        while (true) {
+            if (scanner.scan(self.window.unread())) |length| {
+                const record = self.window.unread()[0..length];
+                self.window.skip(length + 1);
+                self.malformed = scanner.malformed;
 
-        return rest[0..length];
+                return record;
+            }
+
+            if (!try self.window.readMore()) return null;
+        }
+    }
+
+    pub fn close(self: *Records) void {
+        self.window.file.close();
+        self.window.deinit();
     }
 };
 
@@ -584,7 +618,7 @@ fn preserveTail(self: *Self, tail: []const u8) !void {
     const path = try std.fmt.allocPrint(self.allocator, "{s}.torn", .{self.path});
     defer self.allocator.free(path);
 
-    const file = try fs.cwd().createFile(path, .{ .permissions = fs.private_file });
+    const file = try fs.cwd().createFresh(path, .{ .permissions = fs.private_file });
     defer file.close();
 
     try file.writeAll(tail);
@@ -638,9 +672,8 @@ fn performRewrite(self: *Self) !void {
     const rewritten_path = try std.fmt.allocPrint(self.allocator, "{s}.rewrite", .{self.path});
     defer self.allocator.free(rewritten_path);
 
-    const rewritten = try fs.cwd().createFile(rewritten_path, .{
+    const rewritten = try fs.cwd().createFresh(rewritten_path, .{
         .read = true,
-        .truncate = true,
         .permissions = (try self.journal.stat()).permissions,
     });
     errdefer {
@@ -839,7 +872,14 @@ fn flushExtent(self: *Self, extent: Extent) !void {
     // The batch holds records of other clients as well.
     const protection = runtime_io.blockCancellation();
     defer runtime_io.restoreCancellation(protection);
-    errdefer self.failed.store(true, .release);
+    errdefer {
+        self.failed.store(true, .release);
+
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        self.commit_done.broadcast();
+    }
 
     self.flush_mutex.lock();
     defer self.flush_mutex.unlock();
@@ -890,18 +930,19 @@ fn flushExclusive(self: *Self, extent: Extent) !void {
         }
 
         self.pending_flush_offset = null;
-        self.stored = end;
 
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        self.stored = end;
         self.queue.recycle(self.flushing);
         self.flushing = null;
 
         if (extent == .sync) {
             self.synced = end;
-            self.commit_done.broadcast();
         }
+
+        self.commit_done.broadcast();
     }
 }
 

@@ -42,7 +42,10 @@ const RawNetworkConfig = struct {
 pub const SnapshotConfig = struct {
     path: ?[]const u8 = null,
     interval_secs: u32 = 0,
-    keep_last: usize = 0,
+
+    /// Newest snapshots to keep after a save. Zero keeps all, so that clients that may
+    /// use SAVE can fill the disk.
+    keep_last: usize = 5,
 };
 
 pub const LogLevel = enum { debug, info, warning, @"error" };
@@ -890,6 +893,7 @@ fn validate(config: Config) !void {
 
     if (config.aof.buffer_size == 0 or
         config.aof.buffer_max_size == 0 or
+        config.aof.rewrite_buffer_size == 0 or
         config.aof.auto_flush_threshold == 0)
     {
         return error.InvalidAOFBufferSettings;

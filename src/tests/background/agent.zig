@@ -330,7 +330,7 @@ test "enqueue tasks with interval" {
     try std.testing.expect(counter.load(.monotonic) >= 2);
 }
 
-test "cyclic reschedule fails when enqueueInner times out" {
+test "a cyclic task that cannot be queued again keeps running" {
     var agent: Agent = try .init(allocator, &running);
     var q = &agent.queue;
 
@@ -372,8 +372,9 @@ test "cyclic reschedule fails when enqueueInner times out" {
 
     agent.deinit();
 
-    // Task should execute exactly once (initial execution)
-    try std.testing.expectEqual(1, counter);
+    // Dropping the task would silently end, for example, the periodic AOF flush.
+    try std.testing.expect(counter > 1);
+    try std.testing.expectEqual(0, blocker_counter);
 }
 
 test "cyclic reschedule succeeds after retries" {

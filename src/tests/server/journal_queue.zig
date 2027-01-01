@@ -53,7 +53,7 @@ test "records of all sizes keep their order across chunks" {
 
     try drain(&queue, &actual);
     try testing.expectEqualStrings(expected.items, actual.items);
-    try testing.expect(!queue.hasClosed());
+    try testing.expectEqual(queue.position(), queue.closedEnd());
     try testing.expect(queue.free_count <= 2);
 }
 

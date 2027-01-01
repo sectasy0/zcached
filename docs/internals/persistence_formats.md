@@ -33,8 +33,11 @@ snapshot is loaded, so a server that saved at its limit can start again.
 A snapshot holds the state of one instant although writes continue while it is
 written: a shard is written out before the first later write changes it.
 
-If the system clock has moved back, a new snapshot is named one millisecond after
+If the system clock has moved back, a new snapshot is named one second after
 the newest existing one, so that it is still the one selected at the next start.
+
+An unfinished snapshot is named `dump.zcpf.tmp`. The next start or save removes one that
+a crash left behind.
 
 After every successful manual or scheduled save, `keep_last` is applied to
 the snapshot directory. The just-completed snapshot is always protected from

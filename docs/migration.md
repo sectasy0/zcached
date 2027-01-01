@@ -24,7 +24,7 @@ Rename or verify all sections against the current example. Specifically:
 - use `.workers` and `.max_clients` for admission capacity;
 - use `.memory.limit` for live storage accounting;
 - select AOF flush policy explicitly;
-- configure `.snapshot.keep_last` rather than deleting snapshots manually;
+- configure `.snapshot.keep_last` (default 5) rather than deleting snapshots manually;
 - set TLS credentials and verification mode explicitly;
 - use `.auth` with a separate SHA-256 principal file;
 - review request, pipeline, and response limits.

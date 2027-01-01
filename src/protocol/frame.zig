@@ -81,6 +81,17 @@ pub const Scanner = struct {
         }
     }
 
+    /// Like `scan` for values without a delimiter: returns the offset after the last of
+    /// the `remaining` values, or null if more bytes are needed.
+    pub fn scanValues(self: *Scanner, bytes: []const u8) error{Malformed}!?usize {
+        while (self.remaining != 0) {
+            if (self.pos >= bytes.len or !self.acceptValue(bytes)) return null;
+            if (self.malformed) return error.Malformed;
+        }
+
+        return self.pos;
+    }
+
     /// Consumes the next value header and any bulk payload.
     /// Returns false if the value is not fully buffered.
     fn acceptValue(self: *Scanner, bytes: []const u8) bool {

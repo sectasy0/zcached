@@ -43,6 +43,25 @@ test "createPath accepts an absolute path" {
     try expectCreatesParent(parent);
 }
 
+test "createPath gives other users no access to new directories" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var buffer: [128]u8 = undefined;
+    const parent = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/logs", .{&tmp.sub_path});
+
+    // The result must not depend on the umask.
+    const previous = std.c.umask(0);
+    defer _ = std.c.umask(previous);
+
+    try expectCreatesParent(parent);
+
+    const mode: u32 = (try fs.cwd().statFile(parent)).permissions.toMode();
+    try std.testing.expectEqual(@as(u32, 0o700), mode & 0o777);
+}
+
 /// Calls `createPath` for a file in `parent` and checks that only the directory appears.
 fn expectCreatesParent(parent: []const u8) !void {
     const file_path = try fs.path.join(std.testing.allocator, &.{ parent, "file.txt" });

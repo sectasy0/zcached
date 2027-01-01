@@ -10,12 +10,14 @@ const Agent = @import("../background/agent.zig");
 const Config = @import("../config.zig");
 const Fabric = @import("fabric.zig");
 const Capture = @import("capture.zig");
+const FileWindow = @import("file_window.zig");
 
 // Context changes
 const types = @import("../../protocol/types.zig");
 const Serializer = @import("../../protocol/deserializer.zig").Deserializer;
 const DeserializerT = @import("../../protocol/serializer.zig").SerializerT;
 const fixed_buffer_stream = @import("../../protocol/fixed_buffer_stream.zig");
+const frame = @import("../../protocol/frame.zig");
 
 /// Protocol decoder specialized for reading a snapshot from a fixed-buffer reader.
 const Deserializer = DeserializerT(fixed_buffer_stream.FixedBufferStream.Reader);
@@ -24,6 +26,10 @@ const Logger = @import("../logger.zig");
 
 /// Directory used when no snapshot directory is configured.
 const DEFAULT_PATH: []const u8 = "./persist/";
+
+/// Name of an unfinished snapshot. Only one save runs at a time, and the next start or
+/// save removes a file that a crash left behind.
+const TEMPORARY_NAME = "dump.zcpf.tmp";
 
 /// Encoded entries are written to disk in pieces of about this size.
 const CHUNK_SIZE = 256 * 1024;
@@ -73,6 +79,7 @@ pub fn init(
 ) !Handler {
     var deserializer = try Deserializer.init(allocator);
     deserializer.max_depth = Deserializer.MAX_STORED_DEPTH;
+    deserializer.accept_errors = false;
 
     return .{
         .allocator = allocator,
@@ -177,14 +184,14 @@ fn saveLocked(self: *Handler, fabric: *Fabric) !usize {
     );
     defer self.allocator.free(filename);
 
-    var atomic = try fs.cwd().inner.createFileAtomic(
-        io,
-        filename,
-        .{ .replace = true, .permissions = fs.private_file },
-    );
-    defer atomic.deinit(io);
+    const temporary = try fs.path.join(self.allocator, &.{ self.path.?, TEMPORARY_NAME });
+    defer self.allocator.free(temporary);
 
-    const file: fs.File = .{ .inner = atomic.file };
+    const file = try fs.cwd().createFresh(temporary, .{ .permissions = fs.private_file });
+    errdefer fs.cwd().deleteFile(temporary) catch {};
+
+    var file_open = true;
+    defer if (file_open) file.close();
 
     var buffer = try std.array_list.Managed(u8).initCapacity(self.allocator, CHUNK_SIZE);
     defer buffer.deinit();
@@ -213,7 +220,11 @@ fn saveLocked(self: *Handler, fabric: *Fabric) !usize {
 
     try capture.checkDeadline();
     try file.sync();
-    try atomic.replace(io);
+
+    // Windows cannot rename every open file.
+    file.close();
+    file_open = false;
+    try fs.cwd().rename(temporary, filename);
 
     fs.syncParent(filename) catch |err| {
         self.logger.warn("# snapshot saved but its directory was not synced: {any}", .{err});
@@ -254,13 +265,26 @@ pub fn hasDeadline(self: *const Handler) bool {
 
 /// Locks the snapshot directory against use by another process, creating the
 /// directory if needed. Two servers would replace and prune each other's files.
+/// Also removes an unfinished snapshot, which only a crash leaves behind.
 pub fn acquireLock(self: *Handler) !fs.File {
     try fs.cwd().makePrivatePath(self.path.?);
 
     const lock_path = try fs.path.join(self.allocator, &.{ self.path.?, ".lock" });
     defer self.allocator.free(lock_path);
 
-    return fs.acquireLock(lock_path);
+    const lock = try fs.acquireLock(lock_path);
+    errdefer lock.close();
+
+    const temporary = try fs.path.join(self.allocator, &.{ self.path.?, TEMPORARY_NAME });
+    defer self.allocator.free(temporary);
+
+    fs.cwd().deleteFile(temporary) catch |err| {
+        if (err != error.FileNotFound) {
+            self.logger.warn("# unfinished snapshot {s} not removed: {any}", .{ temporary, err });
+        }
+    };
+
+    return lock;
 }
 
 pub fn isSaveInProgress(self: *const Handler) bool {
@@ -400,13 +424,6 @@ fn snapshotTimestamp(name: []const u8) ?i64 {
     return std.fmt.parseInt(i64, digits, 10) catch null;
 }
 
-fn crc32(bytes: []const u8) u32 {
-    var crc = std.hash.Crc32.init();
-    crc.update(bytes);
-
-    return crc.final();
-}
-
 /// Loads the newest valid snapshot from the configured directory into empty memory.
 /// Returns `SnapshotNotFound` if there is none and `InvalidFile` if files exist but
 /// all are damaged. Memory is empty after any error.
@@ -473,30 +490,37 @@ fn loadFile(
     const file = try dir.openFile(name, .{ .mode = .read_only, .follow_symlinks = false });
     defer file.close();
 
-    const buffer = try self.allocator.alloc(u8, @intCast((try file.stat()).size));
-    defer self.allocator.free(buffer);
+    var window: FileWindow = try .init(self.allocator, file, FileWindow.DEFAULT_SIZE);
+    defer window.deinit();
 
-    if (try file.readAll(buffer) != buffer.len) return error.InvalidFile;
+    // The header is much smaller than the window.
+    _ = try window.readMore();
 
-    const header = try parseHeader(buffer);
-    if (crc32(buffer[header.length..]) != header.checksum) return error.InvalidFile;
+    const header = try parseHeader(window.unread());
+    window.skip(header.length);
 
     defer self.deserializer.reset();
 
-    var validation = fixed_buffer_stream.fixedBufferStream(buffer[header.length..]);
+    var checksum: std.hash.Crc32 = .init();
     for (0..header.entries) |_| {
-        _ = try self.readEntry(&validation);
+        _ = try self.readEntry(&window, &checksum);
     }
 
-    const rest = buffer[header.length + validation.pos ..];
+    while (window.unread().len < 2 and try window.readMore()) {}
+
+    const rest = window.unread();
     if (rest.len != 0 and !std.mem.eql(u8, rest, "\x03")) return error.InvalidFile;
+
+    checksum.update(rest);
+    if (checksum.final() != header.checksum) return error.InvalidFile;
 
     errdefer fabric.flush();
 
     const now = if (historical) 0 else Fabric.unixMillis();
-    var stream = fixed_buffer_stream.fixedBufferStream(buffer[header.length..]);
+    window.seek(header.length);
+
     for (0..header.entries) |_| {
-        const entry = try self.readEntry(&stream);
+        const entry = try self.readEntry(&window, null);
         if (entry.deadline != 0 and entry.deadline <= now) continue;
 
         try fabric.putExpiring(entry.key, entry.value, entry.deadline);
@@ -546,17 +570,36 @@ fn parseHeader(bytes: []const u8) error{InvalidFile}!Header {
     };
 }
 
+/// Key, value, and deadline.
+const values_per_entry = 3;
+
 const Entry = struct { key: []const u8, value: types.ZType, deadline: i64 };
 
-/// Decodes one entry, which stays valid until the next call.
-fn readEntry(self: *Handler, stream: *fixed_buffer_stream.FixedBufferStream) !Entry {
+/// Decodes one entry, which stays valid until the next call, and adds it to `checksum`.
+fn readEntry(self: *Handler, window: *FileWindow, checksum: ?*std.hash.Crc32) !Entry {
     self.deserializer.reset();
 
+    var scanner: frame.Scanner = .{ .remaining = values_per_entry };
+    const length = while (true) {
+        const end = scanner.scanValues(window.unread()) catch return error.InvalidFile;
+        if (end) |length| break length;
+        if (!try window.readMore()) return error.InvalidFile;
+    };
+
+    const bytes = window.unread()[0..length];
+    window.skip(length);
+
+    if (checksum) |sum| {
+        sum.update(bytes);
+    }
+
+    var stream = fixed_buffer_stream.fixedBufferStream(bytes);
     const reader = stream.reader();
     const key = try self.readValue(reader);
     const value = try self.readValue(reader);
     const deadline = try self.readValue(reader);
     if (key != .str or deadline != .int or deadline.int < 0) return error.InvalidFile;
+    if (stream.pos != length) return error.InvalidFile;
 
     return .{ .key = key.str, .value = value, .deadline = deadline.int };
 }

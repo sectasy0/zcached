@@ -138,6 +138,20 @@ test "config loads per-shard allocator pool size" {
     try std.testing.expectEqual(@as(usize, 1024 * 1024), config.memory.allocator_pool_size);
 }
 
+test "config keeps a limited number of snapshots by default" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+
+    for ([_][]const u8{ ".{}", ".{ .snapshot = .{ .interval_secs = 60 } }" }) |source| {
+        try file.create(std.testing.allocator, source);
+
+        var config = try Config.load(std.testing.allocator, file.path, null);
+        defer config.deinit();
+
+        try std.testing.expectEqual(@as(usize, 5), config.snapshot.keep_last);
+    }
+}
+
 test "config limits response writes unless the limit is disabled" {
     try std.testing.expectEqual(@as(u32, 30_000), (Config.NetworkConfig{}).write_timeout_ms);
 
@@ -401,6 +415,10 @@ test "config rejects invalid operational settings" {
         },
         .{
             .source = ".{ .aof = .{ .buffer_size = \"0B\" } }",
+            .failure = error.InvalidAOFBufferSettings,
+        },
+        .{
+            .source = ".{ .aof = .{ .rewrite_buffer_size = \"0B\" } }",
             .failure = error.InvalidAOFBufferSettings,
         },
         .{

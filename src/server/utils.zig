@@ -22,11 +22,13 @@ pub inline fn enumTypeFromStr(comptime T: type, str: []const u8) ?T {
     return null;
 }
 
-/// Creates the parent directory of a file path; logs and suppresses other creation errors.
+/// Creates the parent directory of a file path, accessible only to the owner; logs and
+/// suppresses other creation errors. Who can write to a log directory could replace the
+/// log with a link to another file of the server account.
 pub fn createPath(file_path: []const u8) void {
     const path = std.fs.path.dirname(file_path) orelse return;
 
-    fs.cwd().makePath(path) catch |err| {
+    fs.cwd().makePrivatePath(path) catch |err| {
         if (err == error.PathAlreadyExists) return;
 
         std.log.err("failed to create path: {s} ({any})", .{ path, err });

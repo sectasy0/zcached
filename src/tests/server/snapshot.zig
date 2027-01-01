@@ -456,6 +456,111 @@ test "snapshot loader falls back after a newer corrupted snapshot" {
     );
 }
 
+test "a snapshot with an error value is damaged and an older one is used" {
+    const allocator = std.testing.allocator;
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+
+    const path = try std.fmt.allocPrint(
+        allocator,
+        "./tmp/persist-error-value-{d}",
+        .{runtime_io.timestampNanoseconds()},
+    );
+    defer allocator.free(path);
+
+    try fs.cwd().makePath(path);
+    defer fs.cwd().deleteTree(path) catch {};
+
+    fixture.snapshot.?.path = path;
+
+    // The checksums match, so only the values can show the damage.
+    try writeSnapshot(path, 1, 1, "$3\r\nold\r\n:7\r\n:0\r\n");
+
+    for ([_][]const u8{
+        "$3\r\nbad\r\n-ERR\r\n:0\r\n",
+        "$3\r\nbad\r\n*1\r\n-ERR\r\n:0\r\n",
+    }) |body| {
+        try writeSnapshot(path, 2, 1, body);
+        fixture.memory.?.flush();
+        try fixture.snapshot.?.load(&fixture.memory.?.fabric);
+
+        try std.testing.expectEqual(
+            @as(i64, 7),
+            (try storedValue(&fixture.memory.?.fabric, "old")).int,
+        );
+
+        try std.testing.expectEqual(@as(i64, 1), fixture.memory.?.size());
+    }
+}
+
+fn writeSnapshot(path: []const u8, timestamp: usize, entries: usize, body: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const name = try std.fmt.allocPrint(allocator, "{s}/dump_{d}.zcpf", .{ path, timestamp });
+    defer allocator.free(name);
+
+    const text = try std.fmt.allocPrint(
+        allocator,
+        "zcpf%{d}\r\n:{x:0>8}\r\n{s}",
+        .{ entries, crc32(body), body },
+    );
+    defer allocator.free(text);
+
+    const file = try fs.cwd().createFile(name, .{});
+    defer file.close();
+
+    try file.writeAll(text);
+}
+
+test "a snapshot left unfinished by a crash is removed at the next start" {
+    const allocator = std.testing.allocator;
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+
+    const path = try std.fmt.allocPrint(
+        allocator,
+        "./tmp/persist-unfinished-{d}",
+        .{runtime_io.timestampNanoseconds()},
+    );
+    defer allocator.free(path);
+
+    try fs.cwd().makePath(path);
+    defer fs.cwd().deleteTree(path) catch {};
+
+    const persister = &fixture.snapshot.?;
+    persister.path = path;
+
+    const unfinished = try fs.path.join(allocator, &.{ path, "dump.zcpf.tmp" });
+    defer allocator.free(unfinished);
+
+    try writeFile(unfinished, "half a snapshot");
+
+    const lock = try persister.acquireLock();
+    defer lock.close();
+
+    try std.testing.expectError(error.FileNotFound, fs.cwd().statFile(unfinished));
+
+    // A save replaces such a file as well and leaves none of its own.
+    try writeFile(unfinished, "half a snapshot");
+    try fixture.memory.?.put("key", .{ .int = 1 });
+    _ = try persister.save(&fixture.memory.?.fabric);
+    try std.testing.expectError(error.FileNotFound, fs.cwd().statFile(unfinished));
+
+    fixture.memory.?.flush();
+    try persister.load(&fixture.memory.?.fabric);
+    try std.testing.expectEqual(@as(i64, 1), fixture.memory.?.size());
+}
+
+fn writeFile(path: []const u8, contents: []const u8) !void {
+    const file = try fs.cwd().createFile(path, .{});
+    defer file.close();
+
+    try file.writeAll(contents);
+}
+
 test "snapshot disk full preserves the last completed snapshot" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
