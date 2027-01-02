@@ -195,6 +195,9 @@ request-size limit, timeouts, and transport failures also close the connection.
 - `.max_request_size` limits the unread request bytes of a connection, complete or
   not. The server closes the connection without a reply when it is exceeded,
   because the boundary of the oversized request is unknown.
+- `.max_request_elements` limits the elements of all arrays, maps (two per entry), and
+  sets in one request, nested ones included. Larger requests return
+  `PAYLOAD_EXCEEDED` and the connection stays open.
 - There is no separate limit for bulk strings.
 - Missing or incorrect CRLF, invalid numeric syntax, truncated payloads,
   unsupported type markers, and malformed values return the documented stable

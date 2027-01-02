@@ -29,9 +29,9 @@ include descriptive text or request-provided values.
 | `BUSY_KEY` | The destination key already exists. |
 | `INVALID_EXPIRY` | An expiration value is invalid. |
 | `INVALID_LENGTH` | A protocol length is invalid. |
-| `PAYLOAD_EXCEEDED` | Reserved. Requests above `.max_request_size` close the connection without a reply. |
+| `PAYLOAD_EXCEEDED` | The collections of a request have more elements than `.max_request_elements`. Requests above `.max_request_size` close the connection without a reply. |
 | `RESPONSE_TOO_LARGE` | One encoded response exceeds its configured limit. |
-| `MAX_CLIENTS_REACHED` | The connection limit has been reached. |
+| `MAX_CLIENTS_REACHED` | The server already has `.max_clients` connections; it closes this one. |
 | `NOT_WHITELISTED` | The client address is not allowed. |
 | `SAVE_FAILURE` | A snapshot could not be saved. |
 | `SAVE_IN_PROGRESS` | A synchronous, asynchronous, or scheduled snapshot is already running. |
@@ -84,7 +84,7 @@ PING
 
 ### INFO
 
-**Time complexity**: O(N), where N is the number of live keys
+**Time complexity**: like `DBSIZE`
 
 Returns server and key-space metadata as a bulk string.
 
@@ -242,9 +242,11 @@ FLUSH
 ### DBSIZE
 
 **Available since**: 0.0.1\
-**Time complexity**: O(N), where N is the number of live keys across all shards
+**Time complexity**: O(S), where S is the number of shards. If keys may have expired,
+they are removed first, which is O(N) and happens at most once per 100 ms.
 
-Returns the number of keys in the database.
+Returns the number of keys in the database. Keys that expired within the last 100 ms
+can be included.
 
 ```sh
 DBSIZE
@@ -341,8 +343,8 @@ DECR key
 
 ### APPEND
 
-**Time complexity**: O(L + S), where L is the existing length and S is the
-appended byte length
+**Time complexity**: O(S) amortized, where S is the appended byte length. The first
+`APPEND` to a value, and those while the value is being sent, copy it.
 
 Appends the supplied string to a stored string and returns the new byte length.
 If the key does not exist, it is created with the supplied value. The existing
@@ -358,7 +360,8 @@ APPEND key value
 **Time complexity**: O(N) where N is the total number of keys in databases
 
 Returns all keys matching in database. The size of the reply is checked against
-`.network.max_response_bytes` before any key is copied.
+`.network.max_response_bytes` before any key is copied. Keys that have expired but
+were not removed yet count towards this size.
 
 ```sh
 KEYS

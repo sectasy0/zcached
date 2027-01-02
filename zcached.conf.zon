@@ -5,7 +5,7 @@
         // 0 disables each timeout. Idle also limits the TLS handshake.
         .idle_timeout_ms = 0,
         // Time to finish receiving a frame after its first bytes arrive.
-        .request_timeout_ms = 0,
+        .request_timeout_ms = 30000,
         // Disconnect a client that does not receive its replies within this time; 0 never does.
         .write_timeout_ms = 30000,
         // Connections the kernel queues until the server accepts them. Clients beyond that
@@ -18,7 +18,7 @@
         // Reject one response at this encoded size; 0 disables the per-response limit.
         .max_response_bytes = "8MiB",
     },
-    // Maximum number of concurrent clients per accept task
+    // Maximum number of concurrent clients; others get MAX_CLIENTS_REACHED
     .max_clients = 1024,
     // Number of concurrent accept tasks
     .workers = 4,
@@ -102,6 +102,8 @@
     },
     // Maximum aggregate unread request bytes per connection; 0 disables the limit.
     .max_request_size = "10MiB",
+    // Elements that the collections of one request may have in total; 0 disables the limit.
+    .max_request_elements = 1048576,
     .tls = .{
         // Requires a build with -Dtls-enabled=true and your own certificate and key.
         .enabled = false,

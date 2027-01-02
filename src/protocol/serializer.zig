@@ -12,9 +12,8 @@ pub var MAX_BULK_LEN: usize = 0;
 /// freeing recurse once per level and must fit in a fiber stack.
 pub const MAX_DEPTH: usize = 128;
 
-/// Items for which an array reserves space before they are parsed. A declared
-/// count alone must not, or nested headers in a small frame reserve gigabytes.
-const RESERVED_ITEMS = 64;
+/// Encoded size of the shortest value, for example a null.
+const MIN_VALUE_SIZE = "_\r\n".len;
 
 /// Largest arena capacity kept by `reset`, so one large value is not pinned
 /// for the rest of the connection.
@@ -55,6 +54,15 @@ pub fn SerializerT(comptime GenericReader: type) type {
         /// Deepest nesting accepted.
         max_depth: usize = MAX_DEPTH,
 
+        /// Most elements that the collections of one value may have together.
+        max_elements: usize = std.math.maxInt(usize),
+
+        /// Elements that further collections may have before `max_elements` is exceeded.
+        allowed: usize = 0,
+
+        /// Elements that the input has room for, besides those announced already.
+        backed: usize = 0,
+
         /// Whether error values are accepted. Only servers send them.
         accept_errors: bool = true,
 
@@ -86,6 +94,12 @@ pub fn SerializerT(comptime GenericReader: type) type {
             if (nested) {
                 if (self.depth == self.max_depth) return error.Unprocessable;
 
+                if (self.depth == 0) {
+                    const rest = reader.context.buffer.len - reader.context.pos;
+                    self.allowed = self.max_elements;
+                    self.backed = rest / MIN_VALUE_SIZE;
+                }
+
                 self.depth += 1;
             }
 
@@ -107,6 +121,17 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 '/' => return try self.serializeSet(reader),
                 else => return error.Unprocessable,
             }
+        }
+
+        /// Accepts a collection of `count` elements. Space for them can then be reserved at
+        /// once: together, all collections get no more than the input has room for. Otherwise
+        /// nested headers in a small frame could reserve gigabytes.
+        fn claim(self: *Self, count: usize) SerializerError!void {
+            if (count > self.backed) return error.InvalidLength;
+            if (count > self.allowed) return error.PayloadExceeded;
+
+            self.backed -= count;
+            self.allowed -= count;
         }
 
         /// Releases the arena and all parsed values it owns.
@@ -201,18 +226,15 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 return error.InvalidLength;
             };
 
-            if (array_len > reader.context.buffer.len - reader.context.pos) {
-                return error.InvalidLength;
-            }
+            try self.claim(array_len);
 
             var result = try std.array_list.Managed(types.ZType).initCapacity(
                 self.arena.allocator(),
-                @min(array_len, RESERVED_ITEMS),
+                array_len,
             );
 
             for (0..array_len) |_| {
-                const item = try self.process(reader);
-                try result.append(item);
+                result.appendAssumeCapacity(try self.process(reader));
             }
 
             return .{ .array = result };
@@ -263,11 +285,10 @@ pub fn SerializerT(comptime GenericReader: type) type {
 
             if (entries == 0) return error.Unprocessable;
 
-            if (entries > (reader.context.buffer.len - reader.context.pos) / 2) {
-                return error.InvalidLength;
-            }
+            try self.claim(entries *| 2);
 
             var result = types.ZType.Map.init(self.arena.allocator());
+            try result.ensureTotalCapacity(entries);
 
             for (0..entries) |_| {
                 const key = try self.process(reader);
@@ -294,13 +315,12 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 return error.InvalidLength;
             };
 
-            if (set_len > reader.context.buffer.len - reader.context.pos) {
-                return error.InvalidLength;
-            }
+            try self.claim(set_len);
 
             var set = types.sets.Set(types.ZType).init(
                 self.arena.allocator(),
             );
+            try set.ensureTotalCapacity(set_len);
 
             for (0..set_len) |_| {
                 const item = try self.process(reader);
@@ -320,13 +340,12 @@ pub fn SerializerT(comptime GenericReader: type) type {
                 return error.InvalidLength;
             };
 
-            if (set_len > reader.context.buffer.len - reader.context.pos) {
-                return error.InvalidLength;
-            }
+            try self.claim(set_len);
 
             var uset = types.sets.SetUnordered(types.ZType).init(
                 self.arena.allocator(),
             );
+            try uset.ensureTotalCapacity(set_len);
 
             for (0..set_len) |_| {
                 const item = try self.process(reader);

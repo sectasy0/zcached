@@ -34,6 +34,7 @@ failed: std.atomic.Value(bool) = .init(false),
 clients: Clients = .{},
 accept_log: LogLimiter = .{ .burst = 1, .interval_seconds = 10 },
 handshake_log: LogLimiter = .{},
+rejection_log: LogLimiter = .{ .burst = 1, .interval_seconds = 10 },
 
 /// Called once the listener and every worker are running.
 on_ready: ?*const fn () void = null,
@@ -52,6 +53,13 @@ const port_retry_ms = 10;
 
 /// Time allowed for the last reply before a connection is closed.
 const final_reply_ms = 1000;
+
+/// Time allowed for a client to leave before a new one is rejected. Clients that replace
+/// their connection would otherwise fail while the server still closes the old one.
+const admission_wait_ms = 100;
+
+/// Time allowed for the reply to a rejected client. It fits into an empty send buffer.
+const rejection_ms = 10;
 
 const WorkerInbound = struct {
     allocator: std.mem.Allocator,
@@ -360,75 +368,107 @@ fn acceptAndDispatch(self: *Server, io: std.Io, queues: []WorkerInbound) void {
 
     var next_worker: usize = 0;
     var backoff_ms: i64 = min_backoff_ms;
+    var full = false;
     while (self.context.running.load(.seq_cst)) {
-        self.admission.waitTimeout(
-            io,
-            deadline(io, 100),
-        ) catch |err| switch (err) {
+        const accepted = acceptNext(&self.transport, io) catch |err| switch (err) {
             error.Canceled => return,
-            // Every permit is in use; look for a shutdown request again.
-            error.Timeout => continue,
+            error.ConnectionAborted => continue,
+            error.SocketNotListening => {
+                self.context.resources.logger.err("# accept failed: {any}", .{err});
+                self.failed.store(true, .release);
+
+                return;
+            },
+            // Usually a shortage of descriptors or memory, which passes when clients leave.
+            else => {
+                if (self.accept_log.admit()) |suppressed| {
+                    self.context.resources.logger.err(
+                        "# accept failed, retrying: {s} (suppressed={d})",
+                        .{ @errorName(err), suppressed },
+                    );
+                }
+
+                io.sleep(.fromMilliseconds(backoff_ms), .awake) catch return;
+                backoff_ms = @min(backoff_ms * 2, max_backoff_ms);
+
+                continue;
+            },
         };
 
-        const accepted = acceptNext(&self.transport, io) catch |err| {
-            self.admission.post(io);
+        const connection = accepted orelse continue;
+        backoff_ms = min_backoff_ms;
 
-            switch (err) {
-                error.Canceled => return,
-                error.ConnectionAborted => continue,
-                error.SocketNotListening => {
-                    self.context.resources.logger.err("# accept failed: {any}", .{err});
-                    self.failed.store(true, .release);
+        // Once a wait was in vain, others are not worth it until a client has left.
+        const wait_ms: i64 = if (full) 0 else admission_wait_ms;
+        self.admission.waitTimeout(io, .{ .duration = .{
+            .raw = .fromMilliseconds(wait_ms),
+            .clock = .awake,
+        } }) catch |err| {
+            if (err == error.Canceled) {
+                var stream = connection.stream;
+                stream.close();
 
-                    return;
-                },
-                // Usually a shortage of descriptors or memory, which passes when clients leave.
-                else => {
-                    if (self.accept_log.admit()) |suppressed| {
-                        self.context.resources.logger.err(
-                            "# accept failed, retrying: {s} (suppressed={d})",
-                            .{ @errorName(err), suppressed },
-                        );
-                    }
-
-                    io.sleep(.fromMilliseconds(backoff_ms), .awake) catch return;
-                    backoff_ms = @min(backoff_ms * 2, max_backoff_ms);
-
-                    continue;
-                },
+                return;
             }
-        };
 
-        const connection = accepted orelse {
-            self.admission.post(io);
+            full = true;
+            self.reject(io, connection);
+
             continue;
         };
 
-        backoff_ms = min_backoff_ms;
-
-        var dispatched = false;
-        for (0..queues.len) |_| {
-            if (queues[next_worker].tryPush(connection, io)) {
-                dispatched = true;
-                next_worker = (next_worker + 1) % queues.len;
-
-                break;
-            }
-
-            next_worker = (next_worker + 1) % queues.len;
-        }
-
-        if (!dispatched) {
-            var stream = connection.stream;
-            stream.close();
-            self.admission.post(io);
-
-            self.context.resources.logger.warn(
-                "# accepted connection dropped: all worker inboxes are full",
-                .{},
-            );
-        }
+        full = false;
+        self.dispatch(
+            io,
+            queues,
+            &next_worker,
+            connection,
+        );
     }
+}
+
+/// Gives a connection that has a permit to the next worker with room for it.
+fn dispatch(
+    self: *Server,
+    io: std.Io,
+    queues: []WorkerInbound,
+    next_worker: *usize,
+    connection: StreamServer.Connection,
+) void {
+    for (0..queues.len) |_| {
+        const queue = &queues[next_worker.*];
+        next_worker.* = (next_worker.* + 1) % queues.len;
+
+        if (queue.tryPush(connection, io)) return;
+    }
+
+    var stream = connection.stream;
+    stream.close();
+    self.admission.post(io);
+
+    self.context.resources.logger.warn(
+        "# accepted connection dropped: all worker inboxes are full",
+        .{},
+    );
+}
+
+/// Closes a connection above the client limit. Tells the client why, unless it expects TLS.
+fn reject(self: *Server, io: std.Io, connection: StreamServer.Connection) void {
+    var stream = connection.stream;
+    defer stream.close();
+
+    self.context.resources.metrics.connectionRejected();
+    if (self.rejection_log.admit()) |suppressed| {
+        self.context.resources.logger.warn(
+            "# client rejected: max_clients={d} reached (suppressed={d})",
+            .{ self.context.config.max_clients, suppressed },
+        );
+    }
+
+    if (self.context.config.tls.enabled) return;
+
+    const reply = "-MAX_CLIENTS_REACHED\r\n" ++ [_]u8{consts.EXT_CHAR};
+    _ = stream.writeTimed(reply, deadline(io, rejection_ms)) catch return;
 }
 
 /// Outcome of one of the tasks that `acceptNext` waits for.
@@ -522,7 +562,13 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
 
     self.transport.upgrade(
         &accepted.stream,
-        earlier(deadline(io, network.idle_timeout_ms), auth_deadline),
+        earlier(
+            earlier(
+                deadline(io, network.idle_timeout_ms),
+                deadline(io, network.request_timeout_ms),
+            ),
+            auth_deadline,
+        ),
     ) catch |err| {
         if (err == error.Canceled) return error.Canceled;
 
@@ -564,8 +610,8 @@ fn serve(self: *Server, io: std.Io, incoming: StreamServer.Connection) std.Io.Ca
     metrics.connectionOpened();
     defer metrics.connectionClosed();
 
-    logger.info("# new connection from: {f}", .{accepted.address});
-    defer logger.info("# connection with client closed: {f}", .{accepted.address});
+    logger.debug("# new connection from: {f}", .{accepted.address});
+    defer logger.debug("# connection with client closed: {f}", .{accepted.address});
 
     var request_deadline: std.Io.Timeout = .none;
     while (self.context.running.load(.seq_cst)) {

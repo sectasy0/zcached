@@ -1,4 +1,5 @@
 const std = @import("std");
+const runtime_io = @import("runtime_io");
 
 const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
@@ -14,7 +15,7 @@ fn keyForShard(fabric: *Fabric, index: usize, buffer: []u8) ![]const u8 {
     var candidate: usize = 0;
     while (true) : (candidate += 1) {
         const key = try std.fmt.bufPrint(buffer, "shard-key-{d}", .{candidate});
-        if (fabric.shardIndex(key) == index) return key;
+        if (fabric.shardIndex(fabric.keyOf(key)) == index) return key;
     }
 }
 
@@ -326,7 +327,6 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
     try fabric.putExpiring(source, .{ .str = "live" }, now + 60_000);
     try fabric.putExpiring(dest, .{ .str = "expired" }, now - 1);
     try fabric.putExpiring("expired", .{ .str = "extra storage" }, now - 1);
-    try std.testing.expectEqual(@as(usize, 1), fabric.size());
     try std.testing.expectError(error.NotFound, storedValue(&fabric, dest));
     try std.testing.expectError(error.NotFound, fabric.getCopy(dest, allocator));
     try std.testing.expectError(error.NotFound, fabric.valueSize(dest));
@@ -347,20 +347,22 @@ test "expired entries are invisible, reclaimable and do not block cross-shard co
     const used = fabric.memoryUsed();
     fabric.purgeExpired();
     try std.testing.expect(fabric.memoryUsed() < used);
+    try std.testing.expectEqual(@as(usize, 1), fabric.size());
 
     // Replace a logically absent value even before the next purge.
     try fabric.putExpiring(dest, .{ .str = "expired" }, now - 1);
     try fabric.copy(source, dest, false);
     try std.testing.expectEqualStrings("live", (try storedValue(&fabric, dest)).str);
 
-    const entry = fabric.shards[2].map.get(dest).?;
+    const entry = fabric.shards[2].map.get(fabric.keyOf(dest)).?;
     try std.testing.expectEqual(now + 60_000, entry.expired_at);
     try fabric.rename(dest, "renamed");
 
-    const ren_shard = fabric.shardIndex("renamed");
+    const renamed = fabric.keyOf("renamed");
+    const ren_shard = fabric.shardIndex(renamed);
     try std.testing.expectEqual(
         entry.expired_at,
-        fabric.shards[ren_shard].map.get("renamed").?.expired_at,
+        fabric.shards[ren_shard].map.get(renamed).?.expired_at,
     );
 }
 
@@ -912,16 +914,16 @@ test "map stays correct and compact under churn" {
     try std.testing.expect(shard.map.capacity() <= 64);
 }
 
-test "shard choice and map slot use independent hashes" {
+test "shard choice and map slot use independent parts of the hash" {
     var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 16 });
     defer fabric.deinit();
 
     var slots: std.StaticBitSet(16) = .empty;
     var buffer: [32]u8 = undefined;
     for (0..4000) |index| {
-        const key = try std.fmt.bufPrint(&buffer, "key{d}", .{index});
+        const key = fabric.keyOf(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
         if (fabric.shardIndex(key) == 0) {
-            slots.set(@intCast(fabric.shards[0].map.ctx.hash(key) % 16));
+            slots.set(@intCast(key.hash % 16));
         }
     }
 
@@ -985,12 +987,13 @@ test "every allocation failure under a limit is reported as the limit" {
 
     try std.testing.expect(stored > 0 and stored < 20_000);
 
-    // Deleting everything returns the memory of the maps as well.
+    // Deleting everything returns the memory of the maps as well. A map that was last
+    // rebuilt when a few keys were left is slightly larger than at the start.
     for (0..20_000) |index| {
         _ = fabric.delete(try std.fmt.bufPrint(&buffer, "key{d}", .{index}));
     }
 
-    try std.testing.expect(fabric.memoryUsed() == idle);
+    try std.testing.expect(fabric.memoryUsed() < idle + 1024);
 
     const large: [40 * 1024]u8 = @splat('x');
     try fabric.put("large", .{ .str = &large });
@@ -1016,4 +1019,203 @@ test "MSET that overwrites existing keys does not enlarge their map" {
     try fabric.putAll(&entries);
     try std.testing.expectEqual(capacity, fabric.shards[0].map.capacity());
     try std.testing.expectEqual(@as(usize, 1000), fabric.size());
+}
+
+/// Keys for which every seed gives the same Wyhash: they make its first round multiply by
+/// zero, which removes the seed from the result.
+fn keyCollidingInWyhash(index: u64) [96]u8 {
+    var key: [96]u8 = @splat('k');
+    for ([_]u64{ 0xe7037ed1a0b428db, 0x8ebc6af09c88c6e3, 0x589965cc75374cc3 }, 0..) |secret, lane| {
+        std.mem.writeInt(u64, key[16 * lane ..][0..8], secret, .little);
+        std.mem.writeInt(u64, key[16 * lane + 8 ..][0..8], index, .little);
+    }
+
+    return key;
+}
+
+test "a client cannot choose keys that share a hash" {
+    const allocator = std.testing.allocator;
+    var fabric = try Fabric.init(allocator, .{ .shard_count = 4 });
+    defer fabric.deinit();
+
+    var hashes: std.AutoHashMap(u64, void) = .init(allocator);
+    defer hashes.deinit();
+
+    const first = keyCollidingInWyhash(0);
+    var shards: std.StaticBitSet(4) = .empty;
+    for (0..1000) |index| {
+        const bytes = keyCollidingInWyhash(index);
+        for ([_]u64{ 0, 1, 0x0123456789abcdef }) |seed| {
+            try std.testing.expectEqual(
+                std.hash.Wyhash.hash(seed, &first),
+                std.hash.Wyhash.hash(seed, &bytes),
+            );
+        }
+
+        const key = fabric.keyOf(&bytes);
+        try hashes.put(key.hash, {});
+        shards.set(fabric.shardIndex(key));
+    }
+
+    try std.testing.expectEqual(@as(u32, 1000), hashes.count());
+    try std.testing.expectEqual(@as(usize, 4), shards.count());
+
+    // Nor learn the hashes from another server.
+    var other = try Fabric.init(allocator, .{ .shard_count = 4 });
+    defer other.deinit();
+
+    try std.testing.expect(fabric.keyOf("key").hash != other.keyOf("key").hash);
+}
+
+test "counting keys does not visit them" {
+    var fabric = try Fabric.init(std.testing.allocator, .{ .shard_count = 2 });
+    defer fabric.deinit();
+
+    const past = Fabric.unixMillis() - 1;
+    try fabric.put("live", .{ .int = 1 });
+    try fabric.putExpiring("expired", .{ .int = 1 }, past);
+    try std.testing.expectEqual(@as(usize, 1), fabric.size());
+
+    // Right after a purge, another one would let clients make the server visit all keys
+    // over and over.
+    const now = runtime_io.awakeMilliseconds();
+    fabric.size_purged_at.store(now + std.time.ms_per_hour, .monotonic);
+    try fabric.putExpiring("expired", .{ .int = 1 }, past);
+    try std.testing.expectEqual(@as(usize, 2), fabric.size());
+
+    fabric.size_purged_at.store(now - std.time.ms_per_hour, .monotonic);
+    try std.testing.expectEqual(@as(usize, 1), fabric.size());
+}
+
+test "the length of all keys is known after every kind of change" {
+    var fabric = try Fabric.init(
+        std.testing.allocator,
+        .{ .shard_count = 3, .default_capacity = 8 },
+    );
+    defer fabric.deinit();
+
+    var prng: std.Random.DefaultPrng = .init(7);
+    const random = prng.random();
+    var buffers: [2][64]u8 = undefined;
+    for (0..4000) |step| {
+        const key = try std.fmt.bufPrint(&buffers[0], "{d:0>[1]}", .{
+            random.uintLessThan(usize, 300),
+            random.intRangeAtMost(usize, 3, 5),
+        });
+        const other = try std.fmt.bufPrint(&buffers[1], "other{d}", .{
+            random.uintLessThan(usize, 300),
+        });
+
+        const now = Fabric.unixMillis();
+        switch (random.uintLessThan(usize, 9)) {
+            0, 1 => try fabric.put(key, .{ .int = 1 }),
+            2 => try fabric.putExpiring(key, .{ .str = "text" }, now - 1),
+            3 => _ = fabric.delete(key),
+            4 => fabric.rename(key, other) catch {},
+            5 => fabric.copy(key, other, true) catch {},
+            6 => try fabric.putAll(&.{ .{ .str = key }, .{ .int = 1 }, .{ .str = other }, .null }),
+            7 => _ = try fabric.putAllIfAbsent(&.{ .{ .str = key }, .{ .int = 1 } }),
+            8 => if (step % 50 == 0) fabric.flush() else fabric.purgeExpired(),
+            else => unreachable,
+        }
+
+        fabric.purgeExpired();
+
+        var iterator = fabric.iterator();
+        defer iterator.deinit();
+
+        const known = iterator.keyBytes();
+        var length: usize = 0;
+        while (iterator.next()) |entry| {
+            length += entry.key.len;
+        }
+
+        try std.testing.expectEqual(length, known);
+    }
+}
+
+test "repeated APPEND rarely moves a long string" {
+    const allocator = std.testing.allocator;
+    var fabric = try Fabric.init(allocator, .{ .shard_count = 1 });
+    defer fabric.deinit();
+
+    const idle = fabric.memoryUsed();
+
+    var expected: std.array_list.Managed(u8) = .init(allocator);
+    defer expected.deinit();
+
+    const deadline = Fabric.unixMillis() + std.time.ms_per_hour;
+    try expected.appendNTimes('x', 100_000);
+    try fabric.putExpiring("text", .{ .str = expected.items }, deadline);
+
+    var moves: usize = 0;
+    var address: usize = 0;
+    for (0..50_000) |index| {
+        const suffix = [_]u8{ @truncate(index), 'y' };
+        try expected.appendSlice(&suffix);
+
+        const update = try fabric.append("text", &suffix);
+        try std.testing.expectEqual(expected.items.len, update.result);
+        try std.testing.expect(!update.created);
+
+        const text = (try storedValue(&fabric, "text")).str;
+        if (@intFromPtr(text.ptr) != address) {
+            moves += 1;
+            address = @intFromPtr(text.ptr);
+        }
+    }
+
+    // The string doubles, and each step leaves room for about an eighth of its length.
+    try std.testing.expect(moves <= 12);
+    try std.testing.expectEqualStrings(expected.items, (try storedValue(&fabric, "text")).str);
+    try std.testing.expect(fabric.memoryUsed() - idle < expected.items.len * 9 / 8 + 1024);
+
+    const node = fabric.shards[0].map.find(fabric.keyOf("text")).?;
+    try std.testing.expectEqual(deadline, node.expired_at);
+
+    try std.testing.expect(fabric.delete("text"));
+    try std.testing.expectEqual(idle, fabric.memoryUsed());
+}
+
+test "APPEND does not change a string that a reply is sending" {
+    const allocator = std.testing.allocator;
+    var fabric = try Fabric.init(allocator, .{ .shard_count = 1 });
+    defer fabric.deinit();
+
+    const original: [20_000]u8 = @splat('x');
+    try fabric.put("text", .{ .str = &original });
+    _ = try fabric.append("text", "1");
+
+    const node = fabric.shards[0].map.find(fabric.keyOf("text")).?;
+    const shared = fabric.share(node).?;
+    _ = try fabric.append("text", "2");
+    _ = try fabric.append("text", "3");
+    try std.testing.expectEqualStrings(original ++ "1", shared.text);
+    try std.testing.expectEqualStrings(original ++ "123", (try storedValue(&fabric, "text")).str);
+
+    shared.release();
+}
+
+test "APPEND that exceeds the memory limit leaves the string unchanged" {
+    const allocator = std.testing.allocator;
+    var fabric = try Fabric.init(allocator, .{ .shard_count = 1, .limit = 128 * 1024 });
+    defer fabric.deinit();
+
+    const original: [40_000]u8 = @splat('x');
+    try fabric.put("text", .{ .str = &original });
+    _ = try fabric.append("text", "1");
+
+    const used = fabric.memoryUsed();
+    const large: [100_000]u8 = @splat('y');
+    try std.testing.expectError(error.MemoryLimitExceeded, fabric.append("text", &large));
+    try std.testing.expectEqual(used, fabric.memoryUsed());
+    try std.testing.expectEqualStrings(original ++ "1", (try storedValue(&fabric, "text")).str);
+
+    // A simple string stays one.
+    try fabric.put("text", .{ .sstr = original[0..20_000] });
+    _ = try fabric.append("text", "1");
+    try std.testing.expectEqualStrings(
+        original[0..20_000] ++ "1",
+        (try storedValue(&fabric, "text")).sstr,
+    );
 }

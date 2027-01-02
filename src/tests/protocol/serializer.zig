@@ -374,6 +374,76 @@ test "nested array headers do not reserve memory for items that are missing" {
     var parser = try serializer.SerializerT(@TypeOf(stream.reader())).init(allocator);
     defer parser.deinit();
 
-    try stdlib.testing.expectError(error.Unprocessable, parser.process(stream.reader()));
-    try stdlib.testing.expect(parser.arena.queryCapacity() < 4 * 1024 * 1024);
+    // Each header alone could be true, but all together announce too many items.
+    try stdlib.testing.expectError(error.InvalidLength, parser.process(stream.reader()));
+    try stdlib.testing.expect(parser.arena.queryCapacity() < 16 * 1024 * 1024);
+}
+
+test "a collection takes no more memory than its elements need" {
+    const allocator = stdlib.testing.allocator;
+    const count = 50_000;
+
+    // Hash maps need more than lists, but none may keep the lists it has outgrown.
+    for ([_]struct { marker: u8, element_limit: usize }{
+        .{ .marker = '*', .element_limit = 160 },
+        .{ .marker = '/', .element_limit = 300 },
+        .{ .marker = '~', .element_limit = 250 },
+        .{ .marker = '%', .element_limit = 350 },
+    }) |case| {
+        var input: stdlib.array_list.Managed(u8) = .init(allocator);
+        defer input.deinit();
+
+        try input.print("{c}{d}\r\n", .{ case.marker, count });
+        for (0..count) |index| {
+            if (case.marker == '%') {
+                try input.print("$5\r\n{d:0>5}\r\n_\r\n", .{index});
+            } else {
+                try input.print(":{d}\r\n", .{index});
+            }
+        }
+
+        var stream = fixed_buffer_stream.fixedBufferStream(input.items);
+        var parser = try serializer.SerializerT(@TypeOf(stream.reader())).init(allocator);
+        defer parser.deinit();
+
+        _ = try parser.process(stream.reader());
+        try stdlib.testing.expectEqual(input.items.len, stream.pos);
+        try stdlib.testing.expect(parser.arena.queryCapacity() < count * case.element_limit);
+    }
+}
+
+test "the element limit covers all collections of a value" {
+    const allocator = stdlib.testing.allocator;
+    for ([_]struct { input: []const u8, limit: usize, outcome: ?anyerror }{
+        .{ .input = "*3\r\n_\r\n_\r\n_\r\n", .limit = 3, .outcome = null },
+        .{ .input = "*3\r\n_\r\n_\r\n_\r\n", .limit = 2, .outcome = error.PayloadExceeded },
+        .{ .input = "*2\r\n*1\r\n_\r\n/1\r\n_\r\n", .limit = 4, .outcome = null },
+        .{
+            .input = "*2\r\n*1\r\n_\r\n/1\r\n_\r\n",
+            .limit = 3,
+            .outcome = error.PayloadExceeded,
+        },
+        .{ .input = "%1\r\n$1\r\na\r\n_\r\n", .limit = 2, .outcome = null },
+        .{ .input = "%1\r\n$1\r\na\r\n_\r\n", .limit = 1, .outcome = error.PayloadExceeded },
+        .{ .input = "~2\r\n_\r\n_\r\n", .limit = 1, .outcome = error.PayloadExceeded },
+        .{ .input = "$1\r\na\r\n", .limit = 0, .outcome = null },
+    }) |case| {
+        var stream = fixed_buffer_stream.fixedBufferStream(case.input);
+        var parser = try serializer.SerializerT(@TypeOf(stream.reader())).init(allocator);
+        defer parser.deinit();
+
+        parser.max_elements = case.limit;
+
+        // The limit applies to each value anew.
+        for (0..2) |_| {
+            stream.pos = 0;
+            if (case.outcome) |expected| {
+                try stdlib.testing.expectError(expected, parser.process(stream.reader()));
+            } else {
+                _ = try parser.process(stream.reader());
+            }
+
+            parser.depth = 0;
+        }
+    }
 }

@@ -121,8 +121,11 @@ separate `zcached-io-tests` executable directly constructs `Evented`, so native
 backend coverage cannot accidentally be replaced by the testing backend.
 
 `Server.run` binds once, starts `config.workers` runtime workers, then accepts
-exclusively on the main control thread. Before each accept it acquires a permit
-from one global `admission` semaphore. The acceptor dispatches the accepted
+exclusively on the main control thread. Each accepted socket needs a permit
+from one global `admission` semaphore. The first client that finds none waits up to
+100 ms, so that a client can replace its connection. After that, clients are
+rejected at once with `MAX_CLIENTS_REACHED` until a permit is free again. The acceptor
+dispatches the admitted
 socket round-robin into bounded single-producer/single-consumer worker inboxes.
 Each worker runs one inbox consumer and owns a group of connection tasks. This
 is the only acceptance path on every platform.
@@ -131,7 +134,7 @@ is the only acceptance path on every platform.
 main / Server.run
   owns StreamServer + global admission
   owns worker inboxes and joins runtime Worker objects
-  main accept fiber -> global admission -> StreamServer.accept -> inbox
+  main accept fiber -> StreamServer.accept -> global admission -> inbox
     +-- runtime Worker #0: thread + Evented backend
     |     consumeConnections -> worker-owned connection Group
     |       +-- serve connection A
@@ -321,7 +324,7 @@ is no fallback to Threaded network tasks or epoll.
 | Stream value inside `Connection` | A shallow handle/context copy used for I/O, not a second resource owner. `Connection.deinit` frees buffers only. |
 | Receive and transmit arrays | `Connection`; created after admission and TLS upgrade, freed when `serve` exits. |
 | Parsing and snapshot arenas | The connection's `Processor.protocol`; reset after each command once encoding/log copies are complete, destroyed with the processor. |
-| Semaphore permit | Reserved before `accept`; held through access verification, handshake, processing, and teardown. |
+| Semaphore permit | Taken after `accept`; held through access verification, handshake, processing, and teardown. |
 | Fiber stack / copied task closure | Evented backend; finished stacks are cached up to the per-backend limit or freed, while future results remain until await/cancel. |
 | Log records | Formatted text is copied into the logger's queue before the call returns, so arguments and payloads are never retained. The writer thread copies them into its batch and frees their space before it writes. |
 | AOF scheduled callback | Non-owning AOF pointer protected by a cancelable task handle; cancellation waits for an executing callback. |
@@ -344,9 +347,9 @@ sequenceDiagram
     Run->>IO: bind + listen once
     Run->>Runtime: start worker and await backend initialization
     Runtime->>Queue: start worker inbox consumer
-    Accept->>Accept: wait for global semaphore permit
     Accept->>IO: accept
     IO-->>Accept: stream carrying std.Io + peer address
+    Accept->>Accept: take a global semaphore permit or reject the client
     Accept->>Queue: round-robin dispatch
     Queue->>Serve: connections.concurrent(io, serve, server + worker io + stream)
     Serve->>Serve: verify IP whitelist
@@ -569,11 +572,12 @@ production client security policy.
 
 Byte-size options accept raw integers or quoted binary-unit strings (`B`, `KiB`,
 `MiB`, `GiB`, `TiB`), with optional whitespace between the number and unit.
-| `max_clients` | Global active-connection permits owned by the main acceptor; default 512. Idle connections, queued sockets, and unfinished handshakes retain permits. |
-| Aggregate admitted connections | At most `max_clients` accepted sockets globally, including worker-inbox entries, pending TLS handshakes, and active connections. The main acceptor distributes round-robin. |
+| `max_clients` | Global active-connection permits owned by the main acceptor; default 512. Idle connections, queued sockets, and unfinished handshakes retain permits. Clients beyond the limit are rejected. |
+| Aggregate admitted connections | At most `max_clients` sockets globally, plus the one being admitted or rejected, including worker-inbox entries, pending TLS handshakes, and active connections. The main acceptor distributes round-robin. |
 | Listen backlog | `network.accept_backlog`, default 1024; the OS may apply its own limits. It is not the number of active application tasks. |
 | Read chunk | Starts at `client_buffer` (default 4 KiB, at most 16 MiB), doubles after full reads up to 64 KiB (a larger `client_buffer` is used as is), and is retained for later reads. Both connection buffers start at the same size. |
 | `max_request_size` | Caps unread receive bytes before committing a read; default 10 MiB. Consumed prefixes do not count. Several pipelined frames can count against it together. |
+| `max_request_elements` | Caps the elements of all collections in one request; default 1048576. Collections are allocated at their exact size, after this check. |
 | `max_pipeline_commands` | Stops a processing batch after 256 commands by default and lets the server flush replies before continuing with the remaining pipeline. |
 | `max_pending_response_bytes` | Flushes a response batch after the 1 MiB threshold by default. A batch can exceed the threshold by at most one encoded response. |
 | `max_response_bytes` | Rejects one reply larger than 8 MiB before serializing it, using `RESPONSE_TOO_LARGE`. |
@@ -591,7 +595,7 @@ in the frame, avoiding oversized parser allocations.
 
 The main acceptor never executes TLS or request processing. It accepts a socket,
 copies it into the selected worker inbox, and wakes that worker. The global
-permit was acquired before accept and remains owned by the connection through
+permit was acquired right after accept and remains owned by the connection through
 inbox, handshake, processing, and close. A queued socket consumes both inbox
 capacity and one global active-client permit.
 
@@ -606,7 +610,7 @@ not an unconditional latency guarantee.
 
 ### Error handling
 
-- `ConnectionAborted` during accept is retried after returning the permit.
+- `ConnectionAborted` during accept is retried.
 - Other accept errors, such as a shortage of descriptors, are logged at a limited
   rate and retried after 10 ms, doubling up to 1 s. Only the loss of the listener
   initiates shutdown.

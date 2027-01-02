@@ -9,7 +9,11 @@ const Logger = @import("logger.zig");
 
 pub const NetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
-    request_timeout_ms: u32 = 0,
+
+    /// Time to receive a request completely after its first bytes, and to finish a TLS
+    /// handshake. A client could otherwise keep the memory of its unfinished request
+    /// forever. Zero disables it.
+    request_timeout_ms: u32 = 30_000,
 
     /// Time to send one batch of replies. A client that does not read them would
     /// otherwise keep its connection and their memory forever. Zero disables it.
@@ -31,7 +35,7 @@ pub const NetworkConfig = struct {
 
 const RawNetworkConfig = struct {
     idle_timeout_ms: u32 = 0,
-    request_timeout_ms: u32 = 0,
+    request_timeout_ms: u32 = (NetworkConfig{}).request_timeout_ms,
     write_timeout_ms: u32 = (NetworkConfig{}).write_timeout_ms,
     accept_backlog: u31 = 1024,
     max_pipeline_commands: usize = 256,
@@ -388,6 +392,10 @@ whitelist: std.array_list.Managed(Address) = undefined,
 /// Maximum request size in bytes; zero means unlimited.
 max_request_size: usize = 10 * 1024 * 1024, // 0 means unlimited, value in bytes
 
+/// Most elements that the arrays, maps, and sets of one request may have together; zero
+/// means unlimited. An element of three bytes takes more than 64 bytes once it is parsed.
+max_request_elements: usize = 1024 * 1024,
+
 /// Whether the implicit default file was missing, so that every setting is a default.
 missing_file: bool = false,
 
@@ -446,6 +454,7 @@ const RawConfig = struct {
     max_clients: usize = 512,
     max_memory: std.zig.Zoir.Node.Index = .root,
     max_request_size: std.zig.Zoir.Node.Index = .root,
+    max_request_elements: usize = 1024 * 1024,
     workers: usize = 4,
     client_buffer: std.zig.Zoir.Node.Index = .root,
     log_network_payloads: bool = false,
@@ -628,6 +637,7 @@ pub fn load(allocator: std.mem.Allocator, file_path: ?[]const u8, log_path: ?[]c
         scratch.allocator(),
     );
 
+    config.max_request_elements = raw.max_request_elements;
     config.workers = raw.workers;
 
     config.io = .{

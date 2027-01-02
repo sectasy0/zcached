@@ -772,9 +772,15 @@ pub const Handler = struct {
         var keys = self.context.resources.memory.iterator();
         defer keys.deinit();
 
+        // Most replies that are too large are rejected without visiting the keys.
+        const shortest_key = "$0\r\n\r\n".len;
+        var remaining = self.maxResponse();
+        if (keys.keyBytes() +| keys.count() *| shortest_key > remaining) {
+            return error.ResponseTooLarge;
+        }
+
         var measured = keys;
         var count: usize = 0;
-        var remaining = self.maxResponse();
         while (measured.next()) |entry| : (count += 1) {
             const length = try Deserializer.encodedLen(.{ .str = entry.key });
             if (length > remaining) return error.ResponseTooLarge;
@@ -872,6 +878,7 @@ pub const Handler = struct {
                 "connections_accepted_total:{d}\r\n" ++
                 "connections_active:{d}\r\n" ++
                 "connections_closed_total:{d}\r\n" ++
+                "connections_rejected_total:{d}\r\n" ++
                 "read_timeouts_total:{d}\r\n" ++
                 "auth_timeouts_total:{d}\r\n" ++
                 "request_limit_rejections_total:{d}\r\n" ++
@@ -911,6 +918,7 @@ pub const Handler = struct {
                 self.context.resources.metrics.connections_accepted.load(.monotonic),
                 self.context.resources.metrics.connections_active.load(.monotonic),
                 self.context.resources.metrics.connections_closed.load(.monotonic),
+                self.context.resources.metrics.connections_rejected.load(.monotonic),
                 self.context.resources.metrics.read_timeouts_total.load(.monotonic),
                 self.context.resources.metrics.auth_timeouts_total.load(.monotonic),
                 self.context.resources.metrics.request_limit_rejections_total.load(.monotonic),

@@ -1,5 +1,7 @@
 const std = @import("std");
 const runtime_io = @import("runtime_io");
+const Logger = @import("../../server/logger.zig");
+const fs = @import("fs");
 const Address = @import("../../server/network/address.zig").Address;
 const Server = @import("../../server/network/server.zig");
 const ContextFixture = @import("../fixtures.zig").ContextFixture;
@@ -399,19 +401,38 @@ test "Server resumes accepting after its client limit is released" {
     try first_writer.interface.writeAll(ping);
     try expectResponseTimeout(io, first, pong, 3000);
 
+    // Two clients: the first is rejected after a pause, the next ones at once.
+    for (1..3) |rejections| {
+        const rejected = try server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
+        defer rejected.close(io);
+
+        try expectResponseTimeout(io, rejected, "-MAX_CLIENTS_REACHED\r\n\x03", 3000);
+        try expectClosed(io, rejected, 1000);
+
+        try std.testing.expectEqual(
+            rejections,
+            fixture.metrics.connections_rejected.load(.monotonic),
+        );
+    }
+
+    first.close(io);
+    first_open = false;
+
+    // The server needs a moment to notice that the first client has left.
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 3 * std.time.ns_per_s;
+    while (fixture.metrics.connections_active.load(.monotonic) != 0 and
+        std.Io.Clock.awake.now(io).nanoseconds < deadline)
+    {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    try io.sleep(.fromMilliseconds(20), .awake);
+
     const second = try server.transport.listen_address.ip.connect(io, .{ .mode = .stream });
     defer second.close(io);
 
     var second_writer = second.writer(io, &.{});
     try second_writer.interface.writeAll(ping);
-
-    try std.testing.expectError(
-        error.ResponseTimedOut,
-        expectResponseTimeout(io, second, pong, 100),
-    );
-
-    first.close(io);
-    first_open = false;
     try expectResponseTimeout(io, second, pong, 3000);
 }
 
@@ -762,4 +783,91 @@ test "a connection accepted while the wait ends is not lost" {
     const accepted = try Server.collectAccept(&select, .{ .tick = {} });
     var stream = (accepted orelse return error.ConnectionLost).stream;
     stream.close();
+}
+
+test "a client may replace its connection at the client limit" {
+    var running: RunningServer = undefined;
+    try running.init();
+
+    const io = running.backend.io();
+    running.fixture.config.max_clients = 1;
+    try running.start(io);
+    defer running.deinit(io);
+
+    // A computer under load can take longer to close the old connection than the server
+    // waits, so one success is enough.
+    for (0..10) |_| {
+        if (replaceConnection(&running, io)) |_| return else |_| {}
+
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+
+    return error.ReplacementRejected;
+}
+
+/// Opens a connection before closing the one that uses the only permit.
+fn replaceConnection(running: *RunningServer, io: std.Io) !void {
+    const new = connection: {
+        const old = try running.connect(io);
+        defer old.close(io);
+
+        var writer = old.writer(io, &.{});
+        try writer.interface.writeAll(ping);
+        try expectResponseTimeout(io, old, pong, 3000);
+
+        const new = try running.connect(io);
+        try io.sleep(.fromMilliseconds(10), .awake);
+
+        break :connection new;
+    };
+
+    defer new.close(io);
+
+    var writer = new.writer(io, &.{});
+    try writer.interface.writeAll(ping);
+    try expectResponseTimeout(io, new, pong, 3000);
+}
+
+test "connections are logged only at debug level" {
+    const path = "./tmp/connections.log";
+    fs.cwd().deleteFile(path) catch {};
+    defer fs.cwd().deleteFile(path) catch {};
+
+    var running: RunningServer = undefined;
+    try running.init();
+
+    const io = running.backend.io();
+    running.fixture.logger.deinit();
+    running.fixture.logger = try Logger.init(std.testing.allocator, path, false);
+    try running.start(io);
+    defer running.deinit(io);
+
+    const client = try running.connect(io);
+    defer client.close(io);
+
+    var writer = client.writer(io, &.{});
+    try writer.interface.writeAll(ping);
+    try expectResponseTimeout(io, client, pong, 3000);
+
+    // The server writes that it is ready, perhaps only after the first reply.
+    for (0..3000) |_| {
+        const file = try fs.cwd().openFile(path, .{});
+        defer file.close();
+
+        const log = try file.readToEndAllocOptions(
+            std.testing.allocator,
+            64 * 1024,
+            null,
+            .of(u8),
+            0,
+        );
+        defer std.testing.allocator.free(log);
+
+        try std.testing.expectEqual(null, std.mem.indexOf(u8, log, "connection"));
+        if (std.mem.indexOf(u8, log, "zcached is ready") != null) return;
+
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+
+    return error.ServerNotReady;
 }

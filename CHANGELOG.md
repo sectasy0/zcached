@@ -92,6 +92,9 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `ZCACHED_RESULT_WRONG_THREAD` instead of hanging, and the C library leaves the
   host's signal handlers alone. Network timeouts no longer make each request
   slower with every idle connection.
+- `DBSIZE` and `INFO` no longer visit every key, `KEYS` rejects a reply that is too large
+  before it reads the keys, and repeated `APPEND` to a long string no longer copies it
+  each time.
 - Linux: a connection closed right after its wait was canceled no longer stops the
   server.
 - Clients: `max_response_bytes` also applies while a long pipeline is being sent,
@@ -103,6 +106,10 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   deletes older ones. Set it to `0` before upgrading to keep them.
 - `.network.write_timeout_ms` defaults to 30 seconds instead of no limit, so clients
   that do not read their replies are disconnected. `0` restores the old behavior.
+- `.network.request_timeout_ms` defaults to 30 seconds instead of no limit, and also
+  limits TLS handshakes. `0` restores the old behavior.
+- Clients above `.max_clients` get `MAX_CLIENTS_REACHED` and are disconnected, instead of
+  waiting without a reply. `INFO` counts them in `connections_rejected_total`.
 - The server rejects unknown command-line options and a missing `--config-path`
   file, and daemon mode uses `.daemon.working_directory`, reports startup failures
   to the launching command, and locks its PID file.
@@ -128,6 +135,11 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `APPEND`, `EXPIRE`, `PERSIST`, `MSETNX`, and `COPY` without `REPLACE`. `EXPIRE` and
   `GETEX` need delete access when they delete the key. `*` in a deny list denies every
   command. `AUTH RELOAD` reads the file only for administrators.
+- Stored keys use keyed hashing with a random key per process, so crafted keys cannot
+  slow the server down.
+- `.max_request_elements` limits the elements of a request to 1048576 by default, and
+  parsing a collection takes less than half of the memory it did.
+- Connections are logged at `.debug` level, so clients cannot fill the disk by reconnecting.
 - Input of other protocols, such as HTTP, closes the connection.
 - Truncated frames return `UNPROCESSABLE`, and `GET` and `COPY` return
   `INVALID_COMMAND` for unsupported arguments.

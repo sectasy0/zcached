@@ -41,6 +41,12 @@ pub fn SetUnordered(comptime T: type) type {
             return .{ .hash_map = SetHashMap.init(a) };
         }
 
+        /// Makes room for `capacity` items in total.
+        pub fn ensureTotalCapacity(self: *Self, capacity: usize) std.mem.Allocator.Error!void {
+            const count_limit = std.math.cast(u32, capacity) orelse return error.OutOfMemory;
+            try self.hash_map.ensureTotalCapacity(count_limit);
+        }
+
         /// Releases the backing map storage and invalidates this set.
         pub fn deinit(self: *Self) void {
             self.hash_map.deinit();
@@ -156,6 +162,11 @@ pub fn Set(comptime T: type) type {
         /// is managed by the caller. Will not automatically be freed.
         pub fn init(a: std.mem.Allocator) Self {
             return .{ .allocator_ = a, .hash_map = .empty };
+        }
+
+        /// Makes room for `capacity` items in total.
+        pub fn ensureTotalCapacity(self: *Self, capacity: usize) std.mem.Allocator.Error!void {
+            try self.hash_map.ensureTotalCapacity(self.allocator_, capacity);
         }
 
         /// Releases backing storage with the stored allocator and invalidates this set.

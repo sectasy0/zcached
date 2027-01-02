@@ -26,6 +26,9 @@ test "config default values ipv4" {
     try std.testing.expectEqual(config.max_clients, 512);
     try std.testing.expectEqual(config.workers, 4);
     try std.testing.expectEqual(@as(u31, 1024), config.network.accept_backlog);
+    try std.testing.expectEqual(@as(u32, 0), config.network.idle_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 30_000), config.network.request_timeout_ms);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), config.max_request_elements);
     try std.testing.expectEqual(@as(usize, 2), config.io.fiber_stack_pool_capacity);
     try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), config.io.fiber_stack_size);
     try std.testing.expectEqual(@as(u32, 0), config.io.busy_poll_us);
@@ -875,5 +878,28 @@ test "client_buffer must be positive and at most 16 MiB" {
             try std.testing.expectEqual(error.InvalidClientBuffer, err);
             try std.testing.expect(!case.valid);
         }
+    }
+}
+
+test "config loads the limits that a client must not exceed" {
+    var file = try ConfigFile.init(testPath(@src().line));
+    defer file.deinit();
+
+    for ([_]struct { source: []const u8, elements: usize, timeout: u32 }{
+        .{ .source = ".{ .max_request_elements = 7 }", .elements = 7, .timeout = 30_000 },
+        .{ .source = ".{ .max_request_elements = 0 }", .elements = 0, .timeout = 30_000 },
+        .{
+            .source = ".{ .network = .{ .request_timeout_ms = 0 } }",
+            .elements = 1024 * 1024,
+            .timeout = 0,
+        },
+    }) |case| {
+        try file.create(std.testing.allocator, case.source);
+
+        var config = try Config.load(std.testing.allocator, file.path, null);
+        defer config.deinit();
+
+        try std.testing.expectEqual(case.elements, config.max_request_elements);
+        try std.testing.expectEqual(case.timeout, config.network.request_timeout_ms);
     }
 }

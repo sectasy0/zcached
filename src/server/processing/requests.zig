@@ -37,13 +37,18 @@ protocol: Protocol,
 
 /// Initializes protocol state and a command handler; allocates resources that require `deinit`.
 pub fn init(allocator: std.mem.Allocator, context: Context) !Processor {
+    var protocol = try Protocol.init(allocator);
+    if (context.config.max_request_elements != 0) {
+        protocol.serializer.max_elements = context.config.max_request_elements;
+    }
+
     return .{
         .cmd_handler = commands.Handler.init(
             allocator,
             context,
         ),
         .context = context,
-        .protocol = try Protocol.init(allocator),
+        .protocol = protocol,
     };
 }
 

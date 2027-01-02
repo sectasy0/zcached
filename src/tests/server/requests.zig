@@ -1356,3 +1356,33 @@ test "metrics add up the counts of all threads" {
 
     try std.testing.expectEqual(@as(usize, 40 * 3000), counter.load(.monotonic));
 }
+
+test "requests with too many elements are rejected without closing the connection" {
+    var fixture: ContextFixture = try .init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+    fixture.config.max_request_elements = 5;
+
+    const incoming = try fixtures.ConnectionFixture.init(std.testing.allocator);
+    var connection = incoming.connection;
+    defer connection.deinit();
+
+    var processor = try Processor.init(std.testing.allocator, fixture.context());
+    defer processor.deinit();
+
+    try connection.accumulator.appendSlice("*3\r\n$3\r\nSET\r\n$1\r\na\r\n*3\r\n_\r\n_\r\n_\r\n\x03" ++
+        "*3\r\n$3\r\nSET\r\n$1\r\nb\r\n*2\r\n_\r\n_\r\n\x03");
+    processor.deframe(&connection);
+
+    try std.testing.expectEqualStrings(
+        "-PAYLOAD_EXCEEDED\r\n\x03+OK\r\n\x03",
+        connection.tx_accumulator.items,
+    );
+
+    try std.testing.expect(!connection.closing);
+    try std.testing.expectError(
+        error.NotFound,
+        storedValue(&fixture.memory.?.fabric, "a"),
+    );
+}

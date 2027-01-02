@@ -25,6 +25,11 @@ pub const Map = struct {
         self.* = undefined;
     }
 
+    /// Makes room for `capacity` entries in total.
+    pub fn ensureTotalCapacity(self: *Map, capacity: usize) std.mem.Allocator.Error!void {
+        try self.entries.ensureTotalCapacity(self.allocator, capacity);
+    }
+
     /// Stores a value; an existing equal key keeps its position and key bytes.
     pub fn put(self: *Map, key: []const u8, value: ZType) std.mem.Allocator.Error!void {
         try self.entries.put(self.allocator, key, value);

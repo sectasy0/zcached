@@ -15,8 +15,12 @@ key_len: u32,
 info: packed struct(u32) {
     kind: Kind,
 
+    /// Whether a `Long` text has room to grow: its allocation has the size `roomFor` its
+    /// length instead of just its length.
+    roomy: bool = false,
+
     /// Length of a string value stored behind the key.
-    value_len: u29 = 0,
+    value_len: u28 = 0,
 },
 
 const Kind = enum(u3) {
@@ -80,7 +84,7 @@ pub fn create(
         else => "",
     };
 
-    const value_len: u29 = switch (kind) {
+    const value_len: u28 = switch (kind) {
         .str, .sstr => @intCast(text.len),
         else => 0,
     };
@@ -143,7 +147,7 @@ pub fn unshare(self: *Node) bool {
 /// Frees a node without references.
 pub fn free(self: *Node, allocator: std.mem.Allocator) void {
     switch (self.info.kind) {
-        .long_str, .long_sstr => allocator.free(self.payload(Long).text),
+        .long_str, .long_sstr => allocator.free(self.longAllocation()),
         .other => types.ztype_free(self.payload(types.ZType), allocator),
         .str, .sstr, .int => {},
     }
@@ -202,6 +206,47 @@ pub fn overwrite(self: *Node, new: types.ZType) bool {
     @memmove(stored, incoming);
 
     return true;
+}
+
+/// Appends to a string that has an allocation of its own, and returns whether it did.
+/// Other strings, and those that a reply is sending, must be replaced instead. Leaves
+/// room in proportion to the length, so that repeated appends rarely move the text.
+pub fn append(self: *Node, allocator: std.mem.Allocator, suffix: []const u8) !bool {
+    switch (self.info.kind) {
+        .long_str, .long_sstr => {},
+        .str, .sstr, .int, .other => return false,
+    }
+
+    const long = self.payload(Long);
+    if (long.references.load(.acquire) != 1) return false;
+
+    const old_length = long.text.len;
+    const new_length = try std.math.add(usize, old_length, suffix.len);
+
+    var bytes = self.longAllocation();
+    if (bytes.len != roomFor(new_length)) {
+        bytes = try allocator.realloc(bytes, roomFor(new_length));
+    }
+
+    @memcpy(bytes[old_length..new_length], suffix);
+    long.text = bytes[0..new_length];
+    self.info.roomy = true;
+
+    return true;
+}
+
+/// Size of the allocation for a growing text: at most an eighth more than its length. It
+/// stays the same until the text has filled it.
+fn roomFor(length: usize) usize {
+    if (length < 64) return 64;
+
+    return std.mem.alignForward(usize, length, std.math.floorPowerOfTwo(usize, length) / 8);
+}
+
+/// The whole allocation that begins with a `Long` text.
+fn longAllocation(self: *const Node) []u8 {
+    const text = self.payload(Long).text;
+    return if (self.info.roomy) text.ptr[0..roomFor(text.len)] else text;
 }
 
 pub fn isExpired(self: *const Node, now: i64) bool {

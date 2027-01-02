@@ -7,6 +7,7 @@ const Metrics = @This();
 connections_accepted: std.atomic.Value(usize) = .init(0),
 connections_active: std.atomic.Value(usize) = .init(0),
 connections_closed: std.atomic.Value(usize) = .init(0),
+connections_rejected: std.atomic.Value(usize) = .init(0),
 commands_total: Counter = .{},
 command_errors_total: Counter = .{},
 auth_failures_total: std.atomic.Value(usize) = .init(0),
@@ -72,6 +73,11 @@ pub fn connectionOpened(self: *Metrics) void {
 pub fn connectionClosed(self: *Metrics) void {
     _ = self.connections_active.fetchSub(1, .monotonic);
     _ = self.connections_closed.fetchAdd(1, .monotonic);
+}
+
+/// Counts a connection that was closed because of the client limit.
+pub fn connectionRejected(self: *Metrics) void {
+    _ = self.connections_rejected.fetchAdd(1, .monotonic);
 }
 
 /// Adds the counts of `batch` to the totals and clears it.

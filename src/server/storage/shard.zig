@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const sync = @import("sync");
-const runtime_io = @import("runtime_io");
 const types = @import("../../protocol/types.zig");
 pub const Node = @import("node.zig");
 
@@ -68,25 +67,42 @@ pub const Entry = struct {
     }
 };
 
-/// Hashes with a random seed. The seed keeps slots independent of the shard
-/// choice, which uses a fixed seed, and keeps colliding keys unpredictable.
-pub const KeyContext = struct {
-    seed: u64,
+/// Keyed, so that a client cannot choose keys that all collide. Faster hashes do not
+/// prevent that: keys exist whose Wyhash is the same for every seed.
+const Hasher = std.crypto.auth.siphash.SipHash64(1, 3);
 
-    pub fn hash(self: KeyContext, key: []const u8) u64 {
-        return std.hash.Wyhash.hash(self.seed, key);
+/// Random bytes that make the hashes of a store unpredictable.
+pub const HashKey = [Hasher.key_length]u8;
+
+/// A stored key with its hash, which selects both the shard and the slot in its map.
+pub const Key = struct {
+    bytes: []const u8,
+    hash: u64,
+
+    pub fn init(bytes: []const u8, hash_key: *const HashKey) Key {
+        return .{ .bytes = bytes, .hash = Hasher.toInt(bytes, hash_key) };
     }
 
-    pub fn eql(_: KeyContext, a: []const u8, b: []const u8) bool {
-        return std.mem.eql(u8, a, b);
-    }
+    /// Lets hash maps use the hash that is already known.
+    pub const Context = struct {
+        pub fn hash(_: Context, key: Key) u64 {
+            return key.hash;
+        }
+
+        pub fn eql(_: Context, a: Key, b: Key) bool {
+            return std.mem.eql(u8, a.bytes, b.bytes);
+        }
+    };
 };
 
 /// Nodes by key. A slot takes only a pointer, because up to 60% of the slots are empty.
 pub const Map = struct {
     allocator: std.mem.Allocator,
-    ctx: KeyContext,
+    hash_key: HashKey,
     nodes: Nodes = .empty,
+
+    /// Length of all keys together.
+    key_bytes: usize = 0,
 
     const Nodes = std.HashMapUnmanaged(
         *Node,
@@ -96,27 +112,25 @@ pub const Map = struct {
     );
 
     const NodeContext = struct {
-        keys: KeyContext,
+        hash_key: *const HashKey,
 
         pub fn hash(self: NodeContext, node: *Node) u64 {
-            return self.keys.hash(node.key());
+            return Key.init(node.key(), self.hash_key).hash;
         }
 
-        pub fn eql(self: NodeContext, a: *Node, b: *Node) bool {
-            return self.keys.eql(a.key(), b.key());
+        pub fn eql(_: NodeContext, a: *Node, b: *Node) bool {
+            return std.mem.eql(u8, a.key(), b.key());
         }
     };
 
-    /// Finds nodes by the bytes of their key.
+    /// Finds nodes by their key.
     const Lookup = struct {
-        keys: KeyContext,
-
-        pub fn hash(self: Lookup, key: []const u8) u64 {
-            return self.keys.hash(key);
+        pub fn hash(_: Lookup, key: Key) u64 {
+            return key.hash;
         }
 
-        pub fn eql(self: Lookup, key: []const u8, node: *Node) bool {
-            return self.keys.eql(key, node.key());
+        pub fn eql(_: Lookup, key: Key, node: *Node) bool {
+            return std.mem.eql(u8, key.bytes, node.key());
         }
     };
 
@@ -129,7 +143,7 @@ pub const Map = struct {
     };
 
     fn nodeContext(self: *const Map) NodeContext {
-        return .{ .keys = self.ctx };
+        return .{ .hash_key = &self.hash_key };
     }
 
     pub fn deinit(self: *Map) void {
@@ -149,16 +163,16 @@ pub const Map = struct {
     }
 
     /// The node stays valid until the key is removed or gets another value.
-    pub fn find(self: *const Map, key: []const u8) ?*Node {
-        return self.nodes.getKeyAdapted(key, Lookup{ .keys = self.ctx });
+    pub fn find(self: *const Map, key: Key) ?*Node {
+        return self.nodes.getKeyAdapted(key, Lookup{});
     }
 
-    pub fn get(self: *const Map, key: []const u8) ?Entry {
+    pub fn get(self: *const Map, key: Key) ?Entry {
         const node = self.find(key) orelse return null;
         return .{ .value = node.value(), .expired_at = node.expired_at };
     }
 
-    pub fn contains(self: *const Map, key: []const u8) bool {
+    pub fn contains(self: *const Map, key: Key) bool {
         return self.find(key) != null;
     }
 
@@ -167,13 +181,28 @@ pub const Map = struct {
     }
 
     /// Returns the slot that points to the node of `key`.
-    fn slot(self: *const Map, key: []const u8) ?**Node {
-        return self.nodes.getKeyPtrAdapted(key, Lookup{ .keys = self.ctx });
+    fn slot(self: *const Map, key: Key) ?**Node {
+        return self.nodes.getKeyPtrAdapted(key, Lookup{});
     }
 
-    /// Adds a node whose key is absent, in reserved capacity.
-    fn insertAssumeCapacity(self: *Map, node: *Node) void {
-        self.nodes.putAssumeCapacityNoClobberContext(node, {}, self.nodeContext());
+    /// Adds the node of an absent key in reserved capacity.
+    fn insertAssumeCapacity(self: *Map, key: Key, node: *Node) void {
+        const entry = self.nodes.getOrPutAssumeCapacityAdapted(key, Lookup{});
+        std.debug.assert(!entry.found_existing);
+
+        entry.key_ptr.* = node;
+        self.key_bytes += key.bytes.len;
+    }
+
+    /// Empties a slot. The caller destroys the node afterwards.
+    fn remove(self: *Map, used: **Node) void {
+        self.key_bytes -= used.*.key().len;
+        self.nodes.removeByPtr(used);
+    }
+
+    fn clear(self: *Map) void {
+        self.nodes.clearRetainingCapacity();
+        self.key_bytes = 0;
     }
 
     fn rehash(self: *Map) void {
@@ -202,6 +231,7 @@ pub fn init(
     self: *Shard,
     backing_allocator: std.mem.Allocator,
     budget: *Budget,
+    hash_key: HashKey,
     capacity: u32,
     pool_capacity: usize,
     pool_growth_chunk: usize,
@@ -229,9 +259,7 @@ pub fn init(
     );
     errdefer self.pool.deinit();
 
-    var seed: u64 = undefined;
-    runtime_io.get().random(std.mem.asBytes(&seed));
-    self.map = .{ .allocator = self.allocator(), .ctx = .{ .seed = seed } };
+    self.map = .{ .allocator = self.allocator(), .hash_key = hash_key };
     errdefer self.map.deinit();
 
     try self.map.ensureUnusedCapacity(capacity);
@@ -318,7 +346,7 @@ fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_add
     self.budget.release(memory.len);
 }
 
-pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
+pub fn put(self: *Shard, key: Key, entry: Entry) !void {
     if (entry.value == .err) return error.InvalidValue;
 
     const slot = self.map.slot(key);
@@ -329,8 +357,12 @@ pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
         }
     }
 
-    const node = Node.create(self.allocator(), key, entry.value, entry.expired_at) catch |err|
-        return classifyAllocation(self, err);
+    const node = Node.create(
+        self.allocator(),
+        key.bytes,
+        entry.value,
+        entry.expired_at,
+    ) catch |err| return classifyAllocation(self, err);
 
     if (slot) |stored| {
         self.replace(stored, node);
@@ -340,8 +372,14 @@ pub fn put(self: *Shard, key: []const u8, entry: Entry) !void {
     errdefer node.destroy(self.allocator());
 
     self.map.ensureUnusedCapacity(1) catch |err| return classifyAllocation(self, err);
-    self.map.insertAssumeCapacity(node);
+    self.map.insertAssumeCapacity(key, node);
     self.trackExpiry(entry.expired_at);
+}
+
+/// Appends to a string without creating another node. Returns false if that is not
+/// possible; the caller must then store the whole new value.
+pub fn append(self: *Shard, node: *Node, suffix: []const u8) !bool {
+    return node.append(self.allocator(), suffix) catch |err| classifyAllocation(self, err);
 }
 
 fn replace(self: *Shard, slot: **Node, node: *Node) void {
@@ -374,21 +412,21 @@ pub fn setExpiry(self: *Shard, node: *Node, deadline: i64) void {
 
 /// Installs a node created with this shard's allocator. Does not allocate: the caller
 /// must reserve capacity for a new key, and hold the exclusive shard lock.
-pub fn install(self: *Shard, node: *Node) void {
-    if (self.map.slot(node.key())) |slot| {
+pub fn install(self: *Shard, key: Key, node: *Node) void {
+    if (self.map.slot(key)) |slot| {
         self.replace(slot, node);
         return;
     }
 
-    self.map.insertAssumeCapacity(node);
+    self.map.insertAssumeCapacity(key, node);
     self.trackExpiry(node.expired_at);
 }
 
 /// Caller holds this shard's exclusive lock. Invalidates the node of `key`.
-pub fn delete(self: *Shard, key: []const u8) bool {
+pub fn delete(self: *Shard, key: Key) bool {
     const slot = self.map.slot(key) orelse return false;
     const node = slot.*;
-    self.map.nodes.removeByPtr(slot);
+    self.map.remove(slot);
 
     if (node.expired_at != 0) {
         self.expiring -= 1;
@@ -422,7 +460,7 @@ pub fn purgeExpired(self: *Shard, now: i64) usize {
             continue;
         }
 
-        self.map.nodes.removeByPtr(slot);
+        self.map.remove(slot);
         node.destroy(self.allocator());
         purged += 1;
     }
@@ -456,12 +494,12 @@ pub fn shrinkMap(self: *Shard) bool {
     const slots = @as(u64, wanted) * 100 / std.hash_map.default_max_load_percentage + 1;
     if (std.math.ceilPowerOfTwoAssert(u64, slots) * 2 > self.map.capacity()) return false;
 
-    var smaller: Map = .{ .allocator = self.map.allocator, .ctx = self.map.ctx };
+    var smaller: Map = .{ .allocator = self.map.allocator, .hash_key = self.map.hash_key };
     smaller.ensureUnusedCapacity(wanted) catch return false;
 
     var iter = self.map.iterator();
     while (iter.next()) |node| {
-        smaller.insertAssumeCapacity(node);
+        smaller.insertAssumeCapacity(.init(node.key(), &smaller.hash_key), node);
     }
 
     self.map.deinit();
@@ -478,7 +516,7 @@ pub fn flush(self: *Shard) void {
         node.destroy(shard_allocator);
     }
 
-    self.map.nodes.clearRetainingCapacity();
+    self.map.clear();
     self.expiring = 0;
     self.next_expiry = std.math.maxInt(i64);
     self.removals = 0;

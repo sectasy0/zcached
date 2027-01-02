@@ -71,7 +71,8 @@ For production deployment and day-to-day operation, see the
 [operations guide](docs/operations.md), including resource limits, persistence,
 logs, Docker, systemd, monitoring, and recovery checks.
 
-Storage uses `Memory -> Fabric -> Shard`. Fabric hashes keys onto
+Storage uses `Memory -> Fabric -> Shard`. Fabric hashes keys, with a random key per process so that
+clients cannot make them collide, onto
 `.memory.shard_count` shards (default 16); each shard owns a separate heap,
 debug-allocator-backed buddy pool, map, and reader/writer lock.
 `.memory.default_capacity` (default 64) is the initial number of entries per
@@ -84,7 +85,9 @@ when pool utilization falls below 25%; one pass removes at most 50% of capacity.
 The shard count must be positive and is fixed for the lifetime of the store.
 
 `.memory.limit` limits live requested bytes across all shards, including
-map capacities but excluding allocator metadata. Zero falls back to the legacy
+map capacities but excluding allocator metadata and the rounding of each
+allocation up to a power of two (at least 64 bytes). The process can therefore use
+up to about twice the limit, or more with very small values. Zero falls back to the legacy
 `.max_memory`; both default to zero (unlimited). Shard allocations reserve
 against a shared atomic budget; temporary staging can require extra headroom.
 AOF recovery temporarily bypasses the limit to replay historical writes without
@@ -98,8 +101,9 @@ shared shard locks and must be released with `deinit()`, even on early exit.
 
 - `.network.idle_timeout_ms` limits the wait for incoming bytes (and for a TLS
   handshake). `.network.request_timeout_ms` limits how long an incomplete frame
-  can take to arrive, even if the client keeps sending fragments. Both are off
-  (`0`) by default.
+  (30 seconds by default) or a TLS handshake can take to arrive, even if the client
+  keeps sending fragments. The idle timeout is off (`0`) by default; set one if
+  clients that you do not trust can connect.
 - `.network.write_timeout_ms` (30 seconds by default) disconnects a client that
   does not receive its replies in time. `0` disables it.
 - `.auth.timeout_ms` limits the whole time from accepting a connection to a
@@ -107,6 +111,9 @@ shared shard locks and must be released with `deinit()`, even on early exit.
 - `.max_request_size` bounds unread request bytes per connection. It protects
   both fragmented and pipelined input; `0` disables the limit. With
   authentication on, a client may send at most 16 KiB before it authenticates.
+- `.max_request_elements` (1048576 by default) limits the elements of all
+  collections in one request, because each takes far more memory than its bytes
+  in the request. Larger requests get `PAYLOAD_EXCEEDED`; `0` disables the limit.
 - `.network.max_pipeline_commands` and `.network.max_pending_response_bytes`
   split a pipeline into batches by command count or queued response bytes.
   Reaching either boundary flushes the completed replies before processing the
@@ -362,8 +369,9 @@ stream reading uses `std.Io.Reader`.
 
 The main evented runtime owns the sole accept loop. Accepted sockets are
 distributed round-robin through bounded worker inboxes, after which TLS and
-request handling run only on the selected worker's reactor. The main acceptor keeps one global `max_clients` semaphore, so accepted,
-queued, handshaking, and active connections share one aggregate limit. Socket
+request handling run only on the selected worker's reactor. The main acceptor keeps one global `max_clients` semaphore, so queued,
+handshaking, and active connections share one aggregate limit. Clients beyond it get
+`MAX_CLIENTS_REACHED` and are disconnected. Socket
 listening and TLS setup remain in the reusable `StreamServer` transport, while
 access checks are a stateless function.
 The runtime manages worker threads and backend lifetimes. Network tasks receive

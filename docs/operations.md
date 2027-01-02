@@ -37,6 +37,7 @@ logging, and daemon process metadata:
 
 ```zon
 .network = .{
+    .request_timeout_ms = 30000,
     .write_timeout_ms = 30000,
     .accept_backlog = 1024,
 }
@@ -64,6 +65,17 @@ logging, and daemon process metadata:
     .working_directory = "/var/lib/zcached",
 }
 ```
+
+`request_timeout_ms` (default 30000) limits the time from the first bytes of a request
+until all of it has arrived, and the time of a TLS handshake. Otherwise a few bytes
+per client would be enough to keep connections and buffers for good. The largest
+request, 10 MiB by default, fits at 2.8 Mbit/s; raise the limit for slower networks.
+`0` disables it.
+
+`idle_timeout_ms` (default 0, disabled) closes connections that send nothing. Clients
+with a connection pool keep idle connections on purpose, so it is off by default. Set
+it if clients that you do not trust can connect, because idle connections count
+towards `max_clients`.
 
 `write_timeout_ms` (default 30000) limits the time to send one batch of replies. A
 client that does not read them in that time is disconnected, because it would keep
@@ -388,6 +400,7 @@ worst-case pipeline depth:
     .max_clients = 1024,
     .memory = .{ .limit = 1073741824 },
     .max_request_size = "10MiB",
+    .max_request_elements = 1048576,
     .network = .{
         .idle_timeout_ms = 30000,
         .request_timeout_ms = 5000,
@@ -400,16 +413,23 @@ worst-case pipeline depth:
 
 | Setting | Meaning |
 | --- | --- |
-| `.memory.limit` | Global requested-byte limit across live stored data. `0` falls back to legacy `.max_memory`, which also defaults to `0` (unlimited). |
+| `.memory.limit` | Global requested-byte limit across live stored data. `0` falls back to legacy `.max_memory`, which also defaults to `0` (unlimited). See below for the memory it does not count. |
 | `.max_request_size` | Unread request bytes allowed per connection, covering incomplete and pipelined input. `0` disables this limit. |
+| `.max_request_elements` | Elements of all collections in one request, 1048576 by default; a map entry counts as two. Larger requests return `PAYLOAD_EXCEEDED`. `0` disables this limit. |
 | `.network.max_pipeline_commands` | Commands processed in one batch before completed replies are flushed. `0` disables the count boundary. |
 | `.network.max_pending_response_bytes` | Queued response-byte threshold for a batch flush. One permitted reply can take the batch beyond the threshold. |
 | `.network.max_response_bytes` | Maximum encoded size of one response. Oversized replies return `RESPONSE_TOO_LARGE` without first serializing the stored value. |
-| `.network.request_timeout_ms` | Deadline to finish an incomplete frame. |
+| `.network.request_timeout_ms` | Deadline to finish an incomplete frame or a TLS handshake, 30 seconds by default. |
 | `.network.write_timeout_ms` | Deadline to send one batch of replies, 30 seconds by default. |
 | `.network.idle_timeout_ms` | Deadline for incoming bytes and TLS handshake progress. |
 | `.max_clients` | Global connection permits owned by the main acceptor. |
 | `.workers` | Number of OS worker/reactor threads. |
+
+`.memory.limit` counts the bytes that were requested for keys, values, and maps.
+The allocator rounds each allocation up to a power of two, and to at least 64 bytes,
+so stored data can take up to about twice the limit, and more if most allocations
+are smaller than 32 bytes. Compare `used_memory` in `INFO` with the resident memory of
+the process under your load, and set the limit accordingly.
 
 The practical connection ceiling is `max_clients`. Queued, handshaking, and
 active sockets all consume one permit. At startup the server raises its soft
@@ -427,12 +447,13 @@ The following behavior is the operational contract:
 | --- | --- | --- |
 | `.memory.limit` is reached | The storage write returns `MEMORY_LIMIT_EXCEEDED`. | The failed key is not inserted or replaced. Existing keys remain readable, deletions remain available, and expired entries are purged before a write is rejected. |
 | An allocation would exceed `.memory.limit` | The write fails. | Shards reserve requested bytes against a shared atomic budget; temporary staging can require additional headroom. The limit does not cover all process memory. |
-| All `.max_clients` permits are occupied | The client receives no protocol response and may remain in the operating-system backlog until a permit is released. | The main acceptor owns one global permit pool and resumes admission after a client closes. |
+| All `.max_clients` permits are occupied | `MAX_CLIENTS_REACHED` is sent and the connection is closed. With TLS it is closed without a reply. | The first client above the limit waits up to 100 ms for another to leave. Rejections are counted in `connections_rejected_total` and logged at most once every ten seconds. |
 | The process runs out of file descriptors or memory while accepting | New clients wait in the operating-system backlog. | The server logs the error at most once every ten seconds and retries after 10 ms to 1 s. Existing clients are not affected. |
 | Input starts with a byte that no request can start with, such as an HTTP request | `UNPROCESSABLE` is sent and the connection is closed. | None of the input is executed, so a web page cannot make a browser send commands. A frame that starts with a line break, or an empty frame, is only malformed. |
 | A complete malformed command is received | One stable error response is queued, such as `UNPROCESSABLE` or `INVALID_COMMAND`. | That frame is not executed. If another complete pipeline frame follows, it is processed normally. |
 | A frame is incomplete | No response is sent yet. | Bytes remain buffered until the frame finishes or `.network.request_timeout_ms` expires. An incomplete-read timeout closes the connection. |
 | Unread input reaches `.max_request_size` | The connection is closed without guessing a response boundary. | Already processed pipeline replies were flushed in earlier batches; the unsafe unread tail is discarded with the connection. |
+| The collections of a request exceed `.max_request_elements` | `PAYLOAD_EXCEEDED` is returned. | That frame is not executed, and no memory is reserved for the excess elements. Later pipeline frames continue normally. |
 | One response exceeds `.max_response_bytes` | That command returns `RESPONSE_TOO_LARGE`. | The stored value is not serialized into the response buffer. Later complete pipeline frames continue normally. |
 | A pipeline reaches a response-byte or command-count boundary | Completed responses are flushed before the next batch. | Mutations in the flushed batch are complete; unread pipeline frames remain owned by the connection and are processed after the flush. |
 | The peer is slow to read | The connection stops processing more pipeline input while `writeAll` is blocked. | No additional response bytes are generated for that connection during the blocked write. Other connection tasks remain independent. After `.network.write_timeout_ms` the connection is closed. |
@@ -705,7 +726,7 @@ Do not use repeated `SIGKILL` as a routine shutdown mechanism.
 ## Monitoring and recovery checks
 
 `INFO` exposes atomic process counters as a stable `key:value` text report.
-It includes active/accepted/closed connections, commands and command errors,
+It includes active/accepted/closed/rejected connections, commands and command errors,
 malformed requests, memory/request/response limit rejections, read timeouts,
 request/response bytes, response batches, write errors, AOF enablement,
 the `LASTSAVE` timestamp, key count, used memory, and configured memory limit.

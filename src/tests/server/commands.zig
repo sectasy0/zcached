@@ -35,6 +35,9 @@ test "INFO, COMMAND and CLIENT provide server introspection" {
 
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "zcached_version:1.0.0") != null);
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "connections_active:0\r\n") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, info.ok.str, "connections_rejected_total:0\r\n") != null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, info.ok.str, "commands_total:0\r\n") != null);
 
     try std.testing.expect(
@@ -189,6 +192,33 @@ test "MGET and KEYS stop copying at the response limit" {
     try std.testing.expect(counting.allocated_bytes < 1024);
 }
 
+test "KEYS rejects a reply that is too large without reading the keys" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+    fixture.config.network.max_response_bytes = 64;
+
+    const memory = &fixture.memory.?;
+    const long: [60]u8 = @splat('k');
+    try memory.putExpiring(&long, .{ .int = 1 }, Memory.unixMillis() - 1);
+    try memory.put("live", .{ .int = 1 });
+
+    var handler = commands.Handler.init(std.testing.allocator, fixture.context());
+
+    // Finding out that the long key has expired would mean reading the keys.
+    const rejected = try runCommand(&handler, &.{.{ .str = "KEYS" }});
+    try std.testing.expectEqual(error.ResponseTooLarge, rejected.err);
+
+    memory.fabric.purgeExpired();
+
+    var result = try runCommand(&handler, &.{.{ .str = "KEYS" }});
+    defer types.ztype_free(&result.ok, std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), result.ok.array.items.len);
+    try std.testing.expectEqualStrings("live", result.ok.array.items[0].str);
+}
+
 test "public commands reject unsupported extra arguments" {
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
@@ -278,7 +308,8 @@ test "records are journaled while the mutated shards are locked" {
             self.appended += 1;
 
             for (self.keys) |key| {
-                const lock = &self.memory.fabric.shards[self.memory.fabric.shardIndex(key)].lock;
+                const fabric = &self.memory.fabric;
+                const lock = &fabric.shards[fabric.shardIndex(fabric.keyOf(key))].lock;
                 if (!lock.tryLockShared()) continue;
 
                 lock.unlockShared();
