@@ -77,6 +77,10 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
 
 ### Fixed
 
+- Every AOF record has checksums, so startup detects changed bytes, and a value that
+  contains complete records can no longer make it refuse a journal whose last write was
+  interrupted. Journals of earlier versions are rejected; see
+  [docs/migration.md](docs/migration.md).
 - Startup no longer loads the whole AOF or snapshot into memory. Journals with commands
   that the server never writes are rejected, and snapshots with error values fall back
   to an older one.

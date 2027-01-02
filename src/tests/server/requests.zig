@@ -454,14 +454,20 @@ test "requests are journaled as received and replayed to the same state" {
         connection.tx_accumulator.items,
     );
 
-    const journal = try fs.cwd().openFile(path, .{});
-    defer journal.close();
+    var stored = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer stored.deinit();
 
-    try std.testing.expectEqual(@as(u64, requests.len), (try journal.stat()).size);
+    {
+        var records = try aof.openRecords();
+        defer records.close();
 
-    var stored: [requests.len]u8 = undefined;
-    _ = try journal.readAll(&stored);
-    try std.testing.expectEqualStrings(requests, &stored);
+        while (try records.next()) |record| {
+            try stored.appendSlice(record);
+            try stored.append('\x03');
+        }
+    }
+
+    try std.testing.expectEqualStrings(requests, stored.items);
 
     const reads = "*2\r\n$3\r\nGET\r\n$5\r\nfloat\r\n\x03*2\r\n$3\r\nGET\r\n$4\r\ntext\r\n\x03" ++
         "*2\r\n$3\r\nGET\r\n$4\r\nlist\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\na\r\n\x03*2\r\n$3\r\nGET\r\n$1\r\nb\r\n\x03";

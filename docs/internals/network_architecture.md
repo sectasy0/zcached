@@ -474,7 +474,7 @@ In particular, this is **not** an end-to-end zero-copy design.
 | TLS receive | Ciphertext is read into a 16 KiB local buffer, copied into an input memory BIO, then decrypted into the caller's buffer. | Additional TLS staging/BIO storage; see the TLS diagram. |
 | TLS transmission | OpenSSL encodes records into an output BIO; `BIO_read` copies them into a 16 KiB local buffer before socket writes. | Additional record staging; not direct fd-based TLS. |
 | Request/response logging | The connection task escapes at most the first 4 KiB of a payload into a buffer of its thread, also from a referenced value, and copies the record to the log queue. The queue never refers to stored values. | No allocation per record, no full payload copy, and no lock: tasks only compete for the atomic reservation of queue space. |
-| Mutation AOF append | The record is copied once, into space that was reserved atomically in the current chunk of the journal queue. Records that differ from the request are encoded first. | No lock shared by all mutations, except to replace a full chunk; `.no` skips encoding entirely. |
+| Mutation AOF append | The record is copied once, into space that was reserved atomically in the current chunk of the journal queue. Its checksums are computed before. Records that differ from the request are encoded first. | No lock shared by all mutations, except to replace a full chunk; `.no` skips encoding entirely. |
 
 Protocol strings must not outlive the receive frame unless copied into a
 different owner. For example, `SET` performs its database copy before

@@ -21,6 +21,7 @@ const Agent = @import("../background/agent.zig");
 const Capture = @import("capture.zig");
 const Queue = @import("journal_queue.zig");
 const FileWindow = @import("file_window.zig");
+const journal_record = @import("journal_record.zig");
 
 const types = @import("../../protocol/types.zig");
 const frame = @import("../../protocol/frame.zig");
@@ -34,7 +35,12 @@ const Self = @This();
 /// the database state after a restart.
 pub const AOF_PATH = "aof.log";
 
-const BASELINE = "*1\r\n$5\r\nFLUSH\r\n\x03";
+/// First record of a journal that describes the complete state.
+const BASELINE = baseline: {
+    const command = "*1\r\n$5\r\nFLUSH\r\n";
+
+    break :baseline journal_record.headerOf(command) ++ command.*;
+};
 
 /// A rewrite stops copying concurrently once less than this remains, and copies
 /// the rest while mutations wait.
@@ -236,31 +242,33 @@ pub fn append(self: *Self, command: []const u8) !void {
     try self.commit();
 }
 
-/// Adds one record to the buffer, appending the record terminator if needed.
+/// Adds one record to the buffer. A delimiter after the command is not part of it.
 /// The record is not durable until a following `commit` succeeds.
 /// Empty commands and the disabled strategy are ignored.
 pub fn appendBuffered(self: *Self, command: []const u8) !void {
-    if (command.len == 0 or self.strategy == .no) return;
+    const payload = if (std.mem.endsWith(u8, command, &.{frame.DELIMITER}))
+        command[0 .. command.len - 1]
+    else
+        command;
+
+    if (payload.len == 0 or self.strategy == .no) return;
 
     // A record after a missing one could change the result of replaying its key.
     if (self.failed.load(.acquire)) {
         return error.PersistenceStopped;
     }
 
-    const terminator: ?u8 = if (command[command.len - 1] == frame.DELIMITER)
-        null
-    else
-        frame.DELIMITER;
+    const header = journal_record.headerOf(payload);
 
-    const position = self.queue.tryAppend(command, terminator) orelse
-        try self.appendLocked(command, terminator);
+    const position = self.queue.tryAppend(&header, payload) orelse
+        try self.appendLocked(&header, payload);
 
     if (position >= self.check_size_at.load(.monotonic)) {
         self.checkSize();
     }
 }
 
-/// Encodes protocol values as one terminated command and appends them to the journal.
+/// Encodes protocol values as one command and appends them to the journal.
 /// Serialization errors append nothing; disabled journaling is a no-op.
 pub fn appendCommand(self: *Self, command_items: []const types.ZType) !void {
     if (command_items.len == 0 or self.strategy == .no) return;
@@ -274,13 +282,13 @@ pub fn appendCommand(self: *Self, command_items: []const types.ZType) !void {
 }
 
 /// Appends a record that does not fit into the current chunk.
-fn appendLocked(self: *Self, command: []const u8, terminator: ?u8) !u64 {
+fn appendLocked(self: *Self, header: []const u8, payload: []const u8) !u64 {
     self.mutex.lock();
     defer self.mutex.unlock();
 
     errdefer self.failed.store(true, .release);
 
-    const position = try self.queue.append(command, terminator);
+    const position = try self.queue.append(header, payload);
 
     // The full chunk can be written before the next sync is due.
     if (self.strategy == .everysec) {
@@ -507,7 +515,7 @@ pub fn hasBaseline(self: *Self) !bool {
     var prefix: [BASELINE.len]u8 = undefined;
     if ((try journal.stat()).size < prefix.len) return false;
 
-    return try journal.readAll(&prefix) == prefix.len and std.mem.eql(u8, &prefix, BASELINE);
+    return try journal.readAll(&prefix) == prefix.len and std.mem.eql(u8, &prefix, &BASELINE);
 }
 
 /// Installs a complete-state baseline before accepting new mutations.
@@ -522,69 +530,93 @@ pub fn openRecords(self: *Self) !Records {
     const journal = try fs.cwd().openFile(self.path, .{ .mode = .read_only });
     errdefer journal.close();
 
+    const file_size = try journal.inner.length(runtime_io.get());
+
     return .{
         .window = try .init(self.allocator, journal, FileWindow.DEFAULT_SIZE),
+        .file_size = file_size,
     };
 }
 
 /// Removes a record torn by an interrupted write, after `records` has returned all
-/// complete ones. A journal damaged anywhere else is rejected with `InvalidFile` and
-/// left untouched.
+/// complete ones.
 pub fn removeTornTail(self: *Self, records: *const Records) !void {
-    const tail = records.window.unread();
-    const offset = records.window.offset();
-    if (tail.len == 0) return;
+    const removed = records.file_size - records.end;
+    if (removed == 0) return;
 
     self.flush_mutex.lock();
     defer self.flush_mutex.unlock();
 
-    // A damaged length makes intact records after it look like one torn payload.
-    if (endsWithRecord(tail)) {
-        self.context.resources.logger.err(
-            "# damaged record length in AOF replay at offset {d}",
-            .{offset},
-        );
-
-        return error.InvalidFile;
-    }
-
-    // The tail may still hold more than one record; keep a copy of what is removed.
-    if (std.mem.indexOfScalar(u8, tail, frame.DELIMITER) != null) {
-        try self.preserveTail(tail);
-    }
-
-    try self.journal.inner.setLength(runtime_io.get(), offset);
+    try self.journal.inner.setLength(runtime_io.get(), records.end);
     try self.journal.sync();
     try self.journal.seekFromEnd(0);
-    self.base -%= tail.len;
+    self.base -%= removed;
     self.last_rewrite_size.store(self.size(), .seq_cst);
 
     self.context.resources.logger.warn(
         "# Truncated torn trailing AOF record ({d} bytes removed)",
-        .{tail.len},
+        .{removed},
     );
 }
 
-/// Reads delimiter-terminated records, following declared value lengths. Afterwards
-/// the unread bytes of `window` are the torn tail.
+/// Reads the complete records of a journal. After the last one, `end` is the offset of
+/// a torn record, or the end of the file.
 pub const Records = struct {
     window: FileWindow,
+    file_size: u64,
 
-    /// Whether the most recently returned record violates the encoding rules.
-    malformed: bool = false,
+    /// File offset of the record that `next` read or tried to read most recently.
+    end: u64 = 0,
 
-    /// Returns the next complete record without its delimiter. Valid until the next call.
+    /// Returns the payload of the next record. It is valid until the next call. Fails
+    /// with `DamagedRecord` unless what is missing can only be an interrupted write.
     pub fn next(self: *Records) !?[]u8 {
-        var scanner: frame.Scanner = .{};
+        self.end = self.window.offset();
+        if (!try self.buffer(1)) return null;
+
+        // Anything else must not be removed, not even if it is shorter than a header.
+        if (self.window.unread()[0] != journal_record.VERSION) return self.endUnwritten(1);
+
+        if (!try self.buffer(journal_record.HEADER_SIZE)) return null;
+
+        const header = journal_record.parse(
+            self.window.unread()[0..journal_record.HEADER_SIZE],
+        ) orelse return self.endUnwritten(journal_record.HEADER_SIZE);
+
+        const length = journal_record.HEADER_SIZE + header.length;
+        if (!try self.buffer(length)) return null;
+
+        const payload = self.window.unread()[journal_record.HEADER_SIZE..length];
+        if (!journal_record.matches(header, payload)) return self.endUnwritten(length);
+
+        self.window.skip(length);
+
+        return payload;
+    }
+
+    /// Makes `count` bytes available, or returns false if the file ends before them.
+    fn buffer(self: *Records, count: usize) !bool {
+        if (self.file_size - self.end < count) return false;
+
+        while (self.window.unread().len < count) {
+            if (!try self.window.readMore()) return error.UnexpectedEndOfFile;
+        }
+
+        return true;
+    }
+
+    /// Ends the iteration at a record whose first `length` bytes are invalid, if their
+    /// last byte and all bytes after it are zero. Some file systems extend a file before
+    /// they write its contents. Commands end with a line break, so the payload was then
+    /// never written completely.
+    fn endUnwritten(self: *Records, length: usize) !?[]u8 {
+        self.window.skip(length - 1);
+
         while (true) {
-            if (scanner.scan(self.window.unread())) |length| {
-                const record = self.window.unread()[0..length];
-                self.window.skip(length + 1);
-                self.malformed = scanner.malformed;
+            const bytes = self.window.unread();
+            if (!std.mem.allEqual(u8, bytes, 0)) return error.DamagedRecord;
 
-                return record;
-            }
-
+            self.window.skip(bytes.len);
             if (!try self.window.readMore()) return null;
         }
     }
@@ -594,37 +626,6 @@ pub const Records = struct {
         self.window.deinit();
     }
 };
-
-/// Reports whether `tail` ends with a complete, well-formed command record.
-fn endsWithRecord(tail: []const u8) bool {
-    if (tail[tail.len - 1] != frame.DELIMITER) return false;
-
-    var end = tail.len - 1;
-    while (std.mem.lastIndexOfScalar(u8, tail[0..end], frame.DELIMITER)) |position| {
-        end = position;
-
-        const candidate = tail[position + 1 ..];
-        if (candidate[0] != '*') continue;
-
-        var scanner: frame.Scanner = .{};
-        const length = scanner.scan(candidate) orelse continue;
-        if (!scanner.malformed and length == candidate.len - 1) return true;
-    }
-
-    return false;
-}
-
-fn preserveTail(self: *Self, tail: []const u8) !void {
-    const path = try std.fmt.allocPrint(self.allocator, "{s}.torn", .{self.path});
-    defer self.allocator.free(path);
-
-    const file = try fs.cwd().createFresh(path, .{ .permissions = fs.private_file });
-    defer file.close();
-
-    try file.writeAll(tail);
-    try file.sync();
-    self.context.resources.logger.warn("# torn AOF tail saved to {s}", .{path});
-}
 
 /// Compacts the journal. Failures are logged and leave the current journal in use.
 pub fn rewrite(self: *Self) void {
@@ -686,7 +687,7 @@ fn performRewrite(self: *Self) !void {
     defer if (source_open) source.close();
 
     // A compacted journal is a full baseline, not a delta on an older snapshot.
-    try self.rewrite_buffer.appendSlice(BASELINE);
+    try self.rewrite_buffer.appendSlice(&BASELINE);
 
     var capture = try Capture.init(
         self.allocator,
@@ -801,6 +802,9 @@ fn encodeEntry(
     value: types.ZType,
     expired_at: i64,
 ) anyerror!void {
+    const record_start = output.items.len;
+    try output.appendNTimes(0, journal_record.HEADER_SIZE);
+
     try output.appendSlice(if (expired_at == 0) "*3\r\n$3\r\nSET\r\n" else "*5\r\n$3\r\nSET\r\n");
 
     try Encoder.write(output, .{ .str = key });
@@ -810,7 +814,10 @@ fn encodeEntry(
         try output.print("$4\r\nPXAT\r\n:{d}\r\n", .{expired_at});
     }
 
-    try output.append(frame.DELIMITER);
+    // The header can only be made now, when the payload is complete.
+    const record = output.items[record_start..];
+    record[0..journal_record.HEADER_SIZE].* =
+        journal_record.headerOf(record[journal_record.HEADER_SIZE..]);
 }
 
 /// Appends journal bytes `[from, to)` to the rewritten file.

@@ -3,6 +3,7 @@ const fs = @import("fs");
 const runtime_io = @import("runtime_io");
 const AOF = @import("../../server/storage/aof.zig");
 const Context = @import("../../server/context.zig");
+const journal_record = @import("../../server/storage/journal_record.zig");
 const replay = @import("../../server/processing/replay.zig").replay;
 const Commands = @import("../../server/processing/commands.zig");
 const Memory = @import("../../server/storage/memory.zig");
@@ -10,6 +11,20 @@ const fixtures = @import("../fixtures.zig");
 const ContextFixture = fixtures.ContextFixture;
 const storedValue = fixtures.storedValue;
 const ZType = @import("../../protocol/types.zig").ZType;
+
+const HEADER_SIZE = journal_record.HEADER_SIZE;
+
+/// Returns the journal record of one command. Inline, so that its bytes are known at
+/// compile time.
+inline fn recordOf(comptime command: []const u8) *const [HEADER_SIZE + command.len]u8 {
+    const record = comptime record: {
+        @setEvalBranchQuota(100_000);
+
+        break :record journal_record.headerOf(command) ++ command[0..command.len].*;
+    };
+
+    return &record;
+}
 
 fn appendAOFBytes(ptr: *anyopaque, bytes: []const u8) anyerror!void {
     const aof: *AOF = @ptrCast(@alignCast(ptr));
@@ -276,11 +291,6 @@ test "AOF baseline makes replay independent of a newer snapshot" {
     try std.testing.expect(!try aof.hasBaseline());
     try aof.ensureBaseline();
     try std.testing.expect(try aof.hasBaseline());
-    try aof.journal.seekFromEnd(-1);
-
-    var terminator: [1]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try aof.journal.read(&terminator));
-    try std.testing.expectEqual(@as(u8, 3), terminator[0]);
     try processCommand(&handler, fixture.allocator, &.{ .{ .str = "INCR" }, .{ .str = "count" } });
     try fixture.memory.?.put("count", .{ .int = 9 });
     try replay(&aof);
@@ -310,8 +320,9 @@ test "failed AOF baseline creation leaves the original journal intact" {
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
 
-    const original = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:1\r\n\x03";
-    try aof.append(original);
+    const command = "*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n:1\r\n";
+    const original = recordOf(command);
+    try aof.append(command);
     try replay(&aof);
 
     const Fault = enum { write, sync, rename };
@@ -335,7 +346,7 @@ test "failed AOF baseline creation leaves the original journal intact" {
     var actual: [original.len]u8 = undefined;
     try std.testing.expectEqual(@as(u64, original.len), try fileSize(path));
     try std.testing.expectEqual(original.len, try journal.readAll(&actual));
-    try std.testing.expectEqualStrings(original, &actual);
+    try std.testing.expectEqualSlices(u8, original, &actual);
 
     try std.testing.expectEqual(
         @as(i64, 1),
@@ -838,7 +849,7 @@ test "always strategy flushes each append immediately" {
     defer aof.deinit();
 
     try aof.append("x");
-    try std.testing.expectEqual(@as(u64, 2), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, HEADER_SIZE + 1), try fileSize(path));
     try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
 }
 
@@ -869,7 +880,7 @@ test "everysec preserves pending records larger than a chunk" {
     try aof.append(payload);
     try aof.append("last");
 
-    const expected_size = "first\x03".len + payload.len + 1 + "last\x03".len;
+    const expected_size = 3 * HEADER_SIZE + "first".len + payload.len + "last".len;
     try std.testing.expectEqual(@as(u64, expected_size), aof.pendingBytes());
     try std.testing.expectEqual(@as(u64, 0), try fileSize(path));
     try aof.flush();
@@ -883,9 +894,17 @@ test "everysec preserves pending records larger than a chunk" {
     defer fixture.allocator.free(bytes);
 
     try std.testing.expectEqual(expected_size, try file.readAll(bytes));
-    try std.testing.expectEqualStrings("first\x03", bytes[0..6]);
-    try std.testing.expectEqualSlices(u8, payload, bytes[6 .. 6 + payload.len]);
-    try std.testing.expectEqualStrings("\x03last\x03", bytes[6 + payload.len ..]);
+
+    const first = recordOf("first");
+    const last = recordOf("last");
+    try std.testing.expectEqualSlices(u8, first, bytes[0..first.len]);
+    try std.testing.expectEqualSlices(u8, last, bytes[bytes.len - last.len ..]);
+
+    try std.testing.expectEqualSlices(
+        u8,
+        payload,
+        bytes[first.len + HEADER_SIZE .. bytes.len - last.len],
+    );
 }
 
 test "AOF uses configured buffer and rewrite sizes" {
@@ -937,7 +956,7 @@ test "auto strategy flushes when the buffer threshold is reached" {
     var aof = try AOF.init(fixture.allocator, fixture.context());
     defer aof.deinit();
 
-    const below_threshold = try fixture.allocator.alloc(u8, 4094);
+    const below_threshold = try fixture.allocator.alloc(u8, 4095 - HEADER_SIZE);
     defer fixture.allocator.free(below_threshold);
 
     @memset(below_threshold, 'x');
@@ -946,7 +965,7 @@ test "auto strategy flushes when the buffer threshold is reached" {
     try std.testing.expectEqual(@as(u64, 4095), aof.pendingBytes());
 
     try aof.append("x");
-    try std.testing.expectEqual(@as(u64, 4097), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, 4095 + HEADER_SIZE + 1), try fileSize(path));
     try std.testing.expectEqual(@as(u64, 0), aof.pendingBytes());
 }
 
@@ -977,7 +996,7 @@ test "auto strategy flushes in the background and bounds the pending bytes" {
         aof.flush_mutex.lock();
         defer aof.flush_mutex.unlock();
 
-        while (aof.pendingBytes() + record.len + 1 <= AOF.AUTO_PENDING_LIMIT) {
+        while (aof.pendingBytes() + record.len + HEADER_SIZE <= AOF.AUTO_PENDING_LIMIT) {
             try aof.append(record);
         }
 
@@ -1020,8 +1039,8 @@ test "everysec writes full chunks before the next sync and reuses them" {
 
     try aof.start();
 
-    const record: [99]u8 = @splat('x');
-    const expected = 10 * (record.len + 1);
+    const record: [100 - HEADER_SIZE]u8 = @splat('x');
+    const expected = 10 * (record.len + HEADER_SIZE);
     for (1..1001) |count| {
         try aof.append(&record);
         if (count % 10 != 0) continue;
@@ -1102,7 +1121,7 @@ test "everysec flush waits for the database queue instead of a dedicated thread"
         runtime_io.sleepNanoseconds(20 * std.time.ns_per_ms);
     }
 
-    try std.testing.expectEqual(@as(u64, 2), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, HEADER_SIZE + 1), try fileSize(path));
     try std.testing.expectEqual(@as(u64, 0), bufferedBytes(&aof));
 }
 
@@ -1120,10 +1139,10 @@ test "AOF replay rejects malformed complete records without touching the journal
 
     const file = try fs.cwd().createFile(path, .{});
 
-    const complete_records = "*3\r\n$3\r\nSET\r\n$4\r\ngood\r\n:1\r\n\x03" ++
-        "*1\r\n$3\r\nNOPE\x03";
+    const complete_records = recordOf("*3\r\n$3\r\nSET\r\n$4\r\ngood\r\n:1\r\n") ++
+        recordOf("*1\r\n$3\r\nNOPE");
 
-    const torn = "*3\r\n$3\r\nSET\r\n$3\r\nbad";
+    const torn = recordOf("*3\r\n$3\r\nSET\r\n$3\r\nbad\r\n:1\r\n")[0..30];
     try file.writeAll(complete_records ++ torn);
     file.close();
 
@@ -1161,18 +1180,18 @@ test "AOF replay rejects commands that the server never journals" {
 
     // A background save would still use the staged memory after replay has freed it.
     for ([_][]const u8{
-        "*1\r\n$5\r\nASAVE\r\n\x03",
-        "*1\r\n$4\r\nSAVE\r\n\x03",
-        "*1\r\n$4\r\nPING\r\n\x03",
-        "*2\r\n$3\r\nGET\r\n$4\r\ngood\r\n\x03",
-        "*1\r\n$7\r\nUNKNOWN\r\n\x03",
-        "*1\r\n:1\r\n\x03",
-        "*0\r\n\x03",
+        recordOf("*1\r\n$5\r\nASAVE\r\n"),
+        recordOf("*1\r\n$4\r\nSAVE\r\n"),
+        recordOf("*1\r\n$4\r\nPING\r\n"),
+        recordOf("*2\r\n$3\r\nGET\r\n$4\r\ngood\r\n"),
+        recordOf("*1\r\n$7\r\nUNKNOWN\r\n"),
+        recordOf("*1\r\n:1\r\n"),
+        recordOf("*0\r\n"),
     }) |record| {
         const journal = try std.mem.concat(
             fixture.allocator,
             u8,
-            &.{ "*3\r\n$3\r\nSET\r\n$4\r\ngood\r\n:1\r\n\x03", record },
+            &.{ recordOf("*3\r\n$3\r\nSET\r\n$4\r\ngood\r\n:1\r\n"), record },
         );
         defer fixture.allocator.free(journal);
 
@@ -1207,13 +1226,18 @@ test "AOF replay reads a long journal in parts" {
     // Record sizes that are no fraction of the buffer make records cross its end.
     const value: [1013]u8 = @splat('v');
     for (0..4000) |index| {
-        try journal.print("*3\r\n$3\r\nSET\r\n$8\r\nkey-{d:0>4}\r\n$1013\r\n", .{index});
-        try journal.appendSlice(&value);
-        try journal.appendSlice("\r\n\x03");
+        var record = std.array_list.Managed(u8).init(allocator);
+        defer record.deinit();
+
+        try record.print("*3\r\n$3\r\nSET\r\n$8\r\nkey-{d:0>4}\r\n$1013\r\n", .{index});
+        try record.appendSlice(&value);
+        try record.appendSlice("\r\n");
+        try journal.appendSlice(&journal_record.headerOf(record.items));
+        try journal.appendSlice(record.items);
     }
 
     const complete = journal.items.len;
-    try journal.appendSlice("*3\r\n$3\r\nSET\r\n$4\r\ntorn\r\n$900\r\nvalue");
+    try journal.appendSlice(recordOf("*3\r\n$3\r\nSET\r\n$4\r\ntorn\r\n:1\r\n")[0..30]);
     try writeJournal(path, journal.items);
 
     var aof = try AOF.init(allocator, fixture.context());
@@ -1270,7 +1294,7 @@ test "everysec makes mutations wait when the disk falls too far behind" {
         outcome: anyerror!void = {},
 
         fn run(self: *@This(), journal: *AOF) void {
-            const record: [99]u8 = @splat('x');
+            const record: [100 - HEADER_SIZE]u8 = @splat('x');
             for (0..200) |_| {
                 journal.append(&record) catch |err| {
                     self.outcome = err;
@@ -1338,7 +1362,7 @@ test "everysec releases waiting mutations when the disk fails" {
     aof.flush_mutex.unlock();
     journal.close();
 
-    const record: [99]u8 = @splat('x');
+    const record: [100 - HEADER_SIZE]u8 = @splat('x');
     const result = for (0..1000) |_| {
         aof.append(&record) catch |err| break err;
     } else {};
@@ -1396,7 +1420,7 @@ test "AOF recovery removes a wholly incomplete journal" {
     try configureAOF(&fixture, path, .always);
 
     const file = try fs.cwd().createFile(path, .{});
-    try file.writeAll("*3\r\n$3\r\nSET\r\n");
+    try file.writeAll(recordOf("*3\r\n$3\r\nSET\r\n$1\r\na\r\n:1\r\n")[0..20]);
     file.close();
 
     var aof = try AOF.init(fixture.allocator, fixture.context());
@@ -1542,7 +1566,7 @@ test "AOF deinit cancels pending flush before the AOF object is freed" {
         try aof.start();
     }
 
-    try std.testing.expectEqual(@as(u64, 2), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, HEADER_SIZE + 1), try fileSize(path));
 
     try fixture.agent.kickoff();
     runtime_io.sleepNanoseconds(1200 * std.time.ns_per_ms);
@@ -1559,7 +1583,7 @@ test "AOF deinit cancels pending flush before the AOF object is freed" {
 
     try fixture.agent.schedule(Marker.run, .{&completed}, .{});
     try completed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
-    try std.testing.expectEqual(@as(u64, 2), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, HEADER_SIZE + 1), try fileSize(path));
 }
 
 // Checks the disabled policy leaves the journal and memory unchanged.
@@ -1575,7 +1599,7 @@ test "no strategy neither appends nor replays commands" {
 
     try configureAOF(&fixture, path, .no);
 
-    const existing_command = "*3\r\n$3\r\nSET\r\n$7\r\nignored\r\n$5\r\nvalue\r\n\x03";
+    const existing_command = recordOf("*3\r\n$3\r\nSET\r\n$7\r\nignored\r\n$5\r\nvalue\r\n");
     {
         const file = try fs.cwd().createFile(path, .{ .truncate = true });
         defer file.close();
@@ -1922,7 +1946,7 @@ test "nothing is journaled after a record was lost" {
     try std.testing.expectError(error.OutOfMemory, aof.appendBuffered(large));
     try std.testing.expectError(error.PersistenceStopped, aof.appendBuffered("third"));
     try aof.flush();
-    try std.testing.expectEqual(@as(u64, "first".len + 1), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, HEADER_SIZE + "first".len), try fileSize(path));
 }
 
 test "small journals are not rewritten after the first baseline" {
@@ -1960,13 +1984,43 @@ fn writeJournal(path: []const u8, bytes: []const u8) !void {
     try file.writeAll(bytes);
 }
 
-test "AOF recovery follows lengths through payloads containing the delimiter" {
+/// Replays a journal with these contents into empty memory.
+fn replayBytes(fixture: *ContextFixture, path: []const u8, bytes: []const u8) !void {
+    try writeJournal(path, bytes);
+    fixture.memory.?.flush();
+
+    var aof = try AOF.init(std.testing.allocator, fixture.context());
+    defer aof.deinit();
+
+    try replay(&aof);
+}
+
+/// Checks that the journal is rejected without changing it or memory.
+fn expectDamaged(fixture: *ContextFixture, path: []const u8, bytes: []const u8) !void {
+    try std.testing.expectError(error.InvalidFile, replayBytes(fixture, path, bytes));
+    try std.testing.expectEqual(@as(i64, 0), fixture.memory.?.size());
+
+    const actual = try std.testing.allocator.alloc(u8, try fileSize(path));
+    defer std.testing.allocator.free(actual);
+
+    const file = try fs.cwd().openFile(path, .{});
+    defer file.close();
+
+    try std.testing.expectEqual(actual.len, try file.readAll(actual));
+    try std.testing.expectEqualSlices(u8, bytes, actual);
+}
+
+test "AOF recovery removes a torn record whatever its value contains" {
     const allocator = std.testing.allocator;
-    const payload = "a\x03*1\r\n$5\r\nFLUSH\r\n\x03";
-    const record = std.fmt.comptimePrint(
-        "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${d}\r\n{s}\r\n\x03",
+
+    // A client can store the bytes of complete records in a value.
+    const payload = "a\x03" ++ recordOf("*1\r\n$5\r\nFLUSH\r\n") ++ "*1\r\n$5\r\nFLUSH\r\n\x03";
+    const record = recordOf(std.fmt.comptimePrint(
+        "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${d}\r\n{s}\r\n",
         .{ payload.len, payload },
-    );
+    ));
+
+    const intact = recordOf("*3\r\n$3\r\nSET\r\n$1\r\na\r\n:1\r\n");
 
     var fixture = try ContextFixture.init();
     defer fixture.deinit();
@@ -1977,41 +2031,113 @@ test "AOF recovery follows lengths through payloads containing the delimiter" {
     defer allocator.free(path);
     defer fs.cwd().deleteFile(path) catch {};
 
-    const torn_path = try std.fmt.allocPrint(allocator, "{s}.torn", .{path});
-    defer allocator.free(torn_path);
-    defer fs.cwd().deleteFile(torn_path) catch {};
+    try configureAOF(&fixture, path, .always);
+
+    // Interrupted after every possible byte.
+    for (0..record.len) |length| {
+        const journal = try std.mem.concat(allocator, u8, &.{ intact, record[0..length] });
+        defer allocator.free(journal);
+
+        try replayBytes(&fixture, path, journal);
+        try std.testing.expectEqual(@as(u64, intact.len), try fileSize(path));
+        try std.testing.expectEqual(@as(i64, 1), fixture.memory.?.size());
+    }
+
+    try replayBytes(&fixture, path, intact ++ record);
+    try std.testing.expectEqual(@as(u64, intact.len + record.len), try fileSize(path));
+
+    try std.testing.expectEqualStrings(
+        payload,
+        (try storedValue(&fixture.memory.?.fabric, "k")).str,
+    );
+}
+
+test "AOF replay detects every changed byte" {
+    const allocator = std.testing.allocator;
+    const first = recordOf("*3\r\n$3\r\nSET\r\n$1\r\na\r\n$5\r\nvalue\r\n");
+    const last = recordOf("*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nvalue\r\n");
+
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+
+    const path = try uniquePath(allocator);
+    defer allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
 
     try configureAOF(&fixture, path, .always);
 
-    // Interrupted inside the payload, just after an embedded delimiter.
-    const torn = record[0..comptime std.mem.indexOfScalar(u8, record, '\x03').? + 1];
-    try writeJournal(path, record ++ torn);
+    // Also in the last record: it is complete, so no interrupted write explains it.
+    for (0..first.len + last.len) |index| {
+        var journal = (first ++ last).*;
+        journal[index] ^= 0x10;
 
-    {
-        var aof = try AOF.init(allocator, fixture.context());
-        defer aof.deinit();
-
-        try replay(&aof);
-
-        try std.testing.expectEqualStrings(
-            payload,
-            (try storedValue(&fixture.memory.?.fabric, "k")).str,
-        );
-
-        try std.testing.expectEqual(@as(u64, record.len), try fileSize(path));
-        try std.testing.expectEqual(@as(u64, torn.len), try fileSize(torn_path));
+        try expectDamaged(&fixture, path, &journal);
     }
+}
 
-    // A damaged length must not be mistaken for a torn tail and drop later records.
-    const later = "*3\r\n$3\r\nSET\r\n$1\r\nz\r\n:1\r\n\x03";
-    const damaged = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$900\r\nvalue\r\n\x03" ++ later ++ later;
-    try writeJournal(path, damaged);
+test "AOF replay rejects files in another format" {
+    const allocator = std.testing.allocator;
 
-    var aof = try AOF.init(allocator, fixture.context());
-    defer aof.deinit();
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
 
-    try std.testing.expectError(error.InvalidFile, replay(&aof));
-    try std.testing.expectEqual(@as(u64, damaged.len), try fileSize(path));
+    try fixture.create_memory();
+
+    const path = try uniquePath(allocator);
+    defer allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+
+    try configureAOF(&fixture, path, .always);
+
+    // Shorter than a header, a journal of a version before 1.0.0, and bytes after zeros.
+    for ([_][]const u8{
+        "text",
+        "*1\r\n$5\r\nFLUSH\r\n\x03",
+        "\x00\x00\x00text",
+    }) |bytes| {
+        try expectDamaged(&fixture, path, bytes);
+    }
+}
+
+test "AOF recovery removes a tail that was never written" {
+    const allocator = std.testing.allocator;
+    const intact = recordOf("*3\r\n$3\r\nSET\r\n$1\r\na\r\n:1\r\n");
+    const record = recordOf("*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$5\r\nvalue\r\n");
+
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+
+    const path = try uniquePath(allocator);
+    defer allocator.free(path);
+    defer fs.cwd().deleteFile(path) catch {};
+
+    try configureAOF(&fixture, path, .always);
+
+    // The file already has its new size, but the data ends after `length` bytes. The
+    // longer tail does not fit into the read buffer.
+    for ([_]usize{ record.len, 600 * 1024 }) |tail_size| {
+        const journal = try allocator.alloc(u8, intact.len + tail_size);
+        defer allocator.free(journal);
+
+        for (0..record.len) |length| {
+            @memset(journal, 0);
+            @memcpy(journal[0..intact.len], intact);
+            @memcpy(journal[intact.len..][0..length], record[0..length]);
+
+            try replayBytes(&fixture, path, journal);
+            try std.testing.expectEqual(@as(u64, intact.len), try fileSize(path));
+            try std.testing.expectEqual(@as(i64, 1), fixture.memory.?.size());
+        }
+
+        // Data after the gap shows that more than the end is missing.
+        @memset(journal[intact.len..], 0);
+        journal[journal.len - 1] = 'x';
+        try expectDamaged(&fixture, path, journal);
+    }
 }
 
 test "only one holder can lock a journal" {
@@ -2146,10 +2272,10 @@ test "everysec flushes periodically and when stopping" {
         runtime_io.sleepNanoseconds(10 * std.time.ns_per_ms);
     }
 
-    try std.testing.expectEqual(@as(u64, "first".len + 1), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, HEADER_SIZE + "first".len), try fileSize(path));
     try aof.append("last");
     try aof.stop();
-    try std.testing.expectEqual(@as(u64, "first last".len + 1), try fileSize(path));
+    try std.testing.expectEqual(@as(u64, 2 * HEADER_SIZE + "firstlast".len), try fileSize(path));
     try std.testing.expect(!aof.failed.load(.acquire));
 }
 

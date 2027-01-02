@@ -167,10 +167,10 @@ pub fn deinit(self: *Self) void {
     }
 }
 
-/// Appends `record` and `terminator`, if any, unless the current chunk lacks space.
-/// Returns the position after them. Needs no lock.
-pub inline fn tryAppend(self: *Self, record: []const u8, terminator: ?u8) ?u64 {
-    const length = record.len + @intFromBool(terminator != null);
+/// Appends `header` and `payload` as one record unless the current chunk lacks space.
+/// Returns the position after it. Needs no lock.
+pub inline fn tryAppend(self: *Self, header: []const u8, payload: []const u8) ?u64 {
+    const length = header.len + payload.len;
     const chunk = self.current.load(.acquire);
 
     const offset = chunk.reserved.fetchAdd(length, .acquire);
@@ -184,11 +184,11 @@ pub inline fn tryAppend(self: *Self, record: []const u8, terminator: ?u8) ?u64 {
         return null;
     }
 
-    @memcpy(chunk.bytes[offset..][0..record.len], record);
-
-    if (terminator) |byte| {
-        chunk.bytes[offset + record.len] = byte;
-    }
+    @memcpy(chunk.bytes[offset..][0..header.len], header);
+    @memcpy(
+        chunk.bytes[offset + header.len ..][0..payload.len],
+        payload,
+    );
 
     // After the last step below, the chunk may be written and used again.
     const position_after = chunk.start + offset + length;
@@ -199,34 +199,38 @@ pub inline fn tryAppend(self: *Self, record: []const u8, terminator: ?u8) ?u64 {
 
 /// Like `tryAppend`, but makes space first if necessary. The caller holds the mutex.
 /// After an error the record is missing, but the queue remains usable.
-pub fn append(self: *Self, record: []const u8, terminator: ?u8) !u64 {
-    const length = record.len + @intFromBool(terminator != null);
-    if (length > self.chunk_size) return self.appendLarge(record, terminator);
+pub fn append(self: *Self, header: []const u8, payload: []const u8) !u64 {
+    const length = header.len + payload.len;
+    if (length > self.chunk_size) {
+        return self.appendLarge(header, payload);
+    }
 
     while (true) {
-        if (self.tryAppend(record, terminator)) |position_after| return position_after;
+        if (self.tryAppend(header, payload)) |position_after| {
+            return position_after;
+        }
 
         self.replaceCurrent(try self.chunkForAppends());
     }
 }
 
 /// Puts a record into a chunk of its own, between the current and the next one.
-fn appendLarge(self: *Self, record: []const u8, terminator: ?u8) !u64 {
-    const length = record.len + @intFromBool(terminator != null);
+fn appendLarge(self: *Self, header: []const u8, payload: []const u8) !u64 {
+    const length = header.len + payload.len;
 
     const large = try self.allocator.create(Chunk);
     errdefer self.allocator.destroy(large);
 
-    large.* = .{ .bytes = try self.allocator.alloc(u8, length), .end = length };
+    large.* = .{
+        .bytes = try self.allocator.alloc(u8, length),
+        .end = length,
+    };
     errdefer self.allocator.free(large.bytes);
 
     const next = try self.chunkForAppends();
 
-    @memcpy(large.bytes[0..record.len], record);
-
-    if (terminator) |byte| {
-        large.bytes[record.len] = byte;
-    }
+    @memcpy(large.bytes[0..header.len], header);
+    @memcpy(large.bytes[header.len..], payload);
 
     large.copied[0].bytes = .init(length);
 

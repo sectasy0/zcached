@@ -46,9 +46,21 @@ the only newly validated save.
 
 ## Append-only file
 
-The current AOF format is **AOF v1**. It is intentionally headerless for
-compatibility with existing files. It consists of serialized command arrays,
-each terminated by the byte `0x03`. An empty file is a valid empty journal.
+The current AOF format is **AOF v1**. The file consists of records only and has no
+header of its own; an empty file is a valid empty journal. Each record is a 12-byte
+header followed by one serialized command array, without the frame delimiter. Numbers
+are little-endian:
+
+| Bytes | Content |
+| --- | --- |
+| 0 | Format version, `1` |
+| 1-5 | Length of the command in bytes |
+| 6-7 | Low 16 bits of the XXH64 hash of bytes 0-5 |
+| 8-11 | Low 32 bits of the XXH64 hash of the command |
+
+Both hashes use the seed 0. The client task that appends a record computes its
+checksums, so the thread that writes the file is not slowed down.
+
 Mutation records are encoded and allocated before changing memory. A failed
 preflight therefore leaves storage untouched. A commit or flush failure is
 fatal: the server rejects the command and begins shutdown instead of continuing
@@ -68,13 +80,12 @@ Their records are then copied after the baseline. While the last of them are
 copied and synced, new records stay in memory; an atomic rename then installs the
 new file.
 
-A record ends with the byte `0x03` after its command array. Readers follow the
-declared lengths, so that byte may also occur inside values. Replay removes an
-incomplete last record, as left by an interrupted write, before accepting new
-writes. If the removed bytes contain `0x03`, they are first saved to
-`<path>.torn`. A malformed complete record, or a damaged length followed by
-intact records, aborts startup with the journal unchanged. Records carry no
-checksum: a changed byte inside a value is not detected.
+Replay removes an incomplete last record, as left by an interrupted write, before
+accepting new writes. A record is incomplete if the file ends before its length is
+reached; the length has its own checksum, so the contents of values cannot affect this.
+Zeros from somewhere inside the last record up to the end of the file also count, because
+some file systems extend a file before they write its contents. Everything else that
+fails a checksum, or is no valid command, aborts startup with the journal unchanged.
 
 Successful AOF writes are synced before the buffered bytes are discarded.
 After a write or sync failure, retrying a buffered AOF flush first removes
@@ -97,7 +108,7 @@ is logged if a snapshot is newer than the last AOF write.
 Otherwise the newest valid snapshot is restored first, independent of whether
 snapshots are manual or scheduled, and the AOF, if enabled, is replayed over it.
 Before accepting requests, the server then installs a full baseline.
-For a legacy non-baseline journal and snapshot, the server logs a warning: the
+For a journal without a baseline and a snapshot, the server logs a warning: the
 files do not identify which journal mutations are already in the snapshot, so
 non-idempotent operations may be repeated. Back up and verify the recovered state.
 If there is no snapshot, startup continues with AOF-only recovery. When AOF is
@@ -106,7 +117,8 @@ disabled, recovery is snapshot-only.
 ## Compatibility guarantees
 
 Starting with `1.0.0`, compatible 1.x releases must continue to read the
-single `zcpf` snapshot format with its CRC header and AOF v1. Older binaries
+single `zcpf` snapshot format with its CRC header and AOF v1. Journals written by
+versions before `1.0.0` have no record headers and are rejected. Older binaries
 are not guaranteed to read files written by newer releases, so downgrading
 with existing persistence files is unsupported; back up data before upgrades.
 
@@ -116,4 +128,4 @@ reader for prior formats or provide a documented migration tool.
 
 These guarantees cover format compatibility, not recovery from corruption.
 Snapshot replay requires the CRC header and validates all entries; AOF replay
-rejects a journal with malformed records.
+rejects a journal with damaged or malformed records.

@@ -578,7 +578,7 @@ fn restoreFromJournal(
 
         if (memory.size() != 0 and journal.size() != 0) {
             logger.warn(
-                "# legacy AOF and snapshot may replay mutations more than once; verify restored data",
+                "# an AOF without a baseline and a snapshot may replay mutations more than once; verify restored data",
                 .{},
             );
         }

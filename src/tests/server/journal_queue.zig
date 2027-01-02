@@ -28,21 +28,18 @@ test "records of all sizes keep their order across chunks" {
     var actual = std.array_list.Managed(u8).init(testing.allocator);
     defer actual.deinit();
 
-    // Below, equal to, and above the chunk size, with and without a terminator.
+    // Below, equal to, and above the chunk size, with and without a header.
     for (0..600) |index| {
         var record: [150]u8 = undefined;
         const length = 1 + index * 7 % record.len;
         @memset(record[0..length], @intCast('a' + index % 26));
 
-        const terminator: ?u8 = if (index % 3 == 0) null else '\n';
+        const header = if (index % 3 == 0) "" else "header";
 
+        try expected.appendSlice(header);
         try expected.appendSlice(record[0..length]);
 
-        if (terminator) |byte| {
-            try expected.append(byte);
-        }
-
-        const position = try queue.append(record[0..length], terminator);
+        const position = try queue.append(header, record[0..length]);
         try testing.expectEqual(@as(u64, expected.items.len), position);
         try testing.expectEqual(position, queue.position());
 
@@ -73,14 +70,14 @@ test "concurrent appends lose nothing and keep the order of each thread" {
 
             for (0..record_count) |index| {
                 const record: Record = .{ .thread = thread, .index = @intCast(index) };
-                if (self.queue.tryAppend(std.mem.asBytes(&record), null) != null) continue;
+                if (self.queue.tryAppend("", std.mem.asBytes(&record)) != null) continue;
 
                 self.mutex.lock();
                 defer self.mutex.unlock();
 
                 _ = self.queue.append(
+                    "",
                     std.mem.asBytes(&record),
-                    null,
                 ) catch self.failed.store(true, .release);
             }
         }
@@ -153,9 +150,9 @@ test "records can be written although memory is exhausted" {
     failing.fail_index = failing.alloc_index;
 
     for (0..3) |_| {
-        _ = try queue.append("0123456789", null);
-        try testing.expectError(error.OutOfMemory, queue.append("too much", null));
-        try testing.expectError(error.OutOfMemory, queue.append("larger than a whole chunk", null));
+        _ = try queue.append("0123", "456789");
+        try testing.expectError(error.OutOfMemory, queue.append("too", " much"));
+        try testing.expectError(error.OutOfMemory, queue.append("larger", " than a whole chunk"));
         try drain(&queue, &output);
     }
 

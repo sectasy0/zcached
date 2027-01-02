@@ -539,11 +539,12 @@ Startup reads the journal and snapshots in parts, so it needs little more memory
 the restored data. A journal with a command that the server never writes to it, such as
 `SAVE`, is rejected.
 
-If startup reports a `damaged record length` at an offset, the records after it look
-intact, so the server does not guess what to drop. An interrupted write of a value that
-itself contains complete records can look the same. Keep a copy of the file. If the
-offset is in its last record, truncate the file to that offset; otherwise restore a
-backup.
+An interrupted write can leave an incomplete record at the end of the journal. Startup
+removes it and logs a warning. If startup instead reports a `damaged record` at an offset,
+bytes that had been written were changed or lost, for example by a faulty disk, and the
+file is left as it is. Keep a copy of it, then restore a backup, or truncate the file to
+that offset to give up this record and all later ones. Offset 0 can also mean that the
+file is no journal, or comes from a version before 1.0.0; see [migration.md](migration.md).
 
 If a mutation cannot be journaled, for example because the disk is full, the
 server rejects it, stops, and exits with a non-zero status. The status is also
@@ -563,8 +564,8 @@ On startup, recovery order is deterministic:
 3. If AOF is enabled, replay it over the snapshot, then install a baseline before
    accepting requests.
 
-A baseline AOF is therefore authoritative over snapshots. With a legacy
-non-baseline AOF and a snapshot, the server logs a warning: operations already
+A baseline AOF is therefore authoritative over snapshots. With an AOF
+without a baseline and a snapshot, the server logs a warning: operations already
 reflected in the snapshot may be replayed twice. Back up the files and verify the
 restored data before use.
 Back up snapshot and AOF files with their directory atomically as part of a

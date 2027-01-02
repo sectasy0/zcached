@@ -1,7 +1,6 @@
 //! Rebuilds memory from journal records by executing them as commands.
 
 const std = @import("std");
-const runtime_io = @import("runtime_io");
 const types = @import("../../protocol/types.zig");
 const fixed_buffer_stream = @import("../../protocol/fixed_buffer_stream.zig");
 const Protocol = @import("../../protocol/handler.zig").ProtocolHandler;
@@ -23,9 +22,13 @@ pub fn replay(aof: *AOF) !void {
     var records = try aof.openRecords();
     defer records.close();
 
-    if (try records.window.file.inner.length(runtime_io.get()) == 0) return;
+    if (records.file_size == 0) return;
 
-    var staged = try Memory.init(allocator, memory.config, memory.persister);
+    var staged = try Memory.init(
+        allocator,
+        memory.config,
+        memory.persister,
+    );
     defer staged.deinit();
 
     staged.fabric.replaying = true;
@@ -35,7 +38,11 @@ pub fn replay(aof: *AOF) !void {
         defer iterator.deinit();
 
         while (iterator.next()) |entry| {
-            try staged.putExpiring(entry.key, entry.value, entry.expired_at);
+            try staged.putExpiring(
+                entry.key,
+                entry.value,
+                entry.expired_at,
+            );
         }
     }
 
@@ -52,13 +59,17 @@ pub fn replay(aof: *AOF) !void {
     handler.replaying = true;
 
     var replayed: usize = 0;
-    while (try records.next()) |record| : (replayed += 1) {
-        defer protocol.reset();
+    while (records.next() catch |err| {
+        if (err != error.DamagedRecord) return err;
 
-        if (records.malformed) {
-            logger.err("# malformed complete record in AOF replay", .{});
-            return error.InvalidFile;
-        }
+        logger.err(
+            "# damaged record in AOF replay at offset {d}",
+            .{records.end},
+        );
+
+        return error.InvalidFile;
+    }) |record| : (replayed += 1) {
+        defer protocol.reset();
 
         var stream = fixed_buffer_stream.fixedBufferStream(record);
         const command = protocol.serialize(stream.reader()) catch {
@@ -85,7 +96,6 @@ pub fn replay(aof: *AOF) !void {
         handler.free(&command.array, &result);
     }
 
-    const size = records.window.offset();
     try aof.removeTornTail(&records);
 
     staged.fabric.replaying = false;
@@ -95,7 +105,7 @@ pub fn replay(aof: *AOF) !void {
     logger.log(
         .Info,
         "# Successfully replayed {d} commands from the AOF file ({d} bytes)",
-        .{ replayed, size },
+        .{ replayed, records.end },
     );
 }
 

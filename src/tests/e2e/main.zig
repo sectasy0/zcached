@@ -1730,9 +1730,15 @@ fn testCrashRecovery(mode: enum { snapshot, aof }) !void {
                 const file = try cwd.openFile(io, file_path, .{ .mode = .read_write });
                 defer file.close(io);
 
+                // The header of the first record and a part of its command.
+                var torn: [20]u8 = undefined;
+                if (try file.readPositionalAll(io, &torn, 0) != torn.len) {
+                    return error.UnexpectedEndOfFile;
+                }
+
                 const size = (try file.stat(io)).size;
                 try io.vtable.fileSeekTo(io.userdata, file, size);
-                try file.writeStreamingAll(io, "*3\r\n$3\r\nSET\r\n$10\r\nincomplete\r\n$5\r\n");
+                try file.writeStreamingAll(io, &torn);
             } else {
                 try cwd.writeFile(
                     io,

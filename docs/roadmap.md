@@ -69,8 +69,8 @@ Acceptance criteria:
 - ✅ AOF rewrite and snapshots sync the replacement file and its parent
   directory.
 - 🧪 Snapshot, replay, rewrite, expiry, and TTL unit/E2E coverage exists.
-- ✅ Documented the CRC-bearing `zcpf` snapshot format and the headerless AOF v1
-  format, with 1.x compatibility and future format-change rules in the
+- ✅ Documented the CRC-bearing `zcpf` snapshot format and the AOF v1 format with
+  checksums for each record, with 1.x compatibility and future format-change rules in the
   [persistence format policy](internals/persistence_formats.md).
 - ✅ Add integrity and corruption handling for snapshot and AOF files.
 - ✅ Implemented asynchronous save support (`ASAVE`) with serialized snapshot
