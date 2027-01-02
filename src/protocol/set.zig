@@ -3,8 +3,6 @@
 const std = @import("std");
 const context = @import("context.zig");
 
-pub const randomizeHashKey = context.randomizeHashKey;
-
 /// A contiguous, growable list of unique items in memory. Order is not preserved
 /// This is a wrapper around an std.AutoHashMap of T keys with void value. Initialize with `init`.
 ///

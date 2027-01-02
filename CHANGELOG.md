@@ -110,6 +110,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   limits TLS handshakes. `0` restores the old behavior.
 - Clients above `.max_clients` get `MAX_CLIENTS_REACHED` and are disconnected, instead of
   waiting without a reply. `INFO` counts them in `connections_rejected_total`.
+- `APPEND` returns `PAYLOAD_EXCEEDED` if the string would get longer than
+  `.max_request_size` (10 MiB by default), which already limits every other write.
 - The server rejects unknown command-line options and a missing `--config-path`
   file, and daemon mode uses `.daemon.working_directory`, reports startup failures
   to the launching command, and locks its PID file.
@@ -136,7 +138,8 @@ All notable user-visible changes for zcached 1.0.0 are documented here.
   `GETEX` need delete access when they delete the key. `*` in a deny list denies every
   command. `AUTH RELOAD` reads the file only for administrators.
 - Stored keys use keyed hashing with a random key per process, so crafted keys cannot
-  slow the server down.
+  slow the server down. The same applies to sets and maps in the client libraries, and to
+  the table of addresses with failed `AUTH` attempts.
 - `.max_request_elements` limits the elements of a request to 1048576 by default, and
   parsing a collection takes less than half of the memory it did.
 - Connections are logged at `.debug` level, so clients cannot fill the disk by reconnecting.

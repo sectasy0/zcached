@@ -29,7 +29,7 @@ include descriptive text or request-provided values.
 | `BUSY_KEY` | The destination key already exists. |
 | `INVALID_EXPIRY` | An expiration value is invalid. |
 | `INVALID_LENGTH` | A protocol length is invalid. |
-| `PAYLOAD_EXCEEDED` | The collections of a request have more elements than `.max_request_elements`. Requests above `.max_request_size` close the connection without a reply. |
+| `PAYLOAD_EXCEEDED` | The collections of a request have more elements than `.max_request_elements`, or `APPEND` would make a string longer than `.max_request_size`. Requests above `.max_request_size` close the connection without a reply. |
 | `RESPONSE_TOO_LARGE` | One encoded response exceeds its configured limit. |
 | `MAX_CLIENTS_REACHED` | The server already has `.max_clients` connections; it closes this one. |
 | `NOT_WHITELISTED` | The client address is not allowed. |
@@ -348,7 +348,8 @@ DECR key
 
 Appends the supplied string to a stored string and returns the new byte length.
 If the key does not exist, it is created with the supplied value. The existing
-expiry is preserved; non-string values return `-INVALID_TYPE`.
+expiry is preserved; non-string values return `-INVALID_TYPE`. A string that would
+get longer than `.max_request_size` stays unchanged, and `-PAYLOAD_EXCEEDED` is returned.
 
 ```sh
 APPEND key value

@@ -1225,6 +1225,34 @@ test "APPEND creates strings, extends values, and preserves expiry" {
     })).err);
 }
 
+test "APPEND cannot make a string longer than a request" {
+    var fixture = try ContextFixture.init();
+    defer fixture.deinit();
+
+    try fixture.create_memory();
+    fixture.config.max_request_size = 8;
+
+    var handler = commands.Handler.init(fixture.allocator, fixture.context());
+    const grow = [_]ZType{ .{ .str = "APPEND" }, .{ .str = "key" }, .{ .str = "1234" } };
+    for ([_]i64{ 4, 8 }) |length| {
+        try std.testing.expectEqual(length, (try runCommand(&handler, &grow)).ok.int);
+    }
+
+    try std.testing.expectEqual(error.PayloadExceeded, (try runCommand(&handler, &grow)).err);
+    try std.testing.expectEqualStrings(
+        "12341234",
+        (try storedValue(&fixture.memory.?.fabric, "key")).str,
+    );
+
+    // A journal written with a higher limit must not lose data.
+    handler.replaying = true;
+    try std.testing.expectEqual(@as(i64, 12), (try runCommand(&handler, &grow)).ok.int);
+
+    handler.replaying = false;
+    fixture.config.max_request_size = 0;
+    try std.testing.expectEqual(@as(i64, 16), (try runCommand(&handler, &grow)).ok.int);
+}
+
 // Confirms KEYS returns all stored keys in the expected array.
 test "should handle KEYS command" {
     var fixture = try ContextFixture.init();

@@ -61,7 +61,7 @@ pub fn init(allocator: std.mem.Allocator, config: Config.AuthConfig) !Store {
     errdefer loaded.arena.deinit();
 
     const sources = try allocator.create(auth_limiter.Sources);
-    sources.* = .{};
+    sources.init();
 
     return .{
         .allocator = allocator,

@@ -754,11 +754,19 @@ pub const Handler = struct {
         const update = self.context.resources.memory.fabric.appendJournaled(
             key.str,
             suffix_bytes,
+            self.maxAppended(),
             self.record(self.pending_record orelse "", creation),
         ) catch |err|
             return .{ .err = err };
 
         return .{ .ok = .{ .int = @intCast(update.result) } };
+    }
+
+    /// Longest string that APPEND may produce. No other command can store a longer one,
+    /// because it has to fit in a request. The journal may be older than the setting.
+    fn maxAppended(self: *const Handler) usize {
+        const limit = self.context.config.max_request_size;
+        return if (limit == 0 or self.replaying) std.math.maxInt(usize) else limit;
     }
 
     /// Returns an owned array containing copies of all storage keys.

@@ -142,7 +142,6 @@ pub fn main(init: std.process.Init) !void {
     const allocator = if (debug_allocator) gpa.allocator() else std.heap.smp_allocator;
 
     runtime_io.runtime = init.io;
-    @import("protocol/set.zig").randomizeHashKey(init.io);
 
     const result = cli.Parser.parse(allocator, init.minimal.args) catch |err| switch (err) {
         error.UnknownOption, error.MissingValue => std.process.exit(cli.Parser.usage_status),

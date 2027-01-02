@@ -1,6 +1,7 @@
 //! Bounded accounting of failed authentication attempts.
 
 const std = @import("std");
+const runtime_io = @import("runtime_io");
 const AuthConfig = @import("config.zig").AuthConfig;
 const Address = @import("network/address.zig").Address;
 
@@ -38,12 +39,23 @@ pub const Sources = struct {
     /// host commonly controls a whole /64.
     const Key = [16]u8;
 
+    /// Keyed, so that a client cannot choose addresses that push each other, or the block
+    /// of another client, out of the table.
+    const Hasher = std.crypto.auth.siphash.SipHash64(1, 3);
+
     const Slot = struct {
         key: Key = @splat(0),
         failures: Failures = .{},
     };
 
-    slots: [groups][ways]Slot = @splat(@splat(.{})),
+    hash_key: [Hasher.key_length]u8,
+    slots: [groups][ways]Slot,
+
+    /// Works in place, because the table is large for the stack.
+    pub fn init(self: *Sources) void {
+        runtime_io.get().random(&self.hash_key);
+        self.slots = @splat(@splat(.{}));
+    }
 
     fn keyOf(address: Address) Key {
         var key: Key = @splat(0);
@@ -59,7 +71,7 @@ pub const Sources = struct {
     }
 
     fn groupOf(self: *Sources, key: *const Key) *[ways]Slot {
-        return &self.slots[std.hash.Wyhash.hash(0, key) % groups];
+        return &self.slots[Hasher.toInt(key, &self.hash_key) % groups];
     }
 
     pub fn isBlocked(self: *Sources, address: Address, now: i64) bool {

@@ -134,7 +134,7 @@ test "the table of failing addresses is bounded and keeps the blocked ones" {
     const sources = try std.testing.allocator.create(auth_limiter.Sources);
     defer std.testing.allocator.destroy(sources);
 
-    sources.* = .{};
+    sources.init();
 
     const attacker = Address.initIp4(.{ 10, 0, 0, 1 }, 1);
     for (0..3) |_| {
@@ -356,4 +356,39 @@ test "malformed frames and extra GET arguments are client errors" {
     try fixture.expect(&.{ "GET", "key" }, "$1\r\n1");
     try fixture.expect(&.{ "GET", "key", "other" }, "-INVALID_COMMAND");
     try fixture.expect(&.{"GET"}, "-NO_PERMISSION");
+}
+
+test "a client cannot choose addresses that share a place in the table" {
+    const policy: AuthConfig = .{
+        .max_attempts = 1,
+        .rate_window_ms = 1000,
+        .rate_block_ms = 5000,
+    };
+
+    const sources = try std.testing.allocator.create(auth_limiter.Sources);
+    defer std.testing.allocator.destroy(sources);
+
+    sources.init();
+
+    // With a hash that is known in advance, these would all need the same four slots.
+    var addresses: [12]Address = undefined;
+    var found: usize = 0;
+    var candidate: u32 = 0;
+    while (found < addresses.len) : (candidate += 1) {
+        var key: [16]u8 = @splat(0);
+        key[10..12].* = @splat(0xff);
+        std.mem.writeInt(u32, key[12..16], candidate, .big);
+        if (std.hash.Wyhash.hash(0, &key) % 256 != 0) continue;
+
+        addresses[found] = .initIp4(key[12..16].*, 1);
+        found += 1;
+    }
+
+    for (addresses) |address| {
+        sources.record(address, 100, policy);
+    }
+
+    for (addresses) |address| {
+        try std.testing.expect(sources.isBlocked(address, 101));
+    }
 }

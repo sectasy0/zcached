@@ -52,17 +52,48 @@ const ArrayContext = struct {
 /// Keyed, so that a client cannot choose set elements that all collide.
 const Hasher = std.crypto.auth.siphash.SipHash64(1, 3);
 
-var hash_key: [Hasher.key_length]u8 = @splat(0);
+/// Random bytes for the whole process. Chosen when the first value is hashed, so that
+/// programs which use the client need no setup and no set can be older than the key.
+var hash_key: [Hasher.key_length]u8 = undefined;
+var hash_key_state: std.atomic.Value(HashKeyState) = .init(.missing);
 
-/// Replaces the process-wide hash key with random bytes.
-/// Existing sets become unusable, so call it before creating any.
-pub fn randomizeHashKey(io: std.Io) void {
-    io.random(&hash_key);
+const HashKeyState = enum(u8) { missing, choosing, ready };
+
+fn hashKey() *const [Hasher.key_length]u8 {
+    if (hash_key_state.load(.acquire) != .ready) {
+        chooseHashKey();
+    }
+
+    return &hash_key;
+}
+
+/// Sets the key once. Other threads that need it at the same time wait.
+fn chooseHashKey() void {
+    @branchHint(.cold);
+
+    const previous = hash_key_state.cmpxchgStrong(
+        .missing,
+        .choosing,
+        .acquire,
+        .acquire,
+    );
+
+    if (previous == null) {
+        // Hash functions get no `std.Io`, and random bytes need none of its features.
+        std.Io.Threaded.global_single_threaded.io().random(&hash_key);
+        hash_key_state.store(.ready, .release);
+
+        return;
+    }
+
+    while (hash_key_state.load(.acquire) != .ready) {
+        std.atomic.spinLoopHint();
+    }
 }
 
 /// Computes a recursive content hash. Maps and sets hash alike in any iteration order.
 pub fn ztypeHash(value: ZType) u64 {
-    var hasher: Hasher = .init(&hash_key);
+    var hasher: Hasher = .init(hashKey());
     hasher.update(&.{@backingInt(activeTag(value))});
 
     switch (value) {
@@ -79,7 +110,7 @@ pub fn ztypeHash(value: ZType) u64 {
             var sum: u64 = 0;
             var entries = map.iterator();
             while (entries.next()) |entry| {
-                var pair: Hasher = .init(&hash_key);
+                var pair: Hasher = .init(hashKey());
                 pair.update(std.mem.asBytes(&ztypeHash(.{ .str = entry.key_ptr.* })));
                 pair.update(std.mem.asBytes(&ztypeHash(entry.value_ptr.*)));
                 sum +%= pair.finalInt();

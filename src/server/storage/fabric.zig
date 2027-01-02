@@ -825,23 +825,36 @@ fn tryIncrement(self: *Fabric, key: []const u8, delta: i64, record: Record) !Upd
 
 /// Atomically appends bytes to a string value and returns the resulting length.
 pub fn append(self: *Fabric, key: []const u8, suffix: []const u8) !Update(usize) {
-    return self.appendJournaled(key, suffix, .{});
+    return self.appendJournaled(
+        key,
+        suffix,
+        std.math.maxInt(usize),
+        .{},
+    );
 }
 
+/// Fails with `PayloadExceeded` if the string would get longer than `max_length`.
 pub fn appendJournaled(
     self: *Fabric,
     key: []const u8,
     suffix: []const u8,
+    max_length: usize,
     record: Record,
 ) !Update(usize) {
-    return self.tryAppend(key, suffix, record) catch |err| {
+    return self.tryAppend(key, suffix, max_length, record) catch |err| {
         if (!self.reclaim(err)) return err;
 
-        return self.tryAppend(key, suffix, record);
+        return self.tryAppend(key, suffix, max_length, record);
     };
 }
 
-fn tryAppend(self: *Fabric, key: []const u8, suffix: []const u8, record: Record) !Update(usize) {
+fn tryAppend(
+    self: *Fabric,
+    key: []const u8,
+    suffix: []const u8,
+    max_length: usize,
+    record: Record,
+) !Update(usize) {
     self.syncLimit();
 
     const hashed = self.keyOf(key);
@@ -855,6 +868,7 @@ fn tryAppend(self: *Fabric, key: []const u8, suffix: []const u8, record: Record)
     } else "";
 
     const length = std.math.add(usize, current.len, suffix.len) catch return error.InvalidLength;
+    if (length > max_length) return error.PayloadExceeded;
 
     if (node) |stored| {
         if (try shard.append(stored, suffix)) {

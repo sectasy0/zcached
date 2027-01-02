@@ -363,7 +363,12 @@ pub fn SerializerT(comptime GenericReader: type) type {
             const buf = reader.context.buffer;
             const start_pos = reader.context.pos;
 
-            const end_pos = std.mem.indexOfScalarPos(u8, buf, start_pos, '\n') orelse {
+            const end_pos = std.mem.indexOfScalarPos(
+                u8,
+                buf,
+                start_pos,
+                '\n',
+            ) orelse {
                 return error.Unprocessable;
             };
 

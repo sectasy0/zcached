@@ -100,7 +100,8 @@
         .batch_size = "64KiB",
         .max_buffer_size = "256KiB",
     },
-    // Maximum aggregate unread request bytes per connection; 0 disables the limit.
+    // Maximum aggregate unread request bytes per connection, and the longest string that
+    // APPEND can produce; 0 disables the limit.
     .max_request_size = "10MiB",
     // Elements that the collections of one request may have in total; 0 disables the limit.
     .max_request_elements = 1048576,

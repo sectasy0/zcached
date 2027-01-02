@@ -109,7 +109,8 @@ shared shard locks and must be released with `deinit()`, even on early exit.
 - `.auth.timeout_ms` limits the whole time from accepting a connection to a
   successful `AUTH`, including the TLS handshake and writes.
 - `.max_request_size` bounds unread request bytes per connection. It protects
-  both fragmented and pipelined input; `0` disables the limit. With
+  both fragmented and pipelined input, and is also the longest string that `APPEND`
+  can produce; `0` disables the limit. With
   authentication on, a client may send at most 16 KiB before it authenticates.
 - `.max_request_elements` (1048576 by default) limits the elements of all
   collections in one request, because each takes far more memory than its bytes

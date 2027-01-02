@@ -649,3 +649,26 @@ test "comparing large nested collections is not quadratic" {
         );
     }
 }
+
+test "sets hash their elements with a random key without any setup" {
+    const Hasher = std.crypto.auth.siphash.SipHash64(1, 3);
+
+    var set = sets.Set(ZType).init(std.testing.allocator);
+    defer set.deinit();
+
+    try set.insert(.{ .str = "element" });
+
+    // What everybody could compute if the key were left at zero.
+    const key: [Hasher.key_length]u8 = @splat(0);
+    var hasher: Hasher = .init(&key);
+    hasher.update(&.{@backingInt(std.meta.activeTag(ZType{ .str = "" }))});
+    hasher.update("element");
+    try std.testing.expect(set.content_hash != hasher.finalInt());
+
+    // The key stays the same.
+    var other = sets.Set(ZType).init(std.testing.allocator);
+    defer other.deinit();
+
+    try other.insert(.{ .str = "element" });
+    try std.testing.expectEqual(set.content_hash, other.content_hash);
+}

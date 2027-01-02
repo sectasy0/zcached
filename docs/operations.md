@@ -414,7 +414,7 @@ worst-case pipeline depth:
 | Setting | Meaning |
 | --- | --- |
 | `.memory.limit` | Global requested-byte limit across live stored data. `0` falls back to legacy `.max_memory`, which also defaults to `0` (unlimited). See below for the memory it does not count. |
-| `.max_request_size` | Unread request bytes allowed per connection, covering incomplete and pipelined input. `0` disables this limit. |
+| `.max_request_size` | Unread request bytes allowed per connection, covering incomplete and pipelined input. Also the longest string that `APPEND` can produce. `0` disables this limit. |
 | `.max_request_elements` | Elements of all collections in one request, 1048576 by default; a map entry counts as two. Larger requests return `PAYLOAD_EXCEEDED`. `0` disables this limit. |
 | `.network.max_pipeline_commands` | Commands processed in one batch before completed replies are flushed. `0` disables the count boundary. |
 | `.network.max_pending_response_bytes` | Queued response-byte threshold for a batch flush. One permitted reply can take the batch beyond the threshold. |
